@@ -1,0 +1,110 @@
+[
+  {
+    "name": "math",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Compute 347 * 89 step by step and give the final integer."
+      }
+    ],
+    "content": "",
+    "reasoning": "We need answer user: Compute 347 * 89 step by step and give final integer. Need final concise with steps. Let's compute: 347*89 = 347*(90-1)=347*90 -347 = 31230-347=30883. Or step by step: 347*80=27760",
+    "usage": {
+      "prompt_tokens": 70,
+      "completion_tokens": 96,
+      "total_tokens": 166,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 96
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 70,
+      "prompt_ms": 503.9,
+      "prompt_per_token_ms": 7.199,
+      "prompt_per_second": 138.9,
+      "predicted_n": 96,
+      "predicted_ms": 736.9,
+      "predicted_per_token_ms": 7.676,
+      "predicted_per_second": 130.3,
+      "draft_n": 89,
+      "draft_n_accepted": 64
+    },
+    "wall_s": 1.269
+  },
+  {
+    "name": "code",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Write a concise Python function to merge two sorted linked lists iteratively."
+      }
+    ],
+    "content": "",
+    "reasoning": "We need answer user: \"Write a concise Python function to merge two sorted linked lists iteratively.\" Need provide code likely with ListNode class? Concise. Need final only. Need maybe include function merge_two_sorted_lists(l1, l2). Iterative using dummy. Need be careful sorted linked lists. Could include type hints. Need concise. Maybe:\nclass ListNode:\n    def __init__(self, val=0, next=None): self.val=val; self.next",
+    "usage": {
+      "prompt_tokens": 66,
+      "completion_tokens": 96,
+      "total_tokens": 162,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 96
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 66,
+      "prompt_ms": 193.6,
+      "prompt_per_token_ms": 2.933,
+      "prompt_per_second": 340.9,
+      "predicted_n": 96,
+      "predicted_ms": 1136.6,
+      "predicted_per_token_ms": 11.84,
+      "predicted_per_second": 84.5,
+      "draft_n": 99,
+      "draft_n_accepted": 49
+    },
+    "wall_s": 1.336
+  },
+  {
+    "name": "short",
+    "messages": [
+      {
+        "role": "user",
+        "content": "List the first 10 prime numbers separated by commas."
+      }
+    ],
+    "content": "2, 3, 5, 7, 11, 13, 17, ",
+    "reasoning": "We need answer user: \"List the first 10 prime numbers separated by commas.\" Simple. Need final only list. Ensure first 10 primes: 2,3,5,7,11,13,17,19,23,29. Separated by commas. Could include no extra.\n",
+    "usage": {
+      "prompt_tokens": 64,
+      "completion_tokens": 96,
+      "total_tokens": 160,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 71
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 64,
+      "prompt_ms": 191.5,
+      "prompt_per_token_ms": 2.992,
+      "prompt_per_second": 334.2,
+      "predicted_n": 96,
+      "predicted_ms": 665.0,
+      "predicted_per_token_ms": 6.927,
+      "predicted_per_second": 144.4,
+      "draft_n": 76,
+      "draft_n_accepted": 66
+    },
+    "wall_s": 0.862
+  }
+]

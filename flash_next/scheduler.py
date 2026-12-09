@@ -1,0 +1,1094 @@
+"""Continuous Batching & Chunked Prefill Scheduler with Fair Channel Admission & Drafter Hooks.
+
+Features:
+  - Arbitrary concurrent coding agents / channels (no fixed 4-slot cap).
+  - Fair round-robin admission across channels (`channel_id`) so one noisy agent cannot starve others.
+  - Dynamic JIT bucket packing into `decode_buckets` (1,2,4,6,8,12,16,32) and
+    `prefill_buckets` (64,256,1024,2048,4096).
+  - Short-turn prefill interleaving: chunked prefill of 150K+ cold prompts never starves
+    active interactive decode or short incoming turns (SRPT with aging).
+  - End-to-end integration with `PagedKVPool`, `RadixPrefixCache` (GDN+PLE checkpoint
+    restore/save at turn boundaries & periodic strides), and `DrafterProtocol`.
+  - Clean `BackendRunner` protocol decoupling scheduling from hardware execution (works with
+    both Wave 2 2-GPU TinyGrad runner and CPU/MockBackendRunner).
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+import queue
+import threading
+import time
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Protocol, Sequence, Set, Tuple
+import numpy as np
+
+from flash_next.config import EngineConfig, ModelConfig
+from flash_next.interfaces import (
+    DraftProposal,
+    DrafterProtocol,
+    SamplingParams,
+    StepControl,
+    VerifyOutcome,
+)
+from flash_next.kv.paged_pool import PagedKVPool
+from flash_next.kv.radix_cache import BoundaryKind, RadixPrefixCache, RecurrentCheckpoint
+
+
+DEFAULT_EOS_TOKEN_IDS: Tuple[int, ...] = (248044, 248046)
+
+
+@dataclass
+class PrefillResult:
+    """Output of a single prefill chunk for one sequence."""
+    seq_id: int
+    n_tokens_processed: int
+    first_token: Optional[int] = None           # sampled first output token when chunk completes the prompt
+    last_hidden: Optional[np.ndarray] = None    # [n_embd] for MTP drafter
+    tap_hiddens: Optional[np.ndarray] = None    # [chunk_len, 5, n_embd] for DFlash2 drafter
+    selected_cells: Optional[np.ndarray] = None # optional QSA indexer top-K cells for sparse promotion
+
+
+class BackendRunner(Protocol):
+    """Execution backend interface implemented by Wave 2 2-GPU TinyGrad Engine & CPU mock runners."""
+
+    def prefill_chunk(
+        self,
+        seq_ids: List[int],
+        token_chunks: List[List[int]],
+        start_positions: List[int],
+        step_ctrl: StepControl,
+        bucket_tokens: int,
+        is_final_chunk: List[bool],
+        sampling_params: Dict[int, SamplingParams],
+        multimodal_embeds: Optional[Dict[int, Any]] = None,
+    ) -> Dict[int, PrefillResult]: ...
+
+    def decode_step(
+        self,
+        seq_ids: List[int],
+        input_tokens: List[List[int]],
+        positions: List[int],
+        step_ctrl: StepControl,
+        bucket_size: int,
+        sampling_params: Dict[int, SamplingParams],
+    ) -> Dict[int, VerifyOutcome]: ...
+
+    def snapshot_recurrent(
+        self,
+        seq_id: int,
+        pos: int,
+        boundary_kind: BoundaryKind,
+    ) -> RecurrentCheckpoint: ...
+
+    def restore_recurrent(
+        self,
+        seq_id: int,
+        checkpoint: RecurrentCheckpoint,
+    ) -> None: ...
+
+    def release_sequence(self, seq_id: int) -> None: ...
+
+
+@dataclass
+class TokenEvent:
+    """Incremental event streamed from scheduler to HTTP/SSE layer or caller callbacks."""
+    kind: str  # "token" | "done" | "error"
+    token_id: Optional[int] = None
+    finish_reason: Optional[str] = None
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+    prompt_ms: float = 0.0
+    decode_ms: float = 0.0
+    drafts_proposed: int = 0
+    drafts_accepted: int = 0
+    error: Optional[str] = None
+
+
+@dataclass
+class SequenceState:
+    """Full scheduler state for one active or queued generation request."""
+    req_id: str
+    seq_id: int
+    channel_id: str
+    prompt_tokens: List[int]
+    sampling: SamplingParams
+    eos_token_ids: Set[int] = field(default_factory=lambda: set(DEFAULT_EOS_TOKEN_IDS))
+    multimodal_embeds: Optional[Any] = None
+    mrope_positions: Optional[np.ndarray] = None
+    is_tool_result: bool = False
+    on_token: Optional[Callable[[int], None]] = None
+    on_done: Optional[Callable[[TokenEvent], None]] = None
+    event_queue: "queue.Queue[TokenEvent]" = field(default_factory=queue.Queue)
+
+    # Runtime progress
+    status: str = "queued"  # queued | prefill | decode | done | cancelled | error
+    cached_tokens: int = 0
+    prefill_cursor: int = 0
+    last_checkpoint_pos: int = 0
+    generated_tokens: List[int] = field(default_factory=list)
+    pending_anchor_token: Optional[int] = None
+    last_hidden: Optional[np.ndarray] = None
+    last_tap_hidden: Optional[np.ndarray] = None
+
+    # Timing & speculative telemetry
+    submitted_at: float = field(default_factory=time.perf_counter)
+    admitted_at: Optional[float] = None
+    prefill_done_at: Optional[float] = None
+    finished_at: Optional[float] = None
+    prompt_ms: float = 0.0
+    decode_ms: float = 0.0
+    drafts_proposed: int = 0
+    drafts_accepted: int = 0
+    prefill_wait_ticks: int = 0
+    finish_reason: Optional[str] = None
+    error: Optional[str] = None
+
+    @property
+    def prompt_len(self) -> int:
+        return len(self.prompt_tokens)
+
+    @property
+    def remaining_prefill(self) -> int:
+        return max(0, len(self.prompt_tokens) - self.prefill_cursor)
+
+    @property
+    def total_len(self) -> int:
+        return len(self.prompt_tokens) + len(self.generated_tokens)
+
+    @property
+    def context_tokens(self) -> List[int]:
+        if not self.generated_tokens:
+            return self.prompt_tokens
+        return self.prompt_tokens + self.generated_tokens
+
+
+@dataclass
+class StepReport:
+    """Diagnostic summary returned by each ContinuousBatchScheduler.step()."""
+    did_decode: bool = False
+    did_prefill: bool = False
+    decode_seq_ids: List[int] = field(default_factory=list)
+    decode_bucket: int = 0
+    decode_tokens_emitted: int = 0
+    prefill_seq_id: Optional[int] = None
+    prefill_tokens: int = 0
+    prefill_bucket: int = 0
+    drafts_proposed: int = 0
+    drafts_accepted: int = 0
+    admitted_req_ids: List[str] = field(default_factory=list)
+    completed_req_ids: List[str] = field(default_factory=list)
+    step_ms: float = 0.0
+
+
+class RequestHandle:
+    """Caller-facing handle returned by ContinuousBatchScheduler.submit()."""
+
+    def __init__(self, state: SequenceState, scheduler: "ContinuousBatchScheduler") -> None:
+        self._state = state
+        self._scheduler = scheduler
+
+    @property
+    def req_id(self) -> str:
+        return self._state.req_id
+
+    @property
+    def seq_id(self) -> int:
+        return self._state.seq_id
+
+    @property
+    def state(self) -> SequenceState:
+        return self._state
+
+    def cancel(self) -> bool:
+        return self._scheduler.cancel(self._state.req_id)
+
+    def stream_events(self, timeout: Optional[float] = None) -> Iterable[TokenEvent]:
+        """Yield TokenEvent objects until 'done' or 'error'."""
+        while True:
+            ev = self._state.event_queue.get(timeout=timeout)
+            yield ev
+            if ev.kind in ("done", "error"):
+                break
+
+    def wait(self, timeout: Optional[float] = None) -> TokenEvent:
+        """Block until completion and return the final TokenEvent."""
+        last_ev: Optional[TokenEvent] = None
+        for ev in self.stream_events(timeout=timeout):
+            last_ev = ev
+        assert last_ev is not None
+        return last_ev
+
+
+class ContinuousBatchScheduler:
+    """Continuous batching & chunked prefill scheduler with fair multi-channel admission."""
+
+    def __init__(
+        self,
+        runner: BackendRunner,
+        kv_pool: PagedKVPool,
+        radix_cache: RadixPrefixCache,
+        engine_cfg: Optional[EngineConfig] = None,
+        drafter: Optional[DrafterProtocol] = None,
+        *,
+        max_active_seqs: Optional[int] = None,
+        prefill_chunk: Optional[int] = None,
+        prefill_aging_weight: int = 512,
+    ) -> None:
+        self.runner = runner
+        self.kv_pool = kv_pool
+        self.radix_cache = radix_cache
+        self.cfg = engine_cfg or EngineConfig()
+        self.drafter = drafter
+        self.max_active_seqs = int(
+            max_active_seqs if max_active_seqs is not None else max(self.cfg.kv.max_active_seqs, 1)
+        )
+        self.prefill_chunk = int(prefill_chunk if prefill_chunk is not None else self.cfg.prefill_chunk)
+        self.decode_buckets: Tuple[int, ...] = tuple(sorted(self.cfg.decode_buckets))
+        self.prefill_buckets: Tuple[int, ...] = tuple(sorted(self.cfg.prefill_buckets))
+        self._prefill_aging_weight = max(1, prefill_aging_weight)
+
+        self._lock = threading.RLock()
+        self._wakeup = threading.Condition(self._lock)
+        self._next_seq_id = 1
+        self._next_req_num = 1
+
+        # Fair per-channel waiting queues (round-robin order of channel_ids with pending work)
+        self._channel_queues: Dict[str, Deque[SequenceState]] = {}
+        self._channel_rr: Deque[str] = deque()
+
+        # Active requests
+        self._all_reqs: Dict[str, SequenceState] = {}
+        self._active_prefill: Dict[int, SequenceState] = {}
+        self._active_decode: Dict[int, SequenceState] = {}
+
+        # Background serving loop state
+        self._stop_event = threading.Event()
+        self._worker_thread: Optional[threading.Thread] = None
+
+        # Aggregate telemetry
+        self._steps = 0
+        self._completed = 0
+        self._cancelled = 0
+        self._total_prefill_tokens = 0
+        self._total_prefill_ms = 0.0
+        self._total_decode_tokens = 0
+        self._total_decode_ms = 0.0
+        self._total_drafts_proposed = 0
+        self._total_drafts_accepted = 0
+        self._decode_bucket_hist: Dict[int, int] = {}
+        self._prefill_bucket_hist: Dict[int, int] = {}
+
+    # ------------------------------------------------------------------
+    # JIT Bucket Packing
+    # ------------------------------------------------------------------
+    def select_decode_bucket(self, n_rows: int) -> int:
+        if n_rows <= 0:
+            return 0
+        for b in self.decode_buckets:
+            if b >= n_rows:
+                return b
+        return n_rows
+
+    def select_prefill_bucket(self, n_tokens: int) -> int:
+        if n_tokens <= 0:
+            return 0
+        for b in self.prefill_buckets:
+            if b >= n_tokens:
+                return b
+        return n_tokens
+
+    # ------------------------------------------------------------------
+    # Submission & Cancellation
+    # ------------------------------------------------------------------
+    def submit(
+        self,
+        prompt_tokens: Sequence[int],
+        sampling: Optional[SamplingParams] = None,
+        *,
+        req_id: Optional[str] = None,
+        channel_id: str = "default",
+        eos_token_ids: Optional[Iterable[int]] = None,
+        multimodal_embeds: Optional[Any] = None,
+        mrope_positions: Optional[np.ndarray] = None,
+        is_tool_result: bool = False,
+        on_token: Optional[Callable[[int], None]] = None,
+        on_done: Optional[Callable[[TokenEvent], None]] = None,
+    ) -> RequestHandle:
+        """Enqueue a generation request for fair continuous batching."""
+        with self._lock:
+            rid = req_id or f"req-{self._next_req_num}"
+            self._next_req_num += 1
+            sid = self._next_seq_id
+            self._next_seq_id += 1
+            state = SequenceState(
+                req_id=rid,
+                seq_id=sid,
+                channel_id=channel_id or "default",
+                prompt_tokens=list(prompt_tokens),
+                sampling=sampling or SamplingParams(),
+                eos_token_ids=set(eos_token_ids) if eos_token_ids is not None else set(DEFAULT_EOS_TOKEN_IDS),
+                multimodal_embeds=multimodal_embeds,
+                mrope_positions=mrope_positions,
+                is_tool_result=is_tool_result,
+                on_token=on_token,
+                on_done=on_done,
+            )
+            self._all_reqs[rid] = state
+            ch = state.channel_id
+            if ch not in self._channel_queues:
+                self._channel_queues[ch] = deque()
+                self._channel_rr.append(ch)
+            elif not self._channel_queues[ch]:
+                self._channel_rr.append(ch)
+            self._channel_queues[ch].append(state)
+            self._wakeup.notify_all()
+            return RequestHandle(state, self)
+
+    def cancel(self, req_id: str) -> bool:
+        """Cancel a queued or active request, freeing KV pages and runner state cleanly."""
+        with self._lock:
+            state = self._all_reqs.get(req_id)
+            if state is None or state.status in ("done", "cancelled", "error"):
+                return False
+
+            prev_status = state.status
+            state.status = "cancelled"
+            state.finish_reason = "cancel"
+            state.finished_at = time.perf_counter()
+
+            if prev_status == "queued":
+                q = self._channel_queues.get(state.channel_id)
+                if q is not None:
+                    try:
+                        q.remove(state)
+                    except ValueError:
+                        pass
+            else:
+                self._active_prefill.pop(state.seq_id, None)
+                self._active_decode.pop(state.seq_id, None)
+                self._release_seq_resources_unlocked(state.seq_id)
+
+            self._cancelled += 1
+            self._emit_done_event(state)
+            self._wakeup.notify_all()
+            return True
+
+    def _release_seq_resources_unlocked(self, seq_id: int) -> None:
+        self.kv_pool.free_sequence(seq_id)
+        self.runner.release_sequence(seq_id)
+        if self.drafter is not None:
+            self.drafter.reset_sequence(seq_id)
+
+    def _emit_token_event(self, state: SequenceState, token_id: int) -> None:
+        ev = TokenEvent(
+            kind="token",
+            token_id=token_id,
+            prompt_tokens=state.prompt_len,
+            cached_tokens=state.cached_tokens,
+            completion_tokens=len(state.generated_tokens),
+        )
+        state.event_queue.put(ev)
+        if state.on_token is not None:
+            state.on_token(token_id)
+
+    def _emit_done_event(self, state: SequenceState) -> None:
+        ev = TokenEvent(
+            kind="error" if state.status == "error" else "done",
+            finish_reason=state.finish_reason or ("error" if state.status == "error" else "stop"),
+            prompt_tokens=state.prompt_len,
+            cached_tokens=state.cached_tokens,
+            completion_tokens=len(state.generated_tokens),
+            prompt_ms=state.prompt_ms,
+            decode_ms=state.decode_ms,
+            drafts_proposed=state.drafts_proposed,
+            drafts_accepted=state.drafts_accepted,
+            error=state.error,
+        )
+        state.event_queue.put(ev)
+        if state.on_done is not None:
+            state.on_done(ev)
+
+    # ------------------------------------------------------------------
+    # Fair Multi-Channel Admission + Prefix Cache Attachment
+    # ------------------------------------------------------------------
+    def _admit_waiting_unlocked(self) -> List[str]:
+        admitted: List[str] = []
+        while (len(self._active_prefill) + len(self._active_decode)) < self.max_active_seqs and self._channel_rr:
+            ch = self._channel_rr.popleft()
+            q = self._channel_queues.get(ch)
+            if not q:
+                self._channel_queues.pop(ch, None)
+                continue
+            state = q.popleft()
+            if q:
+                # Rotate channel to back of round-robin ring for strict inter-channel fairness
+                self._channel_rr.append(ch)
+            else:
+                self._channel_queues.pop(ch, None)
+
+            if state.status == "cancelled":
+                continue
+
+            self._admit_sequence_unlocked(state)
+            admitted.append(state.req_id)
+        return admitted
+
+    def _admit_sequence_unlocked(self, state: SequenceState) -> None:
+        state.admitted_at = time.perf_counter()
+        match = self.radix_cache.match_prefix(state.prompt_tokens)
+
+        # Ensure at least 1 suffix token remains when prompt is non-empty so runner produces initial logits
+        # unless checkpoint matches exact prompt (handled gracefully by feeding last token if possible,
+        # or if exact match on single-token/checkpoint boundary, jumping to decode with anchor token).
+        if match.matched_tokens > 0 and match.checkpoint is not None:
+            self.kv_pool.create_sequence(
+                state.seq_id,
+                shared_pages=match.page_ids,
+                n_tokens=match.matched_tokens,
+            )
+            self.runner.restore_recurrent(state.seq_id, match.checkpoint)
+            state.cached_tokens = match.matched_tokens
+            state.prefill_cursor = match.matched_tokens
+            state.last_checkpoint_pos = match.matched_tokens
+        else:
+            self.kv_pool.create_sequence(state.seq_id, shared_pages=None, n_tokens=0)
+            state.cached_tokens = 0
+            state.prefill_cursor = 0
+            state.last_checkpoint_pos = 0
+
+        if self.drafter is not None:
+            self.drafter.reset_sequence(state.seq_id)
+
+        if state.remaining_prefill > 0:
+            state.status = "prefill"
+            self._active_prefill[state.seq_id] = state
+        else:
+            # 100% exact prompt cache hit (0 suffix tokens): move straight to decode using last prompt token
+            state.status = "decode"
+            state.prefill_done_at = time.perf_counter()
+            state.pending_anchor_token = state.prompt_tokens[-1] if state.prompt_tokens else 0
+            self._active_decode[state.seq_id] = state
+
+    # ------------------------------------------------------------------
+    # Step Execution (Interleaved Decode + Short-Turn-First Chunked Prefill)
+    # ------------------------------------------------------------------
+    def _pick_next_prefill_unlocked(self) -> Optional[SequenceState]:
+        """Short-turn-first with aging: prevents 150K cold prompts from starving short turns."""
+        if not self._active_prefill:
+            return None
+        best: Optional[SequenceState] = None
+        best_score: Optional[Tuple[int, float, int]] = None
+        for st in self._active_prefill.values():
+            effective_rem = max(0, st.remaining_prefill - st.prefill_wait_ticks * self._prefill_aging_weight)
+            score = (effective_rem, st.submitted_at, st.seq_id)
+            if best_score is None or score < best_score:
+                best_score = score
+                best = st
+        return best
+
+    def _run_prefill_chunk_unlocked(self, state: SequenceState, report: StepReport) -> None:
+        chunk_len = min(self.prefill_chunk, state.remaining_prefill)
+        if chunk_len <= 0:
+            return
+        start_pos = state.prefill_cursor
+        end_pos = start_pos + chunk_len
+        token_chunk = state.prompt_tokens[start_pos:end_pos]
+        bucket_tokens = self.select_prefill_bucket(chunk_len)
+        is_final = end_pos >= state.prompt_len
+
+        # Age other waiting prefill sequences so huge prompts still make guaranteed progress
+        for other_sid, other in self._active_prefill.items():
+            if other_sid != state.seq_id:
+                other.prefill_wait_ticks += 1
+        state.prefill_wait_ticks = 0
+
+        # Allocate KV capacity & pin active chunk pages in VRAM during kernel execution
+        pages = self.kv_pool.ensure_capacity_for_tokens(state.seq_id, end_pos, pin_new=False)
+        first_chunk_page = start_pos // self.kv_pool.page_tokens
+        active_chunk_pages = pages[first_chunk_page:]
+
+        t0 = time.perf_counter()
+        with self.kv_pool.pin_active(active_chunk_pages):
+            tables, kv_lens = self.kv_pool.get_batch_page_tables([state.seq_id])
+            ctrl = StepControl(
+                seq_ids=[state.seq_id],
+                positions=[start_pos],
+                n_valid=1,
+                is_prefill=True,
+                kv_page_tables=tables,
+                kv_lens=kv_lens,
+            )
+            mm = {state.seq_id: state.multimodal_embeds} if state.multimodal_embeds is not None else None
+            results = self.runner.prefill_chunk(
+                seq_ids=[state.seq_id],
+                token_chunks=[token_chunk],
+                start_positions=[start_pos],
+                step_ctrl=ctrl,
+                bucket_tokens=bucket_tokens,
+                is_final_chunk=[is_final],
+                sampling_params={state.seq_id: state.sampling},
+                multimodal_embeds=mm,
+            )
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+
+        res = results[state.seq_id]
+        state.prefill_cursor = end_pos
+        state.prompt_ms += dt_ms
+        self._total_prefill_tokens += chunk_len
+        self._total_prefill_ms += dt_ms
+        self._prefill_bucket_hist[bucket_tokens] = self._prefill_bucket_hist.get(bucket_tokens, 0) + 1
+
+        if res.selected_cells is not None and len(res.selected_cells) > 0:
+            self.kv_pool.promote_sparse_cells(state.seq_id, res.selected_cells, pin=False)
+
+        if self.drafter is not None:
+            self.drafter.on_prefill_taps(state.seq_id, token_chunk, res.tap_hiddens, start_pos)
+        if res.last_hidden is not None:
+            state.last_hidden = res.last_hidden
+        if res.tap_hiddens is not None and len(res.tap_hiddens) > 0:
+            state.last_tap_hidden = res.tap_hiddens[-1]
+
+        report.did_prefill = True
+        report.prefill_seq_id = state.seq_id
+        report.prefill_tokens = chunk_len
+        report.prefill_bucket = bucket_tokens
+
+        # Snapshot GDN+PLE recurrent checkpoint at periodic strides OR end of prompt (turn boundary)
+        boundary = self.radix_cache.should_checkpoint(
+            end_pos,
+            state.last_checkpoint_pos,
+            is_turn_boundary=is_final,
+            is_tool_result=is_final and state.is_tool_result,
+        )
+        if boundary is not None:
+            ckpt = self.runner.snapshot_recurrent(state.seq_id, end_pos, boundary)
+            seq_pages = self.kv_pool.get_sequence_pages(state.seq_id)
+            self.radix_cache.insert_prefix(state.prompt_tokens[:end_pos], seq_pages, checkpoint=ckpt)
+            state.last_checkpoint_pos = end_pos
+
+        if is_final:
+            state.prefill_done_at = time.perf_counter()
+            self._active_prefill.pop(state.seq_id, None)
+            if res.first_token is not None:
+                done = self._append_generated_token_unlocked(state, res.first_token)
+                report.decode_tokens_emitted += 1
+                if done:
+                    self._finish_sequence_unlocked(state, report)
+                    return
+                state.pending_anchor_token = res.first_token
+            else:
+                state.pending_anchor_token = state.prompt_tokens[-1] if state.prompt_tokens else 0
+            state.status = "decode"
+            self._active_decode[state.seq_id] = state
+
+    def _run_decode_batch_unlocked(self, report: StepReport) -> None:
+        if not self._active_decode:
+            return
+        # Pack up to max(decode_buckets) or max_active_seqs active decode sequences
+        batch_states = list(self._active_decode.values())
+        max_b = max(self.decode_buckets[-1], self.max_active_seqs)
+        if len(batch_states) > max_b:
+            batch_states = batch_states[:max_b]
+
+        seq_ids: List[int] = []
+        input_tokens_batch: List[List[int]] = []
+        positions: List[int] = []
+        proposals: Dict[int, DraftProposal] = {}
+        sampling_map: Dict[int, SamplingParams] = {}
+        pages_to_pin: List[int] = []
+
+        for st in batch_states:
+            anchor = st.pending_anchor_token
+            if anchor is None:
+                anchor = st.generated_tokens[-1] if st.generated_tokens else (st.prompt_tokens[-1] if st.prompt_tokens else 0)
+            pos = st.total_len
+            draft_toks: List[int] = []
+            if self.drafter is not None and (len(st.generated_tokens) + 1) < st.sampling.max_tokens:
+                prop = self.drafter.propose(
+                    st.seq_id,
+                    anchor,
+                    pos,
+                    st.context_tokens,
+                    last_hidden=st.last_hidden,
+                    tap_hidden=st.last_tap_hidden,
+                )
+                remaining_budget = max(0, st.sampling.max_tokens - len(st.generated_tokens) - 1)
+                if prop.tokens:
+                    draft_toks = list(prop.tokens[:remaining_budget])
+                proposals[st.seq_id] = prop
+                st.drafts_proposed += len(draft_toks)
+                report.drafts_proposed += len(draft_toks)
+                self._total_drafts_proposed += len(draft_toks)
+
+            step_toks = [anchor] + draft_toks
+            # Ensure KV pages exist for anchor + proposed draft tokens
+            pages = self.kv_pool.ensure_capacity_for_tokens(st.seq_id, pos + len(step_toks))
+            if pages:
+                pages_to_pin.append(pages[-1])
+                if len(pages) >= 2:
+                    pages_to_pin.append(pages[-2])
+
+            seq_ids.append(st.seq_id)
+            input_tokens_batch.append(step_toks)
+            positions.append(pos)
+            sampling_map[st.seq_id] = st.sampling
+
+        bucket_size = self.select_decode_bucket(len(seq_ids))
+        t0 = time.perf_counter()
+        with self.kv_pool.pin_active(pages_to_pin):
+            tables, kv_lens = self.kv_pool.get_batch_page_tables(seq_ids, pad_rows=bucket_size)
+            ctrl = StepControl(
+                seq_ids=seq_ids,
+                positions=positions,
+                n_valid=len(seq_ids),
+                is_prefill=False,
+                kv_page_tables=tables,
+                kv_lens=kv_lens,
+            )
+            outcomes = self.runner.decode_step(
+                seq_ids=seq_ids,
+                input_tokens=input_tokens_batch,
+                positions=positions,
+                step_ctrl=ctrl,
+                bucket_size=bucket_size,
+                sampling_params=sampling_map,
+            )
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+
+        report.did_decode = True
+        report.decode_seq_ids = list(seq_ids)
+        report.decode_bucket = bucket_size
+        self._decode_bucket_hist[bucket_size] = self._decode_bucket_hist.get(bucket_size, 0) + 1
+
+        for st, start_pos in zip(batch_states, positions):
+            outcome = outcomes[st.seq_id]
+            st.decode_ms += dt_ms
+            st.drafts_accepted += outcome.n_drafts_accepted
+            report.drafts_accepted += outcome.n_drafts_accepted
+            self._total_drafts_accepted += outcome.n_drafts_accepted
+            if outcome.last_hidden is not None:
+                st.last_hidden = outcome.last_hidden
+            if outcome.tap_hiddens is not None and len(outcome.tap_hiddens) > 0:
+                st.last_tap_hidden = outcome.tap_hiddens[-1]
+
+            if self.drafter is not None:
+                self.drafter.commit(st.seq_id, outcome, start_pos)
+
+            finished = False
+            for tok in outcome.accepted_tokens:
+                report.decode_tokens_emitted += 1
+                self._total_decode_tokens += 1
+                done = self._append_generated_token_unlocked(st, int(tok))
+                st.pending_anchor_token = int(tok)
+                if done:
+                    finished = True
+                    break
+
+            if finished:
+                self._finish_sequence_unlocked(st, report)
+            else:
+                # Re-sync KV length to exact committed token count (trimmed if drafts rejected)
+                self.kv_pool.ensure_capacity_for_tokens(st.seq_id, st.total_len)
+
+        self._total_decode_ms += dt_ms
+
+    def _append_generated_token_unlocked(self, state: SequenceState, token_id: int) -> bool:
+        """Append one accepted token, emit stream event, and return True if sequence reached stop."""
+        if token_id in state.eos_token_ids:
+            state.finish_reason = "stop"
+            return True
+        state.generated_tokens.append(token_id)
+        self._emit_token_event(state, token_id)
+        if len(state.generated_tokens) >= state.sampling.max_tokens:
+            state.finish_reason = "length"
+            return True
+        return False
+
+    def _finish_sequence_unlocked(self, state: SequenceState, report: StepReport) -> None:
+        state.status = "done"
+        state.finished_at = time.perf_counter()
+        self._active_decode.pop(state.seq_id, None)
+        self._active_prefill.pop(state.seq_id, None)
+
+        # Save final turn-boundary GDN+PLE checkpoint into RadixPrefixCache for multi-turn reuse
+        full_tokens = state.context_tokens
+        if len(full_tokens) > state.last_checkpoint_pos:
+            seq_pages = self.kv_pool.ensure_capacity_for_tokens(state.seq_id, len(full_tokens))
+            ckpt = self.runner.snapshot_recurrent(state.seq_id, len(full_tokens), "turn")
+            self.radix_cache.insert_prefix(full_tokens, seq_pages, checkpoint=ckpt)
+            state.last_checkpoint_pos = len(full_tokens)
+
+        self._release_seq_resources_unlocked(state.seq_id)
+        self._completed += 1
+        report.completed_req_ids.append(state.req_id)
+        self._emit_done_event(state)
+
+    def step(self) -> StepReport:
+        """Advance scheduler by one continuous-batching step (admit + decode + interleaved prefill)."""
+        t0 = time.perf_counter()
+        report = StepReport()
+        with self._lock:
+            report.admitted_req_ids = self._admit_waiting_unlocked()
+
+            # Interleave active decode FIRST so interactive streams never starve during long prefill
+            if self._active_decode:
+                self._run_decode_batch_unlocked(report)
+
+            # Re-admit if decode completions freed active slots
+            if (len(self._active_prefill) + len(self._active_decode)) < self.max_active_seqs and self._channel_rr:
+                report.admitted_req_ids.extend(self._admit_waiting_unlocked())
+
+            # Run ONE bounded chunk of the highest-priority (short-turn-first + aged) prefill
+            next_pf = self._pick_next_prefill_unlocked()
+            if next_pf is not None:
+                self._run_prefill_chunk_unlocked(next_pf, report)
+
+            self._steps += 1
+            report.step_ms = (time.perf_counter() - t0) * 1000.0
+            if not (self._active_decode or self._active_prefill or self._channel_rr):
+                self._wakeup.notify_all()
+        return report
+
+    def has_pending_work(self) -> bool:
+        with self._lock:
+            return bool(self._active_decode or self._active_prefill or self._channel_rr)
+
+    def run_until_idle(self, max_steps: int = 100_000) -> List[StepReport]:
+        """Drive scheduler synchronously until all queued & active work completes."""
+        reports: List[StepReport] = []
+        for _ in range(max_steps):
+            if not self.has_pending_work():
+                break
+            reports.append(self.step())
+        return reports
+
+    # ------------------------------------------------------------------
+    # Background Worker Loop (for HTTP/SSE Server)
+    # ------------------------------------------------------------------
+    def start(self) -> None:
+        with self._lock:
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._worker_thread = threading.Thread(
+                target=self._loop,
+                name="flash-next-scheduler",
+                daemon=True,
+            )
+            self._worker_thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop_event.set()
+        with self._lock:
+            self._wakeup.notify_all()
+        t = self._worker_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._lock:
+                while not self._stop_event.is_set() and not self.has_pending_work():
+                    self._wakeup.wait(timeout=0.05)
+                if self._stop_event.is_set():
+                    break
+            self.step()
+
+    # ------------------------------------------------------------------
+    # Telemetry
+    # ------------------------------------------------------------------
+    def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            queued_total = sum(len(q) for q in self._channel_queues.values())
+            active_channels = {
+                *(st.channel_id for st in self._active_decode.values()),
+                *(st.channel_id for st in self._active_prefill.values()),
+                *self._channel_queues.keys(),
+            }
+            accept_rate = (
+                self._total_drafts_accepted / self._total_drafts_proposed
+                if self._total_drafts_proposed > 0
+                else 0.0
+            )
+            prefill_tps = (
+                self._total_prefill_tokens / (self._total_prefill_ms / 1000.0)
+                if self._total_prefill_ms > 0
+                else 0.0
+            )
+            decode_tps = (
+                self._total_decode_tokens / (self._total_decode_ms / 1000.0)
+                if self._total_decode_ms > 0
+                else 0.0
+            )
+            return {
+                "steps": self._steps,
+                "active_decode_seqs": len(self._active_decode),
+                "active_prefill_seqs": len(self._active_prefill),
+                "queued_seqs": queued_total,
+                "active_channels": len(active_channels),
+                "completed_requests": self._completed,
+                "cancelled_requests": self._cancelled,
+                "total_prefill_tokens": self._total_prefill_tokens,
+                "total_decode_tokens": self._total_decode_tokens,
+                "prompt_tokens_per_second": round(prefill_tps, 1),
+                "decode_tokens_per_second": round(decode_tps, 1),
+                "drafts_proposed": self._total_drafts_proposed,
+                "drafts_accepted": self._total_drafts_accepted,
+                "drafter_acceptance_rate": round(accept_rate, 4),
+                "decode_bucket_hist": dict(self._decode_bucket_hist),
+                "prefill_bucket_hist": dict(self._prefill_bucket_hist),
+            }
+
+
+# ----------------------------------------------------------------------
+# CPU Reference / Mock BackendRunner & Mock Drafter (for Wave 1 tests & dry-runs)
+# ----------------------------------------------------------------------
+class MockBackendRunner:
+    """Deterministic CPU-only BackendRunner for testing scheduling, Radix checkpoints & HTTP/SSE."""
+
+    def __init__(
+        self,
+        model_cfg: Optional[ModelConfig] = None,
+        *,
+        eos_token_id: int = 248046,
+        response_fn: Optional[Callable[[int, List[int]], List[int]]] = None,
+        checkpoint_nbytes: int = 1024,
+        step_delay_s: float = 0.0,
+    ) -> None:
+        self.model_cfg = model_cfg or ModelConfig()
+        self.eos_token_id = eos_token_id
+        self.response_fn = response_fn
+        self.checkpoint_nbytes = checkpoint_nbytes
+        self.step_delay_s = step_delay_s
+
+        self._seq_history: Dict[int, List[int]] = {}
+        self._seq_script: Dict[int, Deque[int]] = {}
+        self._seq_pos: Dict[int, int] = {}
+        self.prefill_calls: List[Dict[str, Any]] = []
+        self.decode_calls: List[Dict[str, Any]] = []
+        self.restored_checkpoints: List[Tuple[int, int, Optional[str]]] = []
+
+    def _compute_state_tag(self, tokens: Sequence[int]) -> str:
+        # Lightweight deterministic rolling hash representing exact GDN+PLE recurrent state
+        h = 1469598103934665603
+        for t in tokens:
+            h ^= (int(t) + 0x9E3779B9)
+            h = (h * 1099511628211) & ((1 << 64) - 1)
+        return f"gdn:{len(tokens)}:{h:016x}"
+
+    def _init_script(self, seq_id: int) -> None:
+        if seq_id in self._seq_script:
+            return
+        hist = self._seq_history.get(seq_id, [])
+        if self.response_fn is not None:
+            toks = list(self.response_fn(seq_id, hist))
+        else:
+            # Deterministic synthetic tokens ending with EOS
+            base = (sum(hist[-16:]) % 500) + 100
+            toks = [base + i for i in range(6)] + [self.eos_token_id]
+        self._seq_script[seq_id] = deque(toks)
+
+    def prefill_chunk(
+        self,
+        seq_ids: List[int],
+        token_chunks: List[List[int]],
+        start_positions: List[int],
+        step_ctrl: StepControl,
+        bucket_tokens: int,
+        is_final_chunk: List[bool],
+        sampling_params: Dict[int, SamplingParams],
+        multimodal_embeds: Optional[Dict[int, Any]] = None,
+    ) -> Dict[int, PrefillResult]:
+        if self.step_delay_s > 0:
+            time.sleep(self.step_delay_s)
+        self.prefill_calls.append(
+            {
+                "seq_ids": list(seq_ids),
+                "chunk_lens": [len(c) for c in token_chunks],
+                "start_positions": list(start_positions),
+                "bucket_tokens": bucket_tokens,
+                "n_valid": step_ctrl.n_valid,
+            }
+        )
+        out: Dict[int, PrefillResult] = {}
+        for sid, chunk, pos, final in zip(seq_ids, token_chunks, start_positions, is_final_chunk):
+            hist = self._seq_history.setdefault(sid, [])
+            if len(hist) != pos:
+                # Truncate or pad only if mock restored a checkpoint without full token list
+                hist[:] = hist[:pos] + [0] * max(0, pos - len(hist))
+            hist.extend(chunk)
+            self._seq_pos[sid] = pos + len(chunk)
+            first_tok: Optional[int] = None
+            if final:
+                self._init_script(sid)
+                if self._seq_script[sid]:
+                    first_tok = self._seq_script[sid].popleft()
+                    if first_tok != self.eos_token_id:
+                        hist.append(first_tok)
+                        self._seq_pos[sid] += 1
+            out[sid] = PrefillResult(
+                seq_id=sid,
+                n_tokens_processed=len(chunk),
+                first_token=first_tok,
+                last_hidden=np.full(16, float(len(hist)), dtype=np.float32),
+                tap_hiddens=np.zeros((len(chunk), 5, 16), dtype=np.float32),
+            )
+        return out
+
+    def decode_step(
+        self,
+        seq_ids: List[int],
+        input_tokens: List[List[int]],
+        positions: List[int],
+        step_ctrl: StepControl,
+        bucket_size: int,
+        sampling_params: Dict[int, SamplingParams],
+    ) -> Dict[int, VerifyOutcome]:
+        if self.step_delay_s > 0:
+            time.sleep(self.step_delay_s)
+        self.decode_calls.append(
+            {
+                "seq_ids": list(seq_ids),
+                "input_lens": [len(t) for t in input_tokens],
+                "bucket_size": bucket_size,
+                "n_valid": step_ctrl.n_valid,
+            }
+        )
+        out: Dict[int, VerifyOutcome] = {}
+        for sid, step_toks in zip(seq_ids, input_tokens):
+            self._init_script(sid)
+            script = self._seq_script[sid]
+            hist = self._seq_history.setdefault(sid, [])
+            drafts = step_toks[1:]
+            accepted: List[int] = []
+            n_acc = 0
+            # Verify each proposed draft token against target script
+            for d in drafts:
+                target = script[0] if script else self.eos_token_id
+                if d == target:
+                    if script:
+                        script.popleft()
+                    accepted.append(d)
+                    n_acc += 1
+                    if d == self.eos_token_id:
+                        break
+                    hist.append(d)
+                else:
+                    # Mismatch: emit correction token from target and stop
+                    if script:
+                        script.popleft()
+                    accepted.append(target)
+                    if target != self.eos_token_id:
+                        hist.append(target)
+                    break
+            else:
+                # All drafts accepted (or no drafts proposed): emit 1 bonus/normal target token
+                bonus = script.popleft() if script else self.eos_token_id
+                accepted.append(bonus)
+                if bonus != self.eos_token_id:
+                    hist.append(bonus)
+
+            self._seq_pos[sid] = len(hist)
+            out[sid] = VerifyOutcome(
+                accepted_tokens=accepted,
+                n_drafts_proposed=len(drafts),
+                n_drafts_accepted=n_acc,
+                last_hidden=np.full(16, float(len(hist)), dtype=np.float32),
+            )
+        return out
+
+    def snapshot_recurrent(
+        self,
+        seq_id: int,
+        pos: int,
+        boundary_kind: BoundaryKind,
+    ) -> RecurrentCheckpoint:
+        hist = self._seq_history.get(seq_id, [])[:pos]
+        tag = self._compute_state_tag(hist)
+        # Store compact verification array carrying exact token prefix checksum
+        state_vec = np.array([pos, len(hist)], dtype=np.int64)
+        return RecurrentCheckpoint.create(
+            pos=pos,
+            model_cfg=self.model_cfg,
+            dtype="fp32",
+            boundary_kind=boundary_kind,
+            gdn_state=state_vec,
+            nbytes_override=self.checkpoint_nbytes,
+            state_tag=tag,
+        )
+
+    def restore_recurrent(self, seq_id: int, checkpoint: RecurrentCheckpoint) -> None:
+        self._seq_pos[seq_id] = checkpoint.pos
+        # Preserve pos placeholder history so mock tracks length accurately
+        self._seq_history[seq_id] = [0] * checkpoint.pos
+        self._seq_script.pop(seq_id, None)
+        self.restored_checkpoints.append((seq_id, checkpoint.pos, checkpoint.state_tag))
+
+    def release_sequence(self, seq_id: int) -> None:
+        self._seq_history.pop(seq_id, None)
+        self._seq_script.pop(seq_id, None)
+        self._seq_pos.pop(seq_id, None)
+
+
+class MockSuffixDrafter:
+    """Lightweight CPU DrafterProtocol implementation for testing speculative verify hooks."""
+
+    def __init__(self, propose_fn: Optional[Callable[[int, int, Sequence[int]], List[int]]] = None, max_draft: int = 3) -> None:
+        self.name = "mock_suffix"
+        self._propose_fn = propose_fn
+        self._max_draft = max_draft
+        self.proposed = 0
+        self.accepted = 0
+        self.prefill_taps_seen = 0
+        self.commits_seen = 0
+
+    def vram_bytes_per_card(self) -> int:
+        return 0
+
+    def reset_sequence(self, seq_id: int) -> None:
+        pass
+
+    def on_prefill_taps(
+        self,
+        seq_id: int,
+        tokens: Sequence[int],
+        tap_hiddens: Optional[np.ndarray],
+        start_pos: int,
+    ) -> None:
+        self.prefill_taps_seen += len(tokens)
+
+    def propose(
+        self,
+        seq_id: int,
+        anchor_token: int,
+        pos: int,
+        context_tokens: Sequence[int],
+        last_hidden: Optional[np.ndarray] = None,
+        tap_hidden: Optional[np.ndarray] = None,
+    ) -> DraftProposal:
+        if self._propose_fn is not None:
+            toks = list(self._propose_fn(seq_id, anchor_token, context_tokens))[: self._max_draft]
+        else:
+            toks = [anchor_token + i + 1 for i in range(self._max_draft)]
+        self.proposed += len(toks)
+        return DraftProposal(
+            tokens=toks,
+            confidences=[0.9] * len(toks),
+            source=self.name,
+            draft_ms=0.05,
+        )
+
+    def commit(self, seq_id: int, outcome: VerifyOutcome, start_pos: int) -> None:
+        self.commits_seen += 1
+        self.accepted += outcome.n_drafts_accepted
+
+    def stats(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "proposed": self.proposed,
+            "accepted": self.accepted,
+            "acceptance_rate": round(self.accepted / self.proposed, 4) if self.proposed else 0.0,
+            "prefill_taps_seen": self.prefill_taps_seen,
+            "commits_seen": self.commits_seen,
+        }
