@@ -41,6 +41,7 @@ from flash_next.kernels.compiler import (
     RDNA3_PRELUDE,
     KernelInspection,
     compile_and_inspect_gfx1100,
+    get_device_arch,
     make_program_fxn,
 )
 
@@ -1434,8 +1435,15 @@ class DFlash2Drafter(BaseDrafter):
 # Custom gfx1100 AMDGPU Bare-Metal Kernels (Offline Compiled via ROCm clang)
 # ---------------------------------------------------------------------------
 
-def dflash2_q4_gemv_t8_src(n_in: int = 2560, max_cols: int = 8) -> str:
-    """RDNA3 gfx1100 Q4_0 T<=8 GEMV/GEMM kernel using Wave32 v_dot4_i32_iu8 (sudot4)."""
+def dflash2_q4_gemv_t8_src(
+    n_in: int = 2560,
+    max_cols: int = 8,
+    kernel_name: str = "dflash2_q4_gemv_t8",
+) -> str:
+    """RDNA3 gfx1100 Q4_0 T<=8 GEMV/GEMM kernel using Wave32 v_dot4_i32_iu8 (sudot4).
+
+    Pointer-only ABI for TinyGrad Tensor.custom_kernel: `dims[0] = n_out`, `dims[1] = ncols`.
+    """
     assert n_in % 32 == 0 and max_cols <= 8
     nb = n_in // 32
     return RDNA3_PRELUDE + rf"""
@@ -1443,15 +1451,16 @@ def dflash2_q4_gemv_t8_src(n_in: int = 2560, max_cols: int = 8) -> str:
 //                      wd[n_out, {nb}] f16 scales.
 // Planar int8 activations: xq[ncols, {n_in}] i8, xd[ncols, {nb}] f32 scales.
 // One Wave32 per output row, 4 waves (128 threads) per workgroup.
-KERNEL(dflash2_q4_gemv_t8, 128)(
+KERNEL({kernel_name}, 128)(
     float* __restrict__ y,
     const u8* __restrict__ w_qs,
     const u16* __restrict__ w_d,
     const i8* __restrict__ xq,
     const float* __restrict__ xd,
-    i32 n_out,
-    i32 ncols
+    const i32* __restrict__ dims
 ) {{
+  const i32 n_out = dims[0];
+  const i32 ncols = dims[1];
   const u32 lane = lane_id();
   const u32 wave = tid() >> 5;
   const u32 row = wg_id() * 4u + wave;
@@ -1508,29 +1517,41 @@ KERNEL(dflash2_q4_gemv_t8, 128)(
 """
 
 
-def dflash2_dyn_conv_src(hidden: int = 2560, group: int = 16, rows: int = 8) -> str:
-    """RDNA3 gfx1100 grouped dynamic 2-tap conv over T=8 block rows (prepare or finish+resid)."""
+def dflash2_dyn_conv_src(
+    hidden: int = 2560,
+    group: int = 16,
+    rows: int = 8,
+    kernel_name: str = "dflash2_dyn_conv",
+) -> str:
+    """RDNA3 gfx1100 grouped dynamic 2-tap conv over T=8 block rows (prepare or finish+resid).
+
+    Pointer-only ABI for TinyGrad Tensor.custom_kernel:
+      `params[0] = dyn_stride`, `params[1] = add_resid`, `params[2] = dyn_col_offset`.
+    """
     groups = hidden // group
     return RDNA3_PRELUDE + rf"""
-KERNEL(dflash2_dyn_conv, 256)(
+KERNEL({kernel_name}, 256)(
     float* __restrict__ out,
     const float* __restrict__ x,
     const float* __restrict__ dyn,
     const float* __restrict__ base,
     const float* __restrict__ resid,
-    i32 dyn_stride,
-    i32 add_resid
+    const i32* __restrict__ params
 ) {{
+  const i32 dyn_stride = params[0];
+  const i32 add_resid = params[1];
+  const i32 dyn_col_off = params[2];
   const u32 idx = wg_id() * 256u + tid();
   if (idx >= {rows * hidden}u) return;
   const u32 b = idx / {hidden}u;
   const u32 c = idx % {hidden}u;
   const u32 g = c / {group}u;
 
-  const float k0 = base[c] + dyn[(u64)b * (u64)dyn_stride + g];
+  const u64 dbase = (u64)b * (u64)dyn_stride + (u64)dyn_col_off;
+  const float k0 = base[c] + dyn[dbase + g];
   float acc = k0 * x[idx];
   if (b > 0u) {{
-    const float k1 = base[{hidden}u + c] + dyn[(u64)b * (u64)dyn_stride + {groups}u + g];
+    const float k1 = base[{hidden}u + c] + dyn[dbase + {groups}u + g];
     acc = __builtin_fmaf(k1, x[(u64)(b - 1u) * {hidden}u + c], acc);
   }}
   out[idx] = add_resid ? (resid[idx] + acc) : acc;
@@ -1545,13 +1566,17 @@ def dflash2_ring_attn_t8_src(
     ring_slots: int = DFLASH2_RING_SLOTS,
     window: int = 2048,
     block_rows: int = 8,
+    kernel_name: str = "dflash2_ring_attn_t8",
 ) -> str:
-    """RDNA3 gfx1100 online-softmax GQA attention over tagged 2064-slot ring + 8 block keys."""
+    """RDNA3 gfx1100 online-softmax GQA attention over tagged 2064-slot ring + 8 block keys.
+
+    Pointer-only ABI for TinyGrad Tensor.custom_kernel: `params[0] = anchor_pos`, `params[1] = epoch`.
+    """
     assert head_dim == 128 and gqa == 4
     n_heads_local = n_kv_local * gqa
     scale = 1.0 / math.sqrt(head_dim)
     return RDNA3_PRELUDE + rf"""
-KERNEL(dflash2_ring_attn_t8, 128)(
+KERNEL({kernel_name}, 128)(
     float* __restrict__ out,
     const float* __restrict__ q,
     const float* __restrict__ k_ring,
@@ -1559,9 +1584,10 @@ KERNEL(dflash2_ring_attn_t8, 128)(
     const float* __restrict__ k_blk,
     const float* __restrict__ v_blk,
     const i64* __restrict__ tags,
-    i32 anchor_pos,
-    i32 epoch
+    const i32* __restrict__ params
 ) {{
+  const i32 anchor_pos = params[0];
+  const i32 epoch = params[1];
   const u32 kvh = wg_id();
   const u32 row = wg_id_y();
   if (kvh >= {n_kv_local}u || row >= {block_rows}u) return;
@@ -1642,11 +1668,12 @@ def dflash2_bilinear_walk_src(
     n_drafts: int = 7,
     top_k: int = 16,
     rank: int = 256,
+    kernel_name: str = "dflash2_bilinear_walk",
 ) -> str:
     """RDNA3 gfx1100 rank-256 left-to-right bilinear candidate selector walk (BF16 codebooks)."""
     assert rank == 256 and top_k == 16
     return RDNA3_PRELUDE + rf"""
-KERNEL(dflash2_bilinear_walk, 256)(
+KERNEL({kernel_name}, 256)(
     i32* __restrict__ out_tok,
     float* __restrict__ out_prob,
     const float* __restrict__ hp,
@@ -1707,6 +1734,124 @@ KERNEL(dflash2_bilinear_walk, 256)(
   }}
 }}
 """
+
+
+def dflash2_q4_gemv_t8(
+    w_qs: Any,
+    w_d: Any,
+    xq: Any,
+    xd: Any,
+    dims: Any,
+    *,
+    n_out: int,
+    n_in: int = 2560,
+    ncols: int = 8,
+    max_cols: int = 8,
+) -> Any:
+    """Launch RDNA3 `dflash2_q4_gemv_t8` via TinyGrad `Tensor.custom_kernel` -> [ncols, n_out] f32."""
+    from tinygrad import Tensor, dtypes
+    from tinygrad.renderer import Estimates
+    dev, arch = w_qs.device, get_device_arch(w_qs.device)
+    kname = f"dflash2_q4_gemv_t8_k{n_in}_mc{max_cols}"
+    src = dflash2_q4_gemv_t8_src(n_in=n_in, max_cols=max_cols, kernel_name=kname)
+    y = Tensor.empty(ncols * n_out, dtype=dtypes.float32, device=dev)
+    n_wg = (n_out + 3) // 4
+    est = Estimates(ops=ncols * n_out * n_in * 2, mem=n_out * (n_in // 2 + (n_in // 32) * 2))
+    out = y.custom_kernel(
+        w_qs.reshape(-1), w_d.reshape(-1), xq.reshape(-1), xd.reshape(-1), dims.reshape(-1),
+        fxn=make_program_fxn(kname, src, n_wg, 128, est, arch=arch),
+    )[0]
+    return out.reshape(ncols, n_out)
+
+
+def dflash2_dyn_conv(
+    x: Any,
+    dyn: Any,
+    base: Any,
+    resid: Any,
+    params: Any,
+    *,
+    hidden: int = 2560,
+    group: int = 16,
+    rows: int = 8,
+) -> Any:
+    """Launch RDNA3 `dflash2_dyn_conv` via TinyGrad `Tensor.custom_kernel` -> [rows, hidden] f32."""
+    from tinygrad import Tensor, dtypes
+    from tinygrad.renderer import Estimates
+    dev, arch = x.device, get_device_arch(x.device)
+    kname = f"dflash2_dyn_conv_h{hidden}_g{group}_r{rows}"
+    src = dflash2_dyn_conv_src(hidden=hidden, group=group, rows=rows, kernel_name=kname)
+    out = Tensor.empty(rows * hidden, dtype=dtypes.float32, device=dev)
+    n_wg = (rows * hidden + 255) // 256
+    est = Estimates(ops=rows * hidden * 6, mem=rows * hidden * 12)
+    return out.custom_kernel(
+        x.reshape(-1), dyn.reshape(-1), base.reshape(-1), resid.reshape(-1), params.reshape(-1),
+        fxn=make_program_fxn(kname, src, n_wg, 256, est, arch=arch),
+    )[0].reshape(rows, hidden)
+
+
+def dflash2_ring_attn_t8(
+    q: Any,
+    k_ring: Any,
+    v_ring: Any,
+    k_blk: Any,
+    v_blk: Any,
+    tags: Any,
+    params: Any,
+    *,
+    n_kv_local: int = 4,
+    gqa: int = 4,
+    head_dim: int = 128,
+    ring_slots: int = DFLASH2_RING_SLOTS,
+    window: int = 2048,
+    block_rows: int = 8,
+) -> Any:
+    """Launch RDNA3 `dflash2_ring_attn_t8` via TinyGrad `Tensor.custom_kernel` -> [block_rows, n_heads_local, head_dim] f32."""
+    from tinygrad import Tensor, dtypes
+    from tinygrad.renderer import Estimates
+    dev, arch = q.device, get_device_arch(q.device)
+    n_heads_local = n_kv_local * gqa
+    kname = f"dflash2_ring_attn_t8_kv{n_kv_local}_g{gqa}_w{window}_r{block_rows}"
+    src = dflash2_ring_attn_t8_src(
+        n_kv_local=n_kv_local, gqa=gqa, head_dim=head_dim,
+        ring_slots=ring_slots, window=window, block_rows=block_rows, kernel_name=kname,
+    )
+    out = Tensor.empty(block_rows * n_heads_local * head_dim, dtype=dtypes.float32, device=dev)
+    est = Estimates(ops=block_rows * n_heads_local * window * head_dim * 4, mem=n_kv_local * window * head_dim * 8)
+    return out.custom_kernel(
+        q.reshape(-1), k_ring.reshape(-1), v_ring.reshape(-1),
+        k_blk.reshape(-1), v_blk.reshape(-1), tags.reshape(-1), params.reshape(-1),
+        fxn=make_program_fxn(kname, src, (n_kv_local, block_rows), 128, est, arch=arch),
+    )[0].reshape(block_rows, n_heads_local, head_dim)
+
+
+def dflash2_bilinear_walk(
+    hp: Any,
+    unary: Any,
+    toptok: Any,
+    pred_cb: Any,
+    succ_cb: Any,
+    anchor_tok: Any,
+    *,
+    n_drafts: int = 7,
+    top_k: int = 16,
+    rank: int = 256,
+) -> Tuple[Any, Any]:
+    """Launch RDNA3 `dflash2_bilinear_walk` via TinyGrad `Tensor.custom_kernel` -> (out_tok [n_drafts], out_prob [n_drafts])."""
+    from tinygrad import Tensor, dtypes
+    from tinygrad.renderer import Estimates
+    dev, arch = hp.device, get_device_arch(hp.device)
+    kname = f"dflash2_bilinear_walk_d{n_drafts}_k{top_k}_r{rank}"
+    src = dflash2_bilinear_walk_src(n_drafts=n_drafts, top_k=top_k, rank=rank, kernel_name=kname)
+    out_tok = Tensor.empty(n_drafts, dtype=dtypes.int32, device=dev)
+    out_prob = Tensor.empty(n_drafts, dtype=dtypes.float32, device=dev)
+    est = Estimates(ops=n_drafts * top_k * rank * 2, mem=n_drafts * (1 + top_k) * rank * 2)
+    outs = out_tok.custom_kernel(
+        out_prob, hp.reshape(-1), unary.reshape(-1), toptok.reshape(-1),
+        pred_cb.reshape(-1), succ_cb.reshape(-1), anchor_tok.reshape(-1),
+        fxn=make_program_fxn(kname, src, 1, 256, est, arch=arch),
+    )
+    return outs[0], outs[1]
 
 
 def compile_all_dflash2_kernels(

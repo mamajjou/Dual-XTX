@@ -362,6 +362,7 @@ KERNEL({name}, 256)(
     BAR();
     const u32 grp = base_g + g_slot;
     if (grp < g1) {{
+      #pragma clang fp contract(off)
       const u64 elem_off = (u64)grp * 128ull + sub_w * 32u + lane;
       const float xi = x_local[elem_off];
       const float amax = wave_max(__builtin_fabsf(xi));

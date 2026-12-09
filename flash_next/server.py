@@ -1454,7 +1454,7 @@ def generate_router_toml_entry(
 ) -> str:
     """Generate a drop-in `[models.<id>]` TOML snippet for `~/local-api-router/models.toml`."""
     return f'''[models."{model_id}"]
-command = ["{python_bin}", "-u", "-m", "flash_next.server"]
+command = ["{python_bin}", "-u", "-m", "flash_next.cli", "serve"]
 description = "Huihui Qwen3.8-Flash-Next-abliterated-v2 Gyro-M v2 TQ2_0 (Pure TinyGrad dual gfx1100 TP+EP, Unified 2-Tier {kv_codec} Paged KV + Radix GDN/PLE Checkpoints, {drafter} drafter, Elastic Vision)"
 context_window = {train_context}
 serving_context = {serving_context}
@@ -1476,7 +1476,9 @@ args = [
 [models."{model_id}".env]
 PYTHONPATH = "{repo_dir}:{tinygrad_dir}"
 PYTHONUNBUFFERED = "1"
-DEV = "AMD"
+DEV = "KFD+AMD:LLVM"
+HCQ2 = "1"
+AMD_AQL = "1"
 '''
 
 

@@ -527,7 +527,7 @@ DEV i32x8 wmma_i8_i32(i32x4 a, i32x4 b, i32x8 c) {
 }
 DEV float permlanex16_f32(float v) {
   i32 iv = __builtin_bit_cast(i32, v);
-  return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(iv, iv, 0x76543210u, 0xfedcba98u, false, false));
+  return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, iv, 0x76543210u, 0xfedcba98u, true, false));
 }
 
 // 0-LDS Wave32 in-register normalized Walsh-Hadamard transform of length 128 (exact tq2_rdna3.cuh math)

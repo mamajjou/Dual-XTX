@@ -41,6 +41,8 @@ from flash_next.kernels.compiler import (
     RDNA3_PRELUDE,
     KernelInspection,
     compile_and_inspect_gfx1100,
+    get_device_arch,
+    make_program_fxn,
 )
 
 
@@ -1165,20 +1167,29 @@ class MTPDrafter(BaseDrafter):
 # Custom gfx1100 AMDGPU Bare-Metal Kernels for MTP (Offline Compiled)
 # ---------------------------------------------------------------------------
 
-def mtp_hc_mix_read_src(n_embd: int = 2560, hc: int = 4, hc_lr: int = 320) -> str:
-    """RDNA3 gfx1100 fused Hyper-Connection per-stream RMSNorm + BF16 low-rank bottleneck down/inject."""
+def mtp_hc_mix_read_src(
+    n_embd: int = 2560,
+    hc: int = 4,
+    hc_lr: int = 320,
+    kernel_name: str = "mtp_hc_mix_read",
+) -> str:
+    """RDNA3 gfx1100 fused Hyper-Connection BF16 low-rank bottleneck down/inject.
+
+    Pointer-only ABI for TinyGrad Tensor.custom_kernel: `params[0] = do_inject`.
+    """
     hc_dim = hc * n_embd
     return RDNA3_PRELUDE + rf"""
-// Phase 1: Per-stream RMSNorm + BF16 low-rank down projection lo[k] = silu((xn . w_down[k]) / hc).
+// Phase 1: BF16 low-rank down projection lo[k] = silu((xn . w_down[k]) / hc).
 // Grid: {hc_lr + hc} workgroups of 256 threads (first {hc_lr} compute lo, last {hc} compute inject).
-KERNEL(mtp_hc_mix_read, 256)(
+KERNEL({kernel_name}, 256)(
     float* __restrict__ lo_out,
     float* __restrict__ inj_out,
     const float* __restrict__ xn,
     const u16* __restrict__ w_down,
     const u16* __restrict__ w_inject,
-    i32 do_inject
+    const i32* __restrict__ params
 ) {{
+  const i32 do_inject = params[0];
   const u32 k = wg_id();
   const u32 th = tid();
   const u32 wave = th >> 5;
@@ -1216,25 +1227,31 @@ KERNEL(mtp_hc_mix_read, 256)(
 """
 
 
-def mtp_s2_q2_moe_gemv_src(n_in: int = 2560, n_out: int = 1280) -> str:
+def mtp_s2_q2_moe_gemv_src(
+    n_in: int = 2560,
+    n_out: int = 1280,
+    kernel_name: str = "mtp_s2_q2_moe_gemv",
+) -> str:
     """RDNA3 gfx1100 S2 Q2_0 2-bit expert GEMV using v_dot4_i32_iu8 (sudot4).
 
     Unpacks 64-weight Q2_0 blocks (16 B of 2-bit codes + fp16 scale) and computes
     sum((c - 1) * dw * xq * dx) = dw * dx * (dot4_us(c, xq) - sum(xq)) in Wave32!
+    Pointer-only ABI for TinyGrad Tensor.custom_kernel: `params[0] = rows`.
     """
     assert n_in % 64 == 0
     n_blk64 = n_in // 64
     row_code_bytes = n_in // 4
     return RDNA3_PRELUDE + rf"""
 // One Wave32 per output row, 4 waves (128 threads) per workgroup.
-KERNEL(mtp_s2_q2_moe_gemv, 128)(
+KERNEL({kernel_name}, 128)(
     float* __restrict__ y,
     const u8* __restrict__ codes,
     const u16* __restrict__ scales,
     const i8* __restrict__ xq,
     const float* __restrict__ xd,
-    i32 rows
+    const i32* __restrict__ params
 ) {{
+  const i32 rows = params[0];
   const u32 lane = lane_id();
   const u32 wave = tid() >> 5;
   const u32 row = wg_id() * 4u + wave;
@@ -1296,25 +1313,28 @@ def mtp_window_qsa_attn_src(
     n_head_local: int = 12,
     head_dim: int = 256,
     mtp_window: int = 8192,
+    kernel_name: str = "mtp_window_qsa_attn",
 ) -> str:
     """RDNA3 gfx1100 Wave32 online-softmax QSA attention over `--mtp-window 8192` ring KV + output sigmoid gate.
 
     One workgroup of 128 threads (4 Wave32s) per 4 query heads (3 workgroups for 12 local heads):
       - Each lane owns 8 dims (256 / 32 = 8) of Q, O, and Q_gate in VGPRs.
-      - Streams ring K/V through 2 KB of LDS -> 0 register spills, high occupancy!
+      - Streams ring K/V through 2 KB of LDS using d16-safe aligned u32 loads -> 0 register spills!
+      - Pointer-only ABI for TinyGrad Tensor.custom_kernel: `params[0] = cur_pos`.
     """
     assert head_dim == 256
     ring_slots = mtp_window + 64
     scale = 1.0 / math.sqrt(head_dim)
     return RDNA3_PRELUDE + rf"""
-KERNEL(mtp_window_qsa_attn, 128)(
+KERNEL({kernel_name}, 128)(
     float* __restrict__ out,
     const float* __restrict__ q,
     const float* __restrict__ q_gate,
-    const f16* __restrict__ k_ring,
-    const f16* __restrict__ v_ring,
-    i32 cur_pos
+    const u16* __restrict__ k_ring,
+    const u16* __restrict__ v_ring,
+    const i32* __restrict__ params
 ) {{
+  const i32 cur_pos = params[0];
   const u32 th = tid();
   const u32 wave = th >> 5;
   const u32 lane = th & 31u;
@@ -1338,11 +1358,13 @@ KERNEL(mtp_window_qsa_attn, 128)(
   for (i32 kp = lo; kp <= cur_pos; kp++) {{
     const u32 slot = (u32)(kp % {ring_slots});
     const u64 base = (u64)slot * 256u;
-    // 128 threads load 256 fp16 elements (2 per thread) into LDS
-    s_k[th] = (float)k_ring[base + th];
-    s_k[th + 128u] = (float)k_ring[base + th + 128u];
-    s_v[th] = (float)v_ring[base + th];
-    s_v[th + 128u] = (float)v_ring[base + th + 128u];
+    // 128 threads load 256 fp16 elements (2 per thread = 1 aligned u32) into LDS (gfx1100 d16-safe)
+    const u32 kp2 = ld_u32((const u8*)(k_ring + base + th * 2u));
+    const u32 vp2 = ld_u32((const u8*)(v_ring + base + th * 2u));
+    s_k[th * 2u + 0u] = f16_to_f32(kp2 & 0xffffu);
+    s_k[th * 2u + 1u] = f16_to_f32(kp2 >> 16);
+    s_v[th * 2u + 0u] = f16_to_f32(vp2 & 0xffffu);
+    s_v[th * 2u + 1u] = f16_to_f32(vp2 >> 16);
     BAR();
 
     if (qh < {n_head_local}u) {{
@@ -1372,6 +1394,85 @@ KERNEL(mtp_window_qsa_attn, 128)(
   }}
 }}
 """
+
+
+def mtp_hc_mix_read(
+    xn: Any,
+    w_down: Any,
+    w_inject: Any,
+    params: Any,
+    *,
+    n_embd: int = 2560,
+    hc: int = 4,
+    hc_lr: int = 320,
+) -> Tuple[Any, Any]:
+    """Launch RDNA3 `mtp_hc_mix_read` via TinyGrad `Tensor.custom_kernel` -> (lo_out [hc_lr], inj_out [hc])."""
+    from tinygrad import Tensor, dtypes
+    from tinygrad.renderer import Estimates
+    dev, arch = xn.device, get_device_arch(xn.device)
+    kname = f"mtp_hc_mix_read_e{n_embd}_hc{hc}_lr{hc_lr}"
+    src = mtp_hc_mix_read_src(n_embd=n_embd, hc=hc, hc_lr=hc_lr, kernel_name=kname)
+    lo_out = Tensor.empty(hc_lr, dtype=dtypes.float32, device=dev)
+    inj_out = Tensor.empty(hc, dtype=dtypes.float32, device=dev)
+    est = Estimates(ops=(hc_lr + hc) * hc * n_embd * 2, mem=(hc_lr + hc) * hc * n_embd * 2)
+    outs = lo_out.custom_kernel(
+        inj_out, xn.reshape(-1), w_down.reshape(-1), w_inject.reshape(-1), params.reshape(-1),
+        fxn=make_program_fxn(kname, src, hc_lr + hc, 256, est, arch=arch),
+    )
+    return outs[0], outs[1]
+
+
+def mtp_s2_q2_moe_gemv(
+    codes: Any,
+    scales: Any,
+    xq: Any,
+    xd: Any,
+    params: Any,
+    *,
+    n_in: int = 2560,
+    n_out: int = 1280,
+) -> Any:
+    """Launch RDNA3 `mtp_s2_q2_moe_gemv` via TinyGrad `Tensor.custom_kernel` -> [n_out] f32."""
+    from tinygrad import Tensor, dtypes
+    from tinygrad.renderer import Estimates
+    dev, arch = codes.device, get_device_arch(codes.device)
+    kname = f"mtp_s2_q2_moe_gemv_k{n_in}"
+    src = mtp_s2_q2_moe_gemv_src(n_in=n_in, n_out=n_out, kernel_name=kname)
+    y = Tensor.empty(n_out, dtype=dtypes.float32, device=dev)
+    n_wg = (n_out + 3) // 4
+    est = Estimates(ops=n_out * n_in * 2, mem=n_out * (n_in // 4 + (n_in // 64) * 2))
+    return y.custom_kernel(
+        codes.reshape(-1), scales.reshape(-1), xq.reshape(-1), xd.reshape(-1), params.reshape(-1),
+        fxn=make_program_fxn(kname, src, n_wg, 128, est, arch=arch),
+    )[0]
+
+
+def mtp_window_qsa_attn(
+    q: Any,
+    q_gate: Any,
+    k_ring: Any,
+    v_ring: Any,
+    params: Any,
+    *,
+    n_head_local: int = 12,
+    head_dim: int = 256,
+    mtp_window: int = 8192,
+) -> Any:
+    """Launch RDNA3 `mtp_window_qsa_attn` via TinyGrad `Tensor.custom_kernel` -> [n_head_local, head_dim] f32."""
+    from tinygrad import Tensor, dtypes
+    from tinygrad.renderer import Estimates
+    dev, arch = q.device, get_device_arch(q.device)
+    kname = f"mtp_window_qsa_attn_h{n_head_local}_w{mtp_window}"
+    src = mtp_window_qsa_attn_src(
+        n_head_local=n_head_local, head_dim=head_dim, mtp_window=mtp_window, kernel_name=kname,
+    )
+    out = Tensor.empty(n_head_local * head_dim, dtype=dtypes.float32, device=dev)
+    n_wg = (n_head_local + 3) // 4
+    est = Estimates(ops=n_head_local * mtp_window * head_dim * 4, mem=mtp_window * head_dim * 4)
+    return out.custom_kernel(
+        q.reshape(-1), q_gate.reshape(-1), k_ring.reshape(-1), v_ring.reshape(-1), params.reshape(-1),
+        fxn=make_program_fxn(kname, src, n_wg, 128, est, arch=arch),
+    )[0].reshape(n_head_local, head_dim)
 
 
 def compile_all_mtp_kernels(

@@ -216,13 +216,13 @@ DEV void tcq_encode_4groups_paged(
     BAR();
   }
 
-  // 4. Argmin over 512 terminal states
+  // 4. Argmin over 512 terminal states (step=127 is odd -> final Viterbi costs live in `cost`, not `cost_b`!)
   float my_min_c = 1e30f;
   i32 my_best_s = 0;
   #pragma unroll
   for (u32 i = 0u; i < 8u; ++i) {
     const i32 s = (i32)(lt + i * 64u);
-    const float c = cost_b[s];
+    const float c = cost[s];
     if (c < my_min_c) { my_min_c = c; my_best_s = s; }
   }
   #pragma unroll
@@ -233,14 +233,14 @@ DEV void tcq_encode_4groups_paged(
   }
   if (lane == 0u) {
     red[w] = my_min_c;
-    ((i32*)cost)[w & 1u] = my_best_s;
+    ((i32*)cost_b)[w & 1u] = my_best_s;
   }
   BAR();
 
   // 5. Backtrack on lt == 0 for each of the 4 groups in parallel
   if (lt == 0u) {
     const float c0 = red[grp * 2u], c1 = red[grp * 2u + 1u];
-    i32 state = (c0 <= c1) ? ((i32*)cost)[0] : ((i32*)cost)[1];
+    i32 state = (c0 <= c1) ? ((i32*)cost_b)[0] : ((i32*)cost_b)[1];
     #pragma nounroll
     for (i32 step = 127; step >= 0; --step) {
       outputs[step] = (u8)(state >> 6);
@@ -612,10 +612,11 @@ KERNEL({kname}, 256)(
 def qsa_indexer_append_bf16_src(
   T: int,
   eps: float = 1e-6,
+  max_blocks: int = 0,
   kernel_name: Optional[str] = None,
 ) -> str:
   assert T >= 1
-  kname = kernel_name or f"qsa_indexer_append_bf16_t{T}"
+  kname = kernel_name or (f"qsa_indexer_append_bf16_t{T}" if max_blocks == 0 else f"qsa_indexer_append_bf16_t{T}_mb{max_blocks}")
   return _QSA_HEADER + rf"""
 KERNEL({kname}, 128)(
     u16* __restrict__ idx_pooled_bf16,
@@ -691,8 +692,12 @@ KERNEL({kname}, 128)(
         const float a = s_row[p], bv = s_row[d];
         out_v = a * sin_tab[toff + p] + bv * cos_tab[toff + p];
       }}
-      idx_pooled_bf16[(u64)b * 128ull + d]        = f32_to_bf16_bits(out_v);
-      idx_pooled_bf16[(u64)(b + 1u) * 128ull + d] = f32_to_bf16_bits(idx_dead[d]);
+      if ({max_blocks}u == 0u || b < {max_blocks}u) {{
+        idx_pooled_bf16[(u64)b * 128ull + d] = f32_to_bf16_bits(out_v);
+      }}
+      if ({max_blocks}u == 0u || (b + 1u) < {max_blocks}u) {{
+        idx_pooled_bf16[(u64)(b + 1u) * 128ull + d] = f32_to_bf16_bits(idx_dead[d]);
+      }}
       BAR();
     }}
   }}
@@ -2179,9 +2184,10 @@ def qsa_indexer_append_bf16(
 ) -> Tuple[Tensor, Tensor, Tensor]:
   """Append T raw indexer keys into BF16 pooled indexer cache (4-cell pooling + first-cell RoPE)."""
   T = int(idx_raw.shape[0])
+  max_blocks = int(idx_pooled_bf16.numel()) // IDX_KEY_DIM
   dev, arch = idx_raw.device, get_device_arch(idx_raw.device)
-  kname = f"qsa_indexer_append_bf16_t{T}"
-  src = qsa_indexer_append_bf16_src(T, eps=eps, kernel_name=kname)
+  kname = f"qsa_indexer_append_bf16_t{T}_mb{max_blocks}"
+  src = qsa_indexer_append_bf16_src(T, eps=eps, max_blocks=max_blocks, kernel_name=kname)
   prog = make_program_fxn(kname, src, 1, 128, Estimates(ops=T * 2048, mem=T * 1024), arch=arch)
   outs = idx_pooled_bf16.reshape(-1).custom_kernel(
     idx_tail.reshape(-1), idx_dead.reshape(-1),
