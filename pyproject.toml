@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flash-next-tinygrad"
+version = "0.1.0"
+description = "Pure TinyGrad 2-GPU TP+EP inference engine for Qwen3.8-Flash-Next (RDNA3 gfx1100)"
+requires-python = ">=3.11"
+dependencies = ["numpy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
