@@ -191,17 +191,15 @@ TQ_LUT_I8_C_DEF = _format_tq_lut_c_array()
 
 # Shared TQ2_T Wave32 decode helper (exact port of tq2_rdna3.cuh tq2_load_sub8 + tq2_row_dot_l0)
 _TQ2_DECODE_HELPERS = TQ_LUT_I8_C_DEF + r"""
-// Load 16 weights (4 trellis steps) for sub-lane t = (lane & 7) of one 128-weight block_tq2_t.
-// Single 32-bit load for qs[4t..4t+3] + Wave32 ds_bpermute shuffle for prev byte + 4 KB LDS s_lut.
-DEV void tq2_load_sub8(
-    const u8* __restrict__ bptr,
+// Decode 16 weights from pre-fetched raw 32-bit weight + scale words (allows batched VMEM clauses).
+DEV void tq2_load_sub8_from_raw(
+    u32 w,
+    u32 d16,
     u32 lane,
     u32 t,
     const u16* __restrict__ s_lut,
     u32 (&q)[4],
     float &d) {
-  const u32 w = ld_u32(bptr + 2u + 4u * t);
-  const u32 d16 = ld_u16(bptr);
   const u32 b0 = w & 0xffu;
   const u32 b1 = (w >> 8) & 0xffu;
   const u32 b2 = (w >> 16) & 0xffu;
@@ -220,6 +218,20 @@ DEV void tq2_load_sub8(
   q[2] = (u32)s_lut[x2 >> 21] | ((u32)s_lut[(x2 >> 10) & 2047u] << 16);
   q[3] = (u32)s_lut[x3 >> 21] | ((u32)s_lut[(x3 >> 10) & 2047u] << 16);
   d = f16_to_f32(d16);
+}
+
+// Load 16 weights (4 trellis steps) for sub-lane t = (lane & 7) of one 128-weight block_tq2_t.
+// Single 32-bit global loads (0 flat_load) + Wave32 ds_bpermute shuffle for prev byte + 4 KB LDS s_lut.
+DEV void tq2_load_sub8(
+    const u8* __restrict__ bptr,
+    u32 lane,
+    u32 t,
+    const u16* __restrict__ s_lut,
+    u32 (&q)[4],
+    float &d) {
+  const u32 w = ld_u32(bptr + 2u + 4u * t);
+  const u32 d16 = ld_u32(bptr) & 0xffffu;
+  tq2_load_sub8_from_raw(w, d16, lane, t, s_lut, q, d);
 }
 
 // Compute dot of one TQ2_T weight row (NB blocks of 128 weights) against up to NC block_q8_1 rows from L0D.
@@ -247,12 +259,9 @@ DEV void tq2_row_dot_l0(
     for (u32 c = 0u; c < NC; ++c) {
       if (EXACT_N || c < n) {
         const u8* b8 = xq + (u64)(tok_blk_off[c] + xb) * 36ull;
-        const float dx = f16_to_f32(ld_u16(b8)) * TQ_LUT_I8_SCALE;
+        const float dx = f16_to_f32(ld_u32(b8)) * TQ_LUT_I8_SCALE;
         const u32x4 xv = ld_u32x4(b8 + 4u + q_off);
-        i32 sumi = dot4_ss(q[0], xv.x, 0);
-        sumi = dot4_ss(q[1], xv.y, sumi);
-        sumi = dot4_ss(q[2], xv.z, sumi);
-        sumi = dot4_ss(q[3], xv.w, sumi);
+        const i32 sumi = dot16_ss((u32x4){q[0], q[1], q[2], q[3]}, xv);
         acc[c] += (d * dx) * (float)sumi;
       }
     }
@@ -272,23 +281,161 @@ DEV void tq2_row_dot_l0(
 # -----------------------------------------------------------------------------
 
 def router_logits_src(T: int, *, has_sh_gate: bool = True, name: str = "router_logits") -> str:
-  """Compute router logits[T, 512] = x[T, 2560] @ W_router[512, 2560].T (+ optional sh_logit[T])."""
+  """Compute router logits[T, 512] = x[T, 2560] @ W_router[512, 2560].T (+ optional sh_logit[T]).
+
+  T <= 4: 256 WGs x 128t (2 experts/WG, 2 waves/expert) for high CU saturation.
+  5 <= T <= 16: 128 WGs x 128t reading W_router once across all T tokens.
+  16 < T < 512: tiled 16x32 / 32x32 FP32 GEMM.
+  T >= 512: pipelined 64x64x16 (4x4 outputs/thread, conflict-free LDS) FP32 GEMM.
+  """
   sh_params = ", float* __restrict__ sh_logit, const float* __restrict__ w_sh_gate" if has_sh_gate else ""
-  N_WGS_PER_TOK = 65 if has_sh_gate else 64
-  return RDNA3_PRELUDE + rf"""
-KERNEL({name}, 256)(
+  if T <= 4:
+    sh_block = ""
+    if has_sh_gate:
+      sh_block = rf"""
+  if (b == 256u) {{
+    float acc[{T}];
+    #pragma unroll
+    for (u32 tk = 0u; tk < {T}u; ++tk) acc[tk] = 0.0f;
+    #pragma clang loop unroll(disable)
+    for (u32 k = wave * 128u + lane * 4u; k < {N_EMBD}u; k += 512u) {{
+      const f32x4 wv = ld_f32x4(w_sh_gate + k);
+      #pragma unroll
+      for (u32 tk = 0u; tk < {T}u; ++tk) {{
+        const f32x4 xv = ld_f32x4(x + (u64)tk * {N_EMBD}ull + k);
+        acc[tk] += xv[0] * wv[0] + xv[1] * wv[1] + xv[2] * wv[2] + xv[3] * wv[3];
+      }}
+    }}
+    #pragma unroll
+    for (u32 tk = 0u; tk < {T}u; ++tk) {{
+      const float ws = wave_sum(acc[tk]);
+      if (lane == 0u) s_sh[wave * {T}u + tk] = ws;
+    }}
+    BAR();
+    if (t_id < {T}u) {{
+      float s = 0.0f;
+      #pragma unroll
+      for (u32 w = 0u; w < 4u; ++w) s += s_sh[w * {T}u + t_id];
+      sh_logit[t_id] = s;
+    }}
+    return;
+  }}"""
+    return RDNA3_PRELUDE + rf"""
+KERNEL({name}, 128)(
     float* __restrict__ logits{sh_params},
     const float* __restrict__ x,
     const float* __restrict__ W_router) {{
+  {"__attribute__((shared)) float s_sh[4 * " + str(T) + "];" if has_sh_gate else ""}
+  __attribute__((shared)) float s_ep[2][2][{T}];
+  const u32 t_id = tid();
   const u32 lane = lane_id();
-  const u32 wave = tid() >> 5;
-  const u32 tok = wg_id() / {N_WGS_PER_TOK}u;
-  const u32 blk = wg_id() % {N_WGS_PER_TOK}u;
-  if (tok >= {T}u) return;
-  const float* xr = x + (u64)tok * {N_EMBD}ull;
-  {rf'''
-  if (blk == 64u) {{
-    if (wave != 0u) return;
+  const u32 wave = t_id >> 5;
+  const u32 b = wg_id();{sh_block}
+  const u32 el = wave >> 1;
+  const u32 kh = wave & 1u;
+  const u32 exp_id = b * 2u + el;
+  const float* wr = W_router + (u64)exp_id * {N_EMBD}ull;
+  float acc[{T}];
+  #pragma unroll
+  for (u32 tk = 0u; tk < {T}u; ++tk) acc[tk] = 0.0f;
+  const u32 k_start = kh * {N_EMBD // 2}u + lane * 4u;
+  const u32 k_end = (kh + 1u) * {N_EMBD // 2}u;
+  #pragma clang loop unroll(disable)
+  for (u32 k = k_start; k < k_end; k += 128u) {{
+    const f32x4 wv = ld_f32x4(wr + k);
+    #pragma unroll
+    for (u32 tk = 0u; tk < {T}u; ++tk) {{
+      const f32x4 xv = ld_f32x4(x + (u64)tk * {N_EMBD}ull + k);
+      acc[tk] += xv[0] * wv[0] + xv[1] * wv[1] + xv[2] * wv[2] + xv[3] * wv[3];
+    }}
+  }}
+  #pragma unroll
+  for (u32 tk = 0u; tk < {T}u; ++tk) {{
+    const float s = wave_sum(acc[tk]);
+    if (lane == 0u) s_ep[el][kh][tk] = s;
+  }}
+  BAR();
+  if (t_id < 2u * {T}u) {{
+    const u32 el_o = t_id / {T}u;
+    const u32 tk_o = t_id - el_o * {T}u;
+    logits[(u64)tk_o * {N_EXPERT}ull + b * 2u + el_o] = s_ep[el_o][0][tk_o] + s_ep[el_o][1][tk_o];
+  }}
+}}
+"""
+
+  if T <= 16:
+    sh_block = ""
+    if has_sh_gate:
+      sh_block = rf"""
+  if (b == 128u) {{
+    float acc[{T}];
+    #pragma unroll
+    for (u32 tk = 0u; tk < {T}u; ++tk) acc[tk] = 0.0f;
+    #pragma clang loop unroll(disable)
+    for (u32 k = wave * 128u + lane * 4u; k < {N_EMBD}u; k += 512u) {{
+      const f32x4 wv = ld_f32x4(w_sh_gate + k);
+      #pragma unroll
+      for (u32 tk = 0u; tk < {T}u; ++tk) {{
+        const f32x4 xv = ld_f32x4(x + (u64)tk * {N_EMBD}ull + k);
+        acc[tk] += xv[0] * wv[0] + xv[1] * wv[1] + xv[2] * wv[2] + xv[3] * wv[3];
+      }}
+    }}
+    #pragma unroll
+    for (u32 tk = 0u; tk < {T}u; ++tk) {{
+      const float ws = wave_sum(acc[tk]);
+      if (lane == 0u) s_sh[wave * {T}u + tk] = ws;
+    }}
+    BAR();
+    if (t_id < {T}u) {{
+      float s = 0.0f;
+      #pragma unroll
+      for (u32 w = 0u; w < 4u; ++w) s += s_sh[w * {T}u + t_id];
+      sh_logit[t_id] = s;
+    }}
+    return;
+  }}"""
+    return RDNA3_PRELUDE + rf"""
+KERNEL({name}, 128)(
+    float* __restrict__ logits{sh_params},
+    const float* __restrict__ x,
+    const float* __restrict__ W_router) {{
+  {"__attribute__((shared)) float s_sh[4 * " + str(T) + "];" if has_sh_gate else ""}
+  const u32 t_id = tid();
+  const u32 lane = lane_id();
+  const u32 wave = t_id >> 5;
+  const u32 b = wg_id();{sh_block}
+  const u32 exp_id = b * 4u + wave;
+  const float* wr = W_router + (u64)exp_id * {N_EMBD}ull;
+  float acc[{T}];
+  #pragma unroll
+  for (u32 tk = 0u; tk < {T}u; ++tk) acc[tk] = 0.0f;
+  #pragma clang loop unroll(disable)
+  for (u32 k = lane * 4u; k < {N_EMBD}u; k += 128u) {{
+    const f32x4 wv = ld_f32x4(wr + k);
+    #pragma unroll
+    for (u32 tk = 0u; tk < {T}u; ++tk) {{
+      const f32x4 xv = ld_f32x4(x + (u64)tk * {N_EMBD}ull + k);
+      acc[tk] += xv[0] * wv[0] + xv[1] * wv[1] + xv[2] * wv[2] + xv[3] * wv[3];
+    }}
+  }}
+  #pragma unroll
+  for (u32 tk = 0u; tk < {T}u; ++tk) {{
+    const float s = wave_sum(acc[tk]);
+    if (lane == 0u) logits[(u64)tk * {N_EXPERT}ull + exp_id] = s;
+  }}
+}}
+"""
+
+  if T >= 512:
+    NT = (T + 63) // 64
+    NGEMM = NT * 8
+    sh_pf_block = ""
+    if has_sh_gate:
+      sh_pf_block = rf"""
+  if (b >= {NGEMM}u) {{
+    const u32 tok = (b - {NGEMM}u) * 8u + wave;
+    if (tok >= {T}u) return;
+    const float* xr = x + (u64)tok * {N_EMBD}ull;
     float acc = 0.0f;
     #pragma clang loop unroll(disable)
     for (u32 k = lane * 4u; k < {N_EMBD}u; k += 128u) {{
@@ -299,76 +446,215 @@ KERNEL({name}, 256)(
     acc = wave_sum(acc);
     if (lane == 0u) sh_logit[tok] = acc;
     return;
-  }}''' if has_sh_gate else ""}
-  const u32 exp_id = blk * 8u + wave;
-  const float* wr = W_router + (u64)exp_id * {N_EMBD}ull;
-  float acc = 0.0f;
+  }}"""
+    return RDNA3_PRELUDE + rf"""
+KERNEL({name}, 256)(
+    float* __restrict__ logits{sh_params},
+    const float* __restrict__ x,
+    const float* __restrict__ W_router) {{
+  __attribute__((shared)) float sx[32][64];
+  __attribute__((shared)) float sw[32][64];
+  const u32 t_id = tid();
+  const u32 lane = lane_id();
+  const u32 wave = t_id >> 5;
+  const u32 b = wg_id();{sh_pf_block}
+
+  const u32 t0 = (b >> 3) * 64u;
+  const u32 e0 = (b & 7u) * 64u;
+  const u32 lr = t_id >> 2;
+  const u32 lc = (t_id & 3u) * 4u;
+  const u32 ty = t_id >> 4;
+  const u32 tx = t_id & 15u;
+  const u32 gt = (t0 + lr < {T}u) ? (t0 + lr) : ({T - 1}u);
+  const float* xp = x + (u64)gt * {N_EMBD}ull + lc;
+  const float* wp = W_router + (u64)(e0 + lr) * {N_EMBD}ull + lc;
+
+  f32x4 xv0 = ld_f32x4(xp);
+  f32x4 xv1 = ld_f32x4(xp + 16u);
+  f32x4 wv0 = ld_f32x4(wp);
+  f32x4 wv1 = ld_f32x4(wp + 16u);
+  float c[4][4];
+  #pragma unroll
+  for (u32 m = 0u; m < 4u; ++m)
+    #pragma unroll
+    for (u32 n = 0u; n < 4u; ++n) c[m][n] = 0.0f;
+
   #pragma clang loop unroll(disable)
-  for (u32 k = lane * 4u; k < {N_EMBD}u; k += 128u) {{
-    const f32x4 xv = ld_f32x4(xr + k);
-    const f32x4 wv = ld_f32x4(wr + k);
-    acc += xv[0] * wv[0] + xv[1] * wv[1] + xv[2] * wv[2] + xv[3] * wv[3];
+  for (u32 k = 0u; k < {N_EMBD}u; k += 32u) {{
+    sx[lc + 0u][lr]  = xv0[0]; sx[lc + 1u][lr]  = xv0[1]; sx[lc + 2u][lr]  = xv0[2]; sx[lc + 3u][lr]  = xv0[3];
+    sx[lc + 16u][lr] = xv1[0]; sx[lc + 17u][lr] = xv1[1]; sx[lc + 18u][lr] = xv1[2]; sx[lc + 19u][lr] = xv1[3];
+    sw[lc + 0u][lr]  = wv0[0]; sw[lc + 1u][lr]  = wv0[1]; sw[lc + 2u][lr]  = wv0[2]; sw[lc + 3u][lr]  = wv0[3];
+    sw[lc + 16u][lr] = wv1[0]; sw[lc + 17u][lr] = wv1[1]; sw[lc + 18u][lr] = wv1[2]; sw[lc + 19u][lr] = wv1[3];
+    BAR();
+    if (k + 32u < {N_EMBD}u) {{
+      xv0 = ld_f32x4(xp + k + 32u);
+      xv1 = ld_f32x4(xp + k + 48u);
+      wv0 = ld_f32x4(wp + k + 32u);
+      wv1 = ld_f32x4(wp + k + 48u);
+    }}
+    #pragma unroll
+    for (u32 kk = 0u; kk < 32u; ++kk) {{
+      const f32x4 x4 = ld_f32x4(&sx[kk][ty * 4u]);
+      const f32x4 w4 = ld_f32x4(&sw[kk][tx * 4u]);
+      #pragma unroll
+      for (u32 m = 0u; m < 4u; ++m) {{
+        c[m][0] += x4[m] * w4[0];
+        c[m][1] += x4[m] * w4[1];
+        c[m][2] += x4[m] * w4[2];
+        c[m][3] += x4[m] * w4[3];
+      }}
+    }}
+    BAR();
   }}
-  acc = wave_sum(acc);
-  if (lane == 0u) logits[(u64)tok * {N_EXPERT}ull + exp_id] = acc;
+  #pragma unroll
+  for (u32 m = 0u; m < 4u; ++m) {{
+    const u32 gt_o = t0 + ty * 4u + m;
+    if (gt_o < {T}u) {{
+      st_f32x4(logits + (u64)gt_o * {N_EXPERT}ull + e0 + tx * 4u, (f32x4){{c[m][0], c[m][1], c[m][2], c[m][3]}});
+    }}
+  }}
+}}
+"""
+
+  T_BLK = 16 if T <= 128 else 32
+  NT = (T + T_BLK - 1) // T_BLK
+  NGEMM = NT * 16
+  sh_pf_block = ""
+  if has_sh_gate:
+    sh_pf_block = rf"""
+  if (b >= {NGEMM}u) {{
+    const u32 tok = (b - {NGEMM}u) * 8u + wave;
+    if (tok >= {T}u) return;
+    const float* xr = x + (u64)tok * {N_EMBD}ull;
+    float acc = 0.0f;
+    #pragma clang loop unroll(disable)
+    for (u32 k = lane * 4u; k < {N_EMBD}u; k += 128u) {{
+      const f32x4 xv = ld_f32x4(xr + k);
+      const f32x4 wv = ld_f32x4(w_sh_gate + k);
+      acc += xv[0] * wv[0] + xv[1] * wv[1] + xv[2] * wv[2] + xv[3] * wv[3];
+    }}
+    acc = wave_sum(acc);
+    if (lane == 0u) sh_logit[tok] = acc;
+    return;
+  }}"""
+
+  if T_BLK == 16:
+    load_x = rf"""if (t_id < 128u) {{
+      const u32 gt = (t0 + lr < {T}u) ? (t0 + lr) : ({T - 1}u);
+      st_f32x4(&sx[lr][lc], ld_f32x4(x + (u64)gt * {N_EMBD}ull + lc + k));
+    }}"""
+    compute_acc = """float c0 = 0.0f, c1 = 0.0f;"""
+    mac_body = """
+    #pragma unroll
+    for (u32 kk = 0u; kk < 32u; ++kk) {
+      const float xv = sx[ty][kk];
+      c0 += xv * sw[tx][kk];
+      c1 += xv * sw[tx + 16u][kk];
+    }"""
+    store_body = rf"""if (t0 + ty < {T}u) {{
+    logits[(u64)(t0 + ty) * {N_EXPERT}ull + e0 + tx] = c0;
+    logits[(u64)(t0 + ty) * {N_EXPERT}ull + e0 + tx + 16u] = c1;
+  }}"""
+  else:
+    load_x = rf"""{{
+      const u32 gt = (t0 + lr < {T}u) ? (t0 + lr) : ({T - 1}u);
+      st_f32x4(&sx[lr][lc], ld_f32x4(x + (u64)gt * {N_EMBD}ull + lc + k));
+    }}"""
+    compute_acc = """float c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;"""
+    mac_body = """
+    #pragma unroll
+    for (u32 kk = 0u; kk < 32u; ++kk) {
+      const float x0 = sx[ty][kk], x1 = sx[ty + 16u][kk];
+      const float w0 = sw[tx][kk], w1 = sw[tx + 16u][kk];
+      c00 += x0 * w0; c01 += x0 * w1;
+      c10 += x1 * w0; c11 += x1 * w1;
+    }"""
+    store_body = rf"""if (t0 + ty < {T}u) {{
+    logits[(u64)(t0 + ty) * {N_EXPERT}ull + e0 + tx] = c00;
+    logits[(u64)(t0 + ty) * {N_EXPERT}ull + e0 + tx + 16u] = c01;
+  }}
+  if (t0 + ty + 16u < {T}u) {{
+    logits[(u64)(t0 + ty + 16u) * {N_EXPERT}ull + e0 + tx] = c10;
+    logits[(u64)(t0 + ty + 16u) * {N_EXPERT}ull + e0 + tx + 16u] = c11;
+  }}"""
+
+  return RDNA3_PRELUDE + rf"""
+KERNEL({name}, 256)(
+    float* __restrict__ logits{sh_params},
+    const float* __restrict__ x,
+    const float* __restrict__ W_router) {{
+  __attribute__((shared)) float sx[{T_BLK}][33];
+  __attribute__((shared)) float sw[32][33];
+  const u32 t_id = tid();
+  const u32 lane = lane_id();
+  const u32 wave = t_id >> 5;
+  const u32 b = wg_id();{sh_pf_block}
+
+  const u32 t0 = (b / 16u) * {T_BLK}u;
+  const u32 e0 = (b % 16u) * 32u;
+  const u32 lr = t_id >> 3;
+  const u32 lc = (t_id & 7u) * 4u;
+  const u32 ty = t_id >> 4;
+  const u32 tx = t_id & 15u;
+  const float* wp = W_router + (u64)(e0 + lr) * {N_EMBD}ull + lc;
+  {compute_acc}
+  #pragma clang loop unroll(disable)
+  for (u32 k = 0u; k < {N_EMBD}u; k += 32u) {{
+    {load_x}
+    st_f32x4(&sw[lr][lc], ld_f32x4(wp + k));
+    BAR();{mac_body}
+    BAR();
+  }}
+  {store_body}
 }}
 """
 
 
 def router_topk_src(T: int, *, name: str = "router_topk") -> str:
-  """Exact Qwen3.8-Flash-Next softmax over 512 experts -> top-10 -> re-normalize weights."""
+  """0-LDS Wave32 in-register softmax over 512 experts -> top-10 -> re-normalize weights (8 tokens/WG)."""
   return RDNA3_PRELUDE + rf"""
 KERNEL({name}, 256)(
     i32* __restrict__ top_idx,
     float* __restrict__ top_w,
     const float* __restrict__ logits) {{
-  __attribute__((shared)) float s_p[{N_EXPERT}];
-  __attribute__((shared)) float s_v[8];
-  __attribute__((shared)) i32 s_i[8];
-
-  const u32 tok = wg_id();
-  if (tok >= {T}u) return;
   const u32 t_id = tid();
   const u32 lane = lane_id();
   const u32 wave = t_id >> 5;
+  const u32 tok = wg_id() * 8u + wave;
+  if (tok >= {T}u) return;
+
   const float* lrow = logits + (u64)tok * {N_EXPERT}ull;
-
-  const float l0 = lrow[t_id];
-  const float l1 = lrow[t_id + 256u];
-  float wm = wave_max(__builtin_fmaxf(l0, l1));
-  if (lane == 0u) s_v[wave] = wm;
-  BAR();
-  if (t_id == 0u) {{
-    float m = s_v[0];
-    for (u32 w = 1u; w < 8u; ++w) m = __builtin_fmaxf(m, s_v[w]);
-    s_v[0] = m;
+  float vals[16];
+  float mx = -1e38f;
+  #pragma unroll
+  for (u32 i = 0u; i < 16u; ++i) {{
+    vals[i] = lrow[lane + i * 32u];
+    mx = __builtin_fmaxf(mx, vals[i]);
   }}
-  BAR();
-  const float gmax = s_v[0];
-
-  const float e0 = fast_expf(l0 - gmax);
-  const float e1 = fast_expf(l1 - gmax);
-  const float ws = wave_sum(e0 + e1);
-  if (lane == 0u) s_v[wave] = ws;
-  BAR();
-  if (t_id == 0u) {{
-    float z = 0.0f;
-    for (u32 w = 0u; w < 8u; ++w) z += s_v[w];
-    s_v[0] = 1.0f / z;
+  mx = wave_max(mx);
+  float sum = 0.0f;
+  #pragma unroll
+  for (u32 i = 0u; i < 16u; ++i) {{
+    vals[i] = fast_expf(vals[i] - mx);
+    sum += vals[i];
   }}
-  BAR();
-  const float inv_z = s_v[0];
-  s_p[t_id] = e0 * inv_z;
-  s_p[t_id + 256u] = e1 * inv_z;
-  BAR();
+  const float inv_z = 1.0f / wave_sum(sum);
+  #pragma unroll
+  for (u32 i = 0u; i < 16u; ++i) {{
+    vals[i] *= inv_z;
+    if (!(vals[i] == vals[i])) vals[i] = -1e38f;
+  }}
 
+  float sel_w = 0.0f;
+  i32 sel_id = 0;
   #pragma clang loop unroll(disable)
   for (u32 k = 0u; k < {TOP_K}u; ++k) {{
-    float v0 = s_p[t_id];
-    float v1 = s_p[t_id + 256u];
-    float bv = v0;
-    i32 bi = (i32)t_id;
-    if (v1 > bv) {{ bv = v1; bi = (i32)(t_id + 256u); }}
+    float bv = vals[0];
+    i32 bi = (i32)lane;
+    #pragma unroll
+    for (u32 i = 1u; i < 16u; ++i) {{
+      if (vals[i] > bv) {{ bv = vals[i]; bi = (i32)(lane + i * 32u); }}
+    }}
     {{
       float ov; i32 oi;
       ov = shfl_xor_c_f32<16u>(bv); oi = shfl_xor_c_i32<16u>(bi);
@@ -382,25 +668,14 @@ KERNEL({name}, 256)(
       ov = shfl_xor_c_f32<1u>(bv);  oi = shfl_xor_c_i32<1u>(bi);
       if (ov > bv || (ov == bv && oi < bi)) {{ bv = ov; bi = oi; }}
     }}
-    if (lane == 0u) {{ s_v[wave] = bv; s_i[wave] = bi; }}
-    BAR();
-    if (t_id == 0u) {{
-      float gv = s_v[0]; i32 gi = s_i[0];
-      for (u32 w = 1u; w < 8u; ++w) {{
-        if (s_v[w] > gv || (s_v[w] == gv && s_i[w] < gi)) {{ gv = s_v[w]; gi = s_i[w]; }}
-      }}
-      top_idx[(u64)tok * {TOP_K}ull + k] = gi;
-      top_w[(u64)tok * {TOP_K}ull + k] = gv;
-      s_p[gi] = -1.0f;
-    }}
-    BAR();
+    if ((u32)(bi & 31) == lane) vals[bi >> 5] = -1e38f;
+    if (lane == k) {{ sel_w = bv; sel_id = bi; }}
   }}
-
-  if (t_id == 0u) {{
-    float sel_sum = 0.0f;
-    for (u32 k = 0u; k < {TOP_K}u; ++k) sel_sum += top_w[(u64)tok * {TOP_K}ull + k];
-    const float inv_sel = (sel_sum > 0.0f) ? (1.0f / sel_sum) : 0.0f;
-    for (u32 k = 0u; k < {TOP_K}u; ++k) top_w[(u64)tok * {TOP_K}ull + k] *= inv_sel;
+  const float sel_sum = wave_sum(sel_w);
+  const float inv_sel = (sel_sum > 0.0f) ? (1.0f / sel_sum) : 0.0f;
+  if (lane < {TOP_K}u) {{
+    top_idx[(u64)tok * {TOP_K}ull + lane] = sel_id;
+    top_w[(u64)tok * {TOP_K}ull + lane] = sel_w * inv_sel;
   }}
 }}
 """
@@ -474,6 +749,158 @@ KERNEL({name}, 256)(
 """
 
 
+def router_topk_group_decode_fused_src(
+  T: int,
+  *,
+  e_start: int = 0,
+  n_local_experts: int = N_EXPERT_LOCAL,
+  name: str = "router_topk_group_decode_fused",
+) -> str:
+  """Single-WG fused Wave32 Softmax + Top-10 + parallel EP=2 local-rank grouping for T <= 16 decode."""
+  assert 1 <= T <= 16 and n_local_experts <= 256
+  MAX_PAIRS = T * TOP_K
+  return RDNA3_PRELUDE + rf"""
+KERNEL({name}, 256)(
+    i32* __restrict__ top_idx,
+    float* __restrict__ top_w,
+    i32* __restrict__ grp_exp,
+    i32* __restrict__ grp_start,
+    i32* __restrict__ n_groups,
+    i32* __restrict__ ent_tok,
+    i32* __restrict__ ent_slot,
+    float* __restrict__ ent_weight,
+    const float* __restrict__ logits) {{
+  __attribute__((shared)) u32 s_cnt[256];
+  __attribute__((shared)) u32 s_off[256];
+  __attribute__((shared)) i32 s_tid[{MAX_PAIRS}];
+  __attribute__((shared)) float s_tw[{MAX_PAIRS}];
+  __attribute__((shared)) u32 s_wa[8];
+  __attribute__((shared)) u32 s_wc[8];
+  __attribute__((shared)) u32 s_wa_off[8];
+  __attribute__((shared)) u32 s_wc_off[8];
+  const u32 t_id = tid();
+  const u32 lane = lane_id();
+  const u32 wave = t_id >> 5;
+  s_cnt[t_id] = 0u;
+  s_off[t_id] = 0u;
+  BAR();
+
+  for (u32 tok = wave; tok < {T}u; tok += 8u) {{
+    const float* lrow = logits + (u64)tok * {N_EXPERT}ull;
+    float vals[16];
+    float mx = -1e38f;
+    #pragma unroll
+    for (u32 i = 0u; i < 16u; ++i) {{
+      vals[i] = lrow[lane + i * 32u];
+      mx = __builtin_fmaxf(mx, vals[i]);
+    }}
+    mx = wave_max(mx);
+    float sum = 0.0f;
+    #pragma unroll
+    for (u32 i = 0u; i < 16u; ++i) {{
+      vals[i] = fast_expf(vals[i] - mx);
+      sum += vals[i];
+    }}
+    const float inv_z = 1.0f / wave_sum(sum);
+    #pragma unroll
+    for (u32 i = 0u; i < 16u; ++i) {{
+      vals[i] *= inv_z;
+      if (!(vals[i] == vals[i])) vals[i] = -1e38f;
+    }}
+
+    float sel_w = 0.0f;
+    i32 sel_id = 0;
+    #pragma clang loop unroll(disable)
+    for (u32 k = 0u; k < {TOP_K}u; ++k) {{
+      float bv = vals[0];
+      i32 bi = (i32)lane;
+      #pragma unroll
+      for (u32 i = 1u; i < 16u; ++i) {{
+        if (vals[i] > bv) {{ bv = vals[i]; bi = (i32)(lane + i * 32u); }}
+      }}
+      {{
+        float ov; i32 oi;
+        ov = shfl_xor_c_f32<16u>(bv); oi = shfl_xor_c_i32<16u>(bi);
+        if (ov > bv || (ov == bv && oi < bi)) {{ bv = ov; bi = oi; }}
+        ov = shfl_xor_c_f32<8u>(bv);  oi = shfl_xor_c_i32<8u>(bi);
+        if (ov > bv || (ov == bv && oi < bi)) {{ bv = ov; bi = oi; }}
+        ov = shfl_xor_c_f32<4u>(bv);  oi = shfl_xor_c_i32<4u>(bi);
+        if (ov > bv || (ov == bv && oi < bi)) {{ bv = ov; bi = oi; }}
+        ov = shfl_xor_c_f32<2u>(bv);  oi = shfl_xor_c_i32<2u>(bi);
+        if (ov > bv || (ov == bv && oi < bi)) {{ bv = ov; bi = oi; }}
+        ov = shfl_xor_c_f32<1u>(bv);  oi = shfl_xor_c_i32<1u>(bi);
+        if (ov > bv || (ov == bv && oi < bi)) {{ bv = ov; bi = oi; }}
+      }}
+      if ((u32)(bi & 31) == lane) vals[bi >> 5] = -1e38f;
+      if (lane == k) {{ sel_w = bv; sel_id = bi; }}
+    }}
+    const float sel_sum = wave_sum(sel_w);
+    const float inv_sel = (sel_sum > 0.0f) ? (1.0f / sel_sum) : 0.0f;
+    if (lane < {TOP_K}u) {{
+      const float wn = sel_w * inv_sel;
+      const u32 slot = tok * {TOP_K}u + lane;
+      top_idx[slot] = sel_id;
+      top_w[slot] = wn;
+      s_tid[slot] = sel_id;
+      s_tw[slot] = wn;
+      const i32 loc = sel_id - {e_start};
+      if (loc >= 0 && loc < {n_local_experts}) {{
+        __atomic_fetch_add(&s_cnt[loc], 1u, __ATOMIC_RELAXED);
+      }}
+    }}
+  }}
+  BAR();
+
+  // Parallel 8-wave compaction + prefix sum over all 256 local experts (zero serial loop).
+  const u32 c = (t_id < {n_local_experts}u) ? s_cnt[t_id] : 0u;
+  const u32 act = (c > 0u) ? 1u : 0u;
+  u32 pa = act, pc = c;
+  #pragma unroll
+  for (u32 d = 1u; d < 32u; d <<= 1) {{
+    const u32 src_l = (lane >= d) ? (lane - d) : 0u;
+    const u32 oa = shfl_idx_u32(pa, src_l);
+    const u32 oc = shfl_idx_u32(pc, src_l);
+    if (lane >= d) {{ pa += oa; pc += oc; }}
+  }}
+  const u32 ex_a = pa - act;
+  const u32 ex_c = pc - c;
+  if (lane == 31u) {{ s_wa[wave] = pa; s_wc[wave] = pc; }}
+  BAR();
+  if (t_id < 8u) {{
+    u32 sa = 0u, sc = 0u;
+    for (u32 w = 0u; w < t_id; ++w) {{ sa += s_wa[w]; sc += s_wc[w]; }}
+    s_wa_off[t_id] = sa;
+    s_wc_off[t_id] = sc;
+    if (t_id == 7u) {{
+      const u32 tot_a = sa + s_wa[7];
+      const u32 tot_c = sc + s_wc[7];
+      n_groups[0] = (i32)tot_a;
+      grp_start[tot_a] = (i32)tot_c;
+    }}
+  }}
+  BAR();
+  if (act > 0u) {{
+    const u32 g = s_wa_off[wave] + ex_a;
+    const u32 off = s_wc_off[wave] + ex_c;
+    grp_exp[g] = (i32)t_id;
+    grp_start[g] = (i32)off;
+    s_off[t_id] = off;
+  }}
+  BAR();
+
+  if (t_id < {MAX_PAIRS}u) {{
+    const i32 loc = s_tid[t_id] - {e_start};
+    if (loc >= 0 && loc < {n_local_experts}) {{
+      const u32 dst = __atomic_fetch_add(&s_off[loc], 1u, __ATOMIC_RELAXED);
+      ent_tok[dst] = (i32)(t_id / {TOP_K}u);
+      ent_slot[dst] = (i32)t_id;
+      ent_weight[dst] = s_tw[t_id];
+    }}
+  }}
+}}
+"""
+
+
 def moe_prefill_group_tiles_src(
   T: int,
   *,
@@ -482,7 +909,7 @@ def moe_prefill_group_tiles_src(
   tile_rows: int = 128,
   name: str = "moe_prefill_group_tiles",
 ) -> str:
-  """EP=2 prefill grouping + Zipf-balanced (largest-expert-first) 128-token tile builder."""
+  """EP=2 prefill grouping + parallel bitonic Zipf-balanced tile builder."""
   assert T >= 1 and n_local_experts <= 256
   TOTAL_PAIRS = T * TOP_K
   return RDNA3_PRELUDE + rf"""
@@ -496,12 +923,15 @@ KERNEL({name}, 256)(
     const float* __restrict__ top_w) {{
   __attribute__((shared)) u32 s_cnt[256];
   __attribute__((shared)) u32 s_off[256];
-  __attribute__((shared)) u32 s_order[256];
   __attribute__((shared)) u32 s_start[256];
+  __attribute__((shared)) u32 s_key[256];
+  __attribute__((shared)) u32 s_wsum[8];
+  __attribute__((shared)) u32 s_woff[8];
   const u32 t_id = tid();
+  const u32 lane = lane_id();
+  const u32 wave = t_id >> 5;
   s_cnt[t_id] = 0u;
   s_off[t_id] = 0u;
-  s_order[t_id] = t_id;
   BAR();
 
   for (u32 idx = t_id; idx < {TOTAL_PAIRS}u; idx += 256u) {{
@@ -512,52 +942,259 @@ KERNEL({name}, 256)(
   }}
   BAR();
 
-  if (t_id == 0u) {{
-    u32 cur = 0u;
-    u32 n_active = 0u;
-    for (u32 e = 0u; e < {n_local_experts}u; ++e) {{
-      s_start[e] = cur;
-      s_off[e] = cur;
-      const u32 c = s_cnt[e];
-      cur += c;
-      if (c > 0u) {{
-        s_order[n_active] = e;
-        ++n_active;
+  const u32 c = (t_id < {n_local_experts}u) ? s_cnt[t_id] : 0u;
+  u32 pc = c;
+  #pragma unroll
+  for (u32 d = 1u; d < 32u; d <<= 1) {{
+    const u32 oc = shfl_idx_u32(pc, (lane >= d) ? (lane - d) : 0u);
+    if (lane >= d) pc += oc;
+  }}
+  if (lane == 31u) s_wsum[wave] = pc;
+  BAR();
+  if (t_id < 8u) {{
+    u32 sc = 0u;
+    for (u32 w = 0u; w < t_id; ++w) sc += s_wsum[w];
+    s_woff[t_id] = sc;
+    if (t_id == 7u) meta_out[1] = (i32)(sc + s_wsum[7]);
+  }}
+  BAR();
+  const u32 cur = s_woff[wave] + (pc - c);
+  s_start[t_id] = cur;
+  s_off[t_id] = cur;
+  s_key[t_id] = (c << 8) | (255u - t_id);
+  BAR();
+
+  // Parallel 256-thread Bitonic sort descending by (count, -expert_idx)
+  for (u32 k = 2u; k <= 256u; k <<= 1) {{
+    for (u32 j = k >> 1; j > 0u; j >>= 1) {{
+      const u32 ixj = t_id ^ j;
+      if (ixj > t_id) {{
+        const u32 a = s_key[t_id], b = s_key[ixj];
+        const bool asc = (t_id & k) != 0u;
+        if (asc ? (a > b) : (a < b)) {{ s_key[t_id] = b; s_key[ixj] = a; }}
       }}
+      BAR();
     }}
-    // Insertion sort active experts by descending token count (Zipf-balanced: hottest experts start first!)
-    for (u32 i = 1u; i < n_active; ++i) {{
-      const u32 key = s_order[i];
-      const u32 key_c = s_cnt[key];
-      i32 j = (i32)i - 1;
-      while (j >= 0 && s_cnt[s_order[j]] < key_c) {{
-        s_order[j + 1] = s_order[j];
-        --j;
-      }}
-      s_order[j + 1] = key;
+  }}
+
+  const u32 kv = s_key[t_id];
+  const u32 c_i = kv >> 8;
+  const u32 e_i = 255u - (kv & 0xffu);
+  const u32 nt_i = (c_i > 0u) ? ((c_i + {tile_rows - 1}u) / {tile_rows}u) : 0u;
+  u32 pt = nt_i;
+  #pragma unroll
+  for (u32 d = 1u; d < 32u; d <<= 1) {{
+    const u32 ot = shfl_idx_u32(pt, (lane >= d) ? (lane - d) : 0u);
+    if (lane >= d) pt += ot;
+  }}
+  if (lane == 31u) s_wsum[wave] = pt;
+  BAR();
+  if (t_id < 8u) {{
+    u32 st = 0u;
+    for (u32 w = 0u; w < t_id; ++w) st += s_wsum[w];
+    s_woff[t_id] = st;
+    if (t_id == 7u) {{
+      meta_out[0] = (i32)(st + s_wsum[7]);
+      meta_out[2] = 0;
+      meta_out[3] = 0;
     }}
-    u32 nt = 0u;
-    for (u32 i = 0u; i < n_active; ++i) {{
-      const u32 e = s_order[i];
-      const u32 c = s_cnt[e];
-      const u32 r0_base = s_start[e];
-      for (u32 off = 0u; off < c; off += {tile_rows}u) {{
-        const u32 nr = (c - off < {tile_rows}u) ? (c - off) : {tile_rows}u;
-        tiles[(u64)nt * 4ull + 0ull] = (i32)e;
-        tiles[(u64)nt * 4ull + 1ull] = (i32)(r0_base + off);
-        tiles[(u64)nt * 4ull + 2ull] = (i32)nr;
-        tiles[(u64)nt * 4ull + 3ull] = 0;
-        ++nt;
-      }}
+  }}
+  BAR();
+  const u32 t_off = s_woff[wave] + (pt - nt_i);
+  if (c_i > 0u) {{
+    const u32 r0_base = s_start[e_i];
+    for (u32 q = 0u; q < nt_i; ++q) {{
+      const u32 off = q * {tile_rows}u;
+      const u32 nr = (c_i - off < {tile_rows}u) ? (c_i - off) : {tile_rows}u;
+      const u32 nt = t_off + q;
+      tiles[(u64)nt * 4ull + 0ull] = (i32)e_i;
+      tiles[(u64)nt * 4ull + 1ull] = (i32)(r0_base + off);
+      tiles[(u64)nt * 4ull + 2ull] = (i32)nr;
+      tiles[(u64)nt * 4ull + 3ull] = 0;
     }}
-    meta_out[0] = (i32)nt;
-    meta_out[1] = (i32)cur;
-    meta_out[2] = 0;
-    meta_out[3] = 0;
   }}
   BAR();
 
   for (u32 idx = t_id; idx < {TOTAL_PAIRS}u; idx += 256u) {{
+    const i32 loc = top_idx[idx] - {e_start};
+    if (loc >= 0 && loc < {n_local_experts}) {{
+      const u32 dst = __atomic_fetch_add(&s_off[loc], 1u, __ATOMIC_RELAXED);
+      ent_tok[dst] = (i32)(idx / {TOP_K}u);
+      ent_weight[dst] = top_w[idx];
+      tok_ent_idx[idx] = (i32)dst;
+    }} else {{
+      tok_ent_idx[idx] = -1;
+    }}
+  }}
+}}
+"""
+
+
+def moe_prefill_hist_src(
+  T: int,
+  *,
+  e_start: int = 0,
+  n_local_experts: int = N_EXPERT_LOCAL,
+  n_hist: int = 64,
+  name: str = "moe_prefill_hist",
+) -> str:
+  """Multi-WG histogram for EP=2 prefill expert counts (n_hist WGs x 256t)."""
+  TOTAL_PAIRS = T * TOP_K
+  CHUNK = (TOTAL_PAIRS + n_hist - 1) // n_hist
+  return RDNA3_PRELUDE + rf"""
+KERNEL({name}, 256)(
+    u32* __restrict__ block_cnt,
+    const i32* __restrict__ top_idx) {{
+  __attribute__((shared)) u32 s_cnt[256];
+  const u32 t_id = tid();
+  const u32 b = wg_id();
+  s_cnt[t_id] = 0u;
+  BAR();
+  const u32 s0 = b * {CHUNK}u;
+  const u32 s1 = (s0 + {CHUNK}u < {TOTAL_PAIRS}u) ? (s0 + {CHUNK}u) : {TOTAL_PAIRS}u;
+  for (u32 idx = s0 + t_id; idx < s1; idx += 256u) {{
+    const i32 loc = top_idx[idx] - {e_start};
+    if (loc >= 0 && loc < {n_local_experts}) {{
+      __atomic_fetch_add(&s_cnt[loc], 1u, __ATOMIC_RELAXED);
+    }}
+  }}
+  BAR();
+  block_cnt[(u64)b * 256ull + t_id] = s_cnt[t_id];
+}}
+"""
+
+
+def moe_prefill_scan_sort_tiles_src(
+  *,
+  n_local_experts: int = N_EXPERT_LOCAL,
+  tile_rows: int = 64,
+  n_hist: int = 64,
+  name: str = "moe_prefill_scan_sort_tiles",
+) -> str:
+  """1-WG parallel prefix scan + 256-thread bitonic Zipf sort + parallel tile emit."""
+  return RDNA3_PRELUDE + rf"""
+KERNEL({name}, 256)(
+    i32* __restrict__ tiles,
+    i32* __restrict__ meta_out,
+    u32* __restrict__ block_off,
+    const u32* __restrict__ block_cnt) {{
+  __attribute__((shared)) u32 s_start[256];
+  __attribute__((shared)) u32 s_key[256];
+  __attribute__((shared)) u32 s_wsum[8];
+  __attribute__((shared)) u32 s_woff[8];
+  const u32 t_id = tid();
+  const u32 lane = lane_id();
+  const u32 wave = t_id >> 5;
+
+  u32 run = 0u;
+  for (u32 b = 0u; b < {n_hist}u; ++b) {{
+    const u32 c = block_cnt[(u64)b * 256ull + t_id];
+    block_off[(u64)b * 256ull + t_id] = run;
+    run += c;
+  }}
+  const u32 c_e = (t_id < {n_local_experts}u) ? run : 0u;
+  u32 pc = c_e;
+  #pragma unroll
+  for (u32 d = 1u; d < 32u; d <<= 1) {{
+    const u32 oc = shfl_idx_u32(pc, (lane >= d) ? (lane - d) : 0u);
+    if (lane >= d) pc += oc;
+  }}
+  if (lane == 31u) s_wsum[wave] = pc;
+  BAR();
+  if (t_id < 8u) {{
+    u32 sc = 0u;
+    for (u32 w = 0u; w < t_id; ++w) sc += s_wsum[w];
+    s_woff[t_id] = sc;
+    if (t_id == 7u) meta_out[1] = (i32)(sc + s_wsum[7]);
+  }}
+  BAR();
+  const u32 e_off = s_woff[wave] + (pc - c_e);
+  s_start[t_id] = e_off;
+  for (u32 b = 0u; b < {n_hist}u; ++b) {{
+    block_off[(u64)b * 256ull + t_id] += e_off;
+  }}
+  s_key[t_id] = (c_e << 8) | (255u - t_id);
+  BAR();
+
+  for (u32 k = 2u; k <= 256u; k <<= 1) {{
+    for (u32 j = k >> 1; j > 0u; j >>= 1) {{
+      const u32 ixj = t_id ^ j;
+      if (ixj > t_id) {{
+        const u32 a = s_key[t_id], b = s_key[ixj];
+        const bool asc = (t_id & k) != 0u;
+        if (asc ? (a > b) : (a < b)) {{ s_key[t_id] = b; s_key[ixj] = a; }}
+      }}
+      BAR();
+    }}
+  }}
+
+  const u32 kv = s_key[t_id];
+  const u32 c_i = kv >> 8;
+  const u32 e_i = 255u - (kv & 0xffu);
+  const u32 nt_i = (c_i > 0u) ? ((c_i + {tile_rows - 1}u) / {tile_rows}u) : 0u;
+  u32 pt = nt_i;
+  #pragma unroll
+  for (u32 d = 1u; d < 32u; d <<= 1) {{
+    const u32 ot = shfl_idx_u32(pt, (lane >= d) ? (lane - d) : 0u);
+    if (lane >= d) pt += ot;
+  }}
+  if (lane == 31u) s_wsum[wave] = pt;
+  BAR();
+  if (t_id < 8u) {{
+    u32 st = 0u;
+    for (u32 w = 0u; w < t_id; ++w) st += s_wsum[w];
+    s_woff[t_id] = st;
+    if (t_id == 7u) {{
+      meta_out[0] = (i32)(st + s_wsum[7]);
+      meta_out[2] = 0;
+      meta_out[3] = 0;
+    }}
+  }}
+  BAR();
+  const u32 t_off = s_woff[wave] + (pt - nt_i);
+  if (c_i > 0u) {{
+    const u32 r0_base = s_start[e_i];
+    for (u32 q = 0u; q < nt_i; ++q) {{
+      const u32 off = q * {tile_rows}u;
+      const u32 nr = (c_i - off < {tile_rows}u) ? (c_i - off) : {tile_rows}u;
+      const u32 nt = t_off + q;
+      tiles[(u64)nt * 4ull + 0ull] = (i32)e_i;
+      tiles[(u64)nt * 4ull + 1ull] = (i32)(r0_base + off);
+      tiles[(u64)nt * 4ull + 2ull] = (i32)nr;
+      tiles[(u64)nt * 4ull + 3ull] = 0;
+    }}
+  }}
+}}
+"""
+
+
+def moe_prefill_scatter_src(
+  T: int,
+  *,
+  e_start: int = 0,
+  n_local_experts: int = N_EXPERT_LOCAL,
+  n_hist: int = 64,
+  name: str = "moe_prefill_scatter",
+) -> str:
+  """Multi-WG parallel scatter of (ent_tok, ent_weight, tok_ent_idx) using per-WG offsets."""
+  TOTAL_PAIRS = T * TOP_K
+  CHUNK = (TOTAL_PAIRS + n_hist - 1) // n_hist
+  return RDNA3_PRELUDE + rf"""
+KERNEL({name}, 256)(
+    i32* __restrict__ ent_tok,
+    float* __restrict__ ent_weight,
+    i32* __restrict__ tok_ent_idx,
+    const u32* __restrict__ block_off,
+    const i32* __restrict__ top_idx,
+    const float* __restrict__ top_w) {{
+  __attribute__((shared)) u32 s_off[256];
+  const u32 t_id = tid();
+  const u32 b = wg_id();
+  s_off[t_id] = block_off[(u64)b * 256ull + t_id];
+  BAR();
+  const u32 s0 = b * {CHUNK}u;
+  const u32 s1 = (s0 + {CHUNK}u < {TOTAL_PAIRS}u) ? (s0 + {CHUNK}u) : {TOTAL_PAIRS}u;
+  for (u32 idx = s0 + t_id; idx < s1; idx += 256u) {{
     const i32 loc = top_idx[idx] - {e_start};
     if (loc >= 0 && loc < {n_local_experts}) {{
       const u32 dst = __atomic_fetch_add(&s_off[loc], 1u, __ATOMIC_RELAXED);
@@ -583,17 +1220,17 @@ def hadamard128_q8_1_src(
   has_signs: bool = True,
   name: str = "hadamard128_q8_1",
 ) -> str:
-  """0-LDS Wave32 in-register FWHT-128 + GGUF block_q8_1 quant for [T, width]."""
+  """0-LDS Wave32 FWHT-128 + GGUF block_q8_1 quant for [T, width] (32 threads/WG for max CU spread)."""
   assert width % 128 == 0 and T >= 1
   NBLK_ROW = width >> 7
   TOTAL_BLKS = T * NBLK_ROW
   sign_param = ", const float* __restrict__ signs" if has_signs else ""
   return RDNA3_PRELUDE + rf"""
-KERNEL({name}, 256)(
+KERNEL({name}, 32)(
     u8* __restrict__ yq,
     const float* __restrict__ x{sign_param}) {{
 #pragma clang fp contract(off)
-  const u32 w = wg_id() * 8u + (tid() >> 5);
+  const u32 w = wg_id();
   if (w >= {TOTAL_BLKS}u) return;
   const u32 lane = lane_id();
   const u32 r = w / {NBLK_ROW}u;
@@ -620,9 +1257,10 @@ KERNEL({name}, 256)(
 def tq2_moe_gu_decode_src(
   *,
   max_nc: int = 4,
+  grid_y: int = 64,
   name: str = "tq2_moe_gu_decode",
 ) -> str:
-  """RDNA3 TQ2_T grouped Gate+Up + fused SwiGLU decode kernel (4KB s_lut, L0D Q8_1, waves_per_eu(10,16))."""
+  """RDNA3 TQ2_T grouped Gate+Up + fused SwiGLU decode kernel (4KB s_lut, batched 4-block VMEM bursts)."""
   return RDNA3_PRELUDE + _TQ2_DECODE_HELPERS + rf"""
 KERNEL_WPE({name}, 256, 10, 16)(
     float* __restrict__ h_out,
@@ -637,7 +1275,6 @@ KERNEL_WPE({name}, 256, 10, 16)(
   if (gy >= ng) return;
 
   __attribute__((shared)) u16 s_lut[2048];
-  __attribute__((shared)) float s_g[{max_nc} * 32];
   {{
     const u32* src = (const u32*)tq_lut_i8;
     u32* dst = (u32*)s_lut;
@@ -652,8 +1289,10 @@ KERNEL_WPE({name}, 256, 10, 16)(
   const u32 r = rc * 32u + sw;
   if (r >= {N_FF}u) return;
 
-  const u32 grid_y = 64u;
-  for (u32 g = gy; g < ng; g += grid_y) {{
+  const u32 q_off = (t & 1u) * 16u;
+  const u32 b8_sub = t >> 1;
+
+  for (u32 g = gy; g < ng; g += {grid_y}u) {{
     const u32 e0 = (u32)grp_start[g];
     const u32 e1 = (u32)grp_start[g + 1u];
     if (e0 >= e1) continue;
@@ -664,19 +1303,39 @@ KERNEL_WPE({name}, 256, 10, 16)(
     for (u32 e = e0; e < e1; e += {max_nc}u) {{
       const u32 n = (e1 - e < {max_nc}u) ? (e1 - e) : {max_nc}u;
       if (n == 1u) {{
-        const u32 o1[1] = {{ (u32)ent_tok[e] * 80u }};
-        float sg[1], su[1];
-        tq2_row_dot_l0<20u, 1u, true>(bg, xq, o1, 1u, lane, t, s_lut, sg);
-        if (t == 0u) s_g[sw] = sg[0];
-        tq2_row_dot_l0<20u, 1u, true>(bu, xq, o1, 1u, lane, t, s_lut, su);
-        if (t == 0u) h_out[(u64)e * {N_FF}ull + r] = fast_silu(s_g[sw]) * su[0];
-      }} else if (n == 2u) {{
-        const u32 o2[2] = {{ (u32)ent_tok[e] * 80u, (u32)ent_tok[e + 1u] * 80u }};
-        float sg[2], su[2];
-        tq2_row_dot_l0<20u, 2u, true>(bg, xq, o2, 2u, lane, t, s_lut, sg);
-        if (t < 2u) s_g[t * 32u + sw] = sg[t];
-        tq2_row_dot_l0<20u, 2u, true>(bu, xq, o2, 2u, lane, t, s_lut, su);
-        if (t < 2u) h_out[(u64)(e + t) * {N_FF}ull + r] = fast_silu(s_g[t * 32u + sw]) * su[t];
+        const u32 xoff = (u32)ent_tok[e] * 80u;
+        float ag = 0.0f, au = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (u32 kbx = 0u; kbx < 20u; kbx += 4u) {{
+          u32 wg[4], wu[4], dg_raw[4], du_raw[4], dx_raw[4];
+          u32x4 xv[4];
+          const u8* xbase = xq + (u64)(xoff + kbx * 4u + b8_sub) * 36ull;
+          #pragma unroll
+          for (u32 s = 0u; s < 4u; ++s) {{
+            const u8* bpg = bg + (kbx + s) * 34u;
+            const u8* bpu = bu + (kbx + s) * 34u;
+            wg[s] = ld_u32(bpg + 2u + 4u * t);
+            dg_raw[s] = ld_u32(bpg) & 0xffffu;
+            wu[s] = ld_u32(bpu + 2u + 4u * t);
+            du_raw[s] = ld_u32(bpu) & 0xffffu;
+            const u8* b8 = xbase + s * 4u * 36ull;
+            dx_raw[s] = ld_u32(b8);
+            xv[s] = ld_u32x4(b8 + 4u + q_off);
+          }}
+          #pragma unroll
+          for (u32 s = 0u; s < 4u; ++s) {{
+            u32 qg[4], qu[4];
+            float dg, du;
+            tq2_load_sub8_from_raw(wg[s], dg_raw[s], lane, t, s_lut, qg, dg);
+            tq2_load_sub8_from_raw(wu[s], du_raw[s], lane, t, s_lut, qu, du);
+            const float dx = f16_to_f32(dx_raw[s]) * TQ_LUT_I8_SCALE;
+            ag += (dg * dx) * (float)dot16_ss((u32x4){{qg[0], qg[1], qg[2], qg[3]}}, xv[s]);
+            au += (du * dx) * (float)dot16_ss((u32x4){{qu[0], qu[1], qu[2], qu[3]}}, xv[s]);
+          }}
+        }}
+        const float gv = sub8_sum(ag);
+        const float uv = sub8_sum(au);
+        if (t == 0u) h_out[(u64)e * {N_FF}ull + r] = fast_silu(gv) * uv;
       }} else {{
         u32 oN[{max_nc}];
         #pragma unroll
@@ -684,11 +1343,228 @@ KERNEL_WPE({name}, 256, 10, 16)(
           const u32 idx = e + ((c < n) ? c : (n - 1u));
           oN[c] = (u32)ent_tok[idx] * 80u;
         }}
-        float sg[{max_nc}], su[{max_nc}];
-        tq2_row_dot_l0<20u, {max_nc}u, false>(bg, xq, oN, n, lane, t, s_lut, sg);
-        if (t < n) s_g[t * 32u + sw] = sg[t];
-        tq2_row_dot_l0<20u, {max_nc}u, false>(bu, xq, oN, n, lane, t, s_lut, su);
-        if (t < n) h_out[(u64)(e + t) * {N_FF}ull + r] = fast_silu(s_g[t * 32u + sw]) * su[t];
+        float ag[{max_nc}], au[{max_nc}];
+        #pragma unroll
+        for (u32 c = 0u; c < {max_nc}u; ++c) ag[c] = au[c] = 0.0f;
+        #pragma clang loop unroll(disable)
+        for (u32 kbx = 0u; kbx < 20u; kbx += 2u) {{
+          u32 wg[2], wu[2], dg_raw[2], du_raw[2];
+          #pragma unroll
+          for (u32 s = 0u; s < 2u; ++s) {{
+            const u8* bpg = bg + (kbx + s) * 34u;
+            const u8* bpu = bu + (kbx + s) * 34u;
+            wg[s] = ld_u32(bpg + 2u + 4u * t);
+            dg_raw[s] = ld_u32(bpg) & 0xffffu;
+            wu[s] = ld_u32(bpu + 2u + 4u * t);
+            du_raw[s] = ld_u32(bpu) & 0xffffu;
+          }}
+          #pragma unroll
+          for (u32 s = 0u; s < 2u; ++s) {{
+            u32 qg[4], qu[4];
+            float dg, du;
+            tq2_load_sub8_from_raw(wg[s], dg_raw[s], lane, t, s_lut, qg, dg);
+            tq2_load_sub8_from_raw(wu[s], du_raw[s], lane, t, s_lut, qu, du);
+            const u32 xb = (kbx + s) * 4u + b8_sub;
+            #pragma unroll
+            for (u32 c = 0u; c < {max_nc}u; ++c) {{
+              if (c < n) {{
+                const u8* b8 = xq + (u64)(oN[c] + xb) * 36ull;
+                const float dx = f16_to_f32(ld_u32(b8)) * TQ_LUT_I8_SCALE;
+                const u32x4 xv = ld_u32x4(b8 + 4u + q_off);
+                ag[c] += (dg * dx) * (float)dot16_ss((u32x4){{qg[0], qg[1], qg[2], qg[3]}}, xv);
+                au[c] += (du * dx) * (float)dot16_ss((u32x4){{qu[0], qu[1], qu[2], qu[3]}}, xv);
+              }}
+            }}
+          }}
+        }}
+        #pragma unroll
+        for (u32 c = 0u; c < {max_nc}u; ++c) {{
+          if (c < n) {{
+            const float gv = sub8_sum(ag[c]);
+            const float uv = sub8_sum(au[c]);
+            if (t == 0u) h_out[(u64)(e + c) * {N_FF}ull + r] = fast_silu(gv) * uv;
+          }}
+        }}
+      }}
+    }}
+  }}
+}}
+"""
+
+
+def tq2_moe_gu_hq_decode_src(
+  *,
+  max_nc: int = 4,
+  has_signs: bool = True,
+  grid_y: int = 64,
+  name: str = "tq2_moe_gu_hq_decode",
+) -> str:
+  """Fused RDNA3 TQ2_T grouped Gate+Up + SwiGLU + FWHT-128 + Q8_1 quant decode kernel (grid=(5, gy))."""
+  sign_param = ", const float* __restrict__ d_signs" if has_signs else ""
+  sign_lds = "__attribute__((shared)) float s_signs[128];" if has_signs else ""
+  sign_load = "if (t_id < 128u) s_signs[t_id] = d_signs[r_base + t_id];" if has_signs else ""
+  sign_mul = " * s_signs[32u * k + lane]" if has_signs else ""
+  return RDNA3_PRELUDE + _TQ2_DECODE_HELPERS + rf"""
+KERNEL_WPE({name}, 256, 10, 16)(
+    u8* __restrict__ hq_out,
+    const u8* __restrict__ W_experts,
+    const i32* __restrict__ grp_exp,
+    const i32* __restrict__ grp_start,
+    const i32* __restrict__ n_groups,
+    const i32* __restrict__ ent_tok,
+    const u8* __restrict__ xq{sign_param}) {{
+#pragma clang fp contract(off)
+  const u32 ng = (u32)n_groups[0];
+  const u32 gy = wg_id_y();
+  if (gy >= ng) return;
+
+  __attribute__((shared)) u16 s_lut[2048];
+  __attribute__((shared)) float s_h[{max_nc} * 128];
+  {sign_lds}
+
+  const u32 t_id = tid();
+  const u32 lane = lane_id();
+  const u32 wave = t_id >> 5;
+  const u32 t = t_id & 7u;
+  const u32 sw = t_id >> 3;
+  const u32 bx = wg_id();
+  const u32 r_base = bx * 128u;
+  {{
+    const u32* src = (const u32*)tq_lut_i8;
+    u32* dst = (u32*)s_lut;
+    for (u32 i = t_id; i < 1024u; i += 256u) dst[i] = src[i];
+    {sign_load}
+    BAR();
+  }}
+
+  const u32 q_off = (t & 1u) * 16u;
+  const u32 b8_sub = t >> 1;
+
+  for (u32 g = gy; g < ng; g += {grid_y}u) {{
+    const u32 e0 = (u32)grp_start[g];
+    const u32 e1 = (u32)grp_start[g + 1u];
+    if (e0 >= e1) continue;
+    const u8* blob = W_experts + (u64)(u32)grp_exp[g] * {EXPERT_BLOB_BYTES}ull;
+
+    for (u32 e = e0; e < e1; e += {max_nc}u) {{
+      const u32 n = (e1 - e < {max_nc}u) ? (e1 - e) : {max_nc}u;
+      if (n == 1u) {{
+        const u32 xoff = (u32)ent_tok[e] * 80u;
+        #pragma clang loop unroll(disable)
+        for (u32 rp = 0u; rp < 4u; ++rp) {{
+          const u32 r = r_base + rp * 32u + sw;
+          const u8* bg = blob + (u64)r * {GU_ROW_BYTES}ull;
+          const u8* bu = blob + {UP_OFF}ull + (u64)r * {GU_ROW_BYTES}ull;
+          float ag = 0.0f, au = 0.0f;
+          #pragma clang loop unroll(disable)
+          for (u32 kbx = 0u; kbx < 20u; kbx += 4u) {{
+            u32 wg[4], wu[4], dg_raw[4], du_raw[4], dx_raw[4];
+            u32x4 xv[4];
+            const u8* xbase = xq + (u64)(xoff + kbx * 4u + b8_sub) * 36ull;
+            #pragma unroll
+            for (u32 s = 0u; s < 4u; ++s) {{
+              const u8* bpg = bg + (kbx + s) * 34u;
+              const u8* bpu = bu + (kbx + s) * 34u;
+              wg[s] = ld_u32(bpg + 2u + 4u * t);
+              dg_raw[s] = ld_u32(bpg) & 0xffffu;
+              wu[s] = ld_u32(bpu + 2u + 4u * t);
+              du_raw[s] = ld_u32(bpu) & 0xffffu;
+              const u8* b8 = xbase + s * 4u * 36ull;
+              dx_raw[s] = ld_u32(b8);
+              xv[s] = ld_u32x4(b8 + 4u + q_off);
+            }}
+            #pragma unroll
+            for (u32 s = 0u; s < 4u; ++s) {{
+              u32 qg[4], qu[4];
+              float dg, du;
+              tq2_load_sub8_from_raw(wg[s], dg_raw[s], lane, t, s_lut, qg, dg);
+              tq2_load_sub8_from_raw(wu[s], du_raw[s], lane, t, s_lut, qu, du);
+              const float dx = f16_to_f32(dx_raw[s]) * TQ_LUT_I8_SCALE;
+              ag += (dg * dx) * (float)dot16_ss((u32x4){{qg[0], qg[1], qg[2], qg[3]}}, xv[s]);
+              au += (du * dx) * (float)dot16_ss((u32x4){{qu[0], qu[1], qu[2], qu[3]}}, xv[s]);
+            }}
+          }}
+          const float gv = sub8_sum(ag);
+          const float uv = sub8_sum(au);
+          if (t == 0u) s_h[rp * 32u + sw] = fast_silu(gv) * uv;
+        }}
+        BAR();
+        if (wave == 0u) {{
+          float v[4];
+          #pragma unroll
+          for (u32 k = 0u; k < 4u; ++k) v[k] = s_h[32u * k + lane]{sign_mul};
+          fwht128_warp(v, lane);
+          const u64 out_b = (u64)e * 20ull + bx * 4ull;
+          #pragma unroll
+          for (u32 k = 0u; k < 4u; ++k) q8_1_store_lane(v[k], hq_out + (out_b + k) * 36ull, lane);
+        }}
+        BAR();
+      }} else {{
+        u32 oN[{max_nc}];
+        #pragma unroll
+        for (u32 c = 0u; c < {max_nc}u; ++c) {{
+          const u32 idx = e + ((c < n) ? c : (n - 1u));
+          oN[c] = (u32)ent_tok[idx] * 80u;
+        }}
+        #pragma clang loop unroll(disable)
+        for (u32 rp = 0u; rp < 4u; ++rp) {{
+          const u32 r = r_base + rp * 32u + sw;
+          const u8* bg = blob + (u64)r * {GU_ROW_BYTES}ull;
+          const u8* bu = blob + {UP_OFF}ull + (u64)r * {GU_ROW_BYTES}ull;
+          float ag[{max_nc}], au[{max_nc}];
+          #pragma unroll
+          for (u32 c = 0u; c < {max_nc}u; ++c) ag[c] = au[c] = 0.0f;
+          #pragma clang loop unroll(disable)
+          for (u32 kbx = 0u; kbx < 20u; kbx += 2u) {{
+            u32 wg[2], wu[2], dg_raw[2], du_raw[2];
+            #pragma unroll
+            for (u32 s = 0u; s < 2u; ++s) {{
+              const u8* bpg = bg + (kbx + s) * 34u;
+              const u8* bpu = bu + (kbx + s) * 34u;
+              wg[s] = ld_u32(bpg + 2u + 4u * t);
+              dg_raw[s] = ld_u32(bpg) & 0xffffu;
+              wu[s] = ld_u32(bpu + 2u + 4u * t);
+              du_raw[s] = ld_u32(bpu) & 0xffffu;
+            }}
+            #pragma unroll
+            for (u32 s = 0u; s < 2u; ++s) {{
+              u32 qg[4], qu[4];
+              float dg, du;
+              tq2_load_sub8_from_raw(wg[s], dg_raw[s], lane, t, s_lut, qg, dg);
+              tq2_load_sub8_from_raw(wu[s], du_raw[s], lane, t, s_lut, qu, du);
+              const u32 xb = (kbx + s) * 4u + b8_sub;
+              #pragma unroll
+              for (u32 c = 0u; c < {max_nc}u; ++c) {{
+                if (c < n) {{
+                  const u8* b8 = xq + (u64)(oN[c] + xb) * 36ull;
+                  const float dx = f16_to_f32(ld_u32(b8)) * TQ_LUT_I8_SCALE;
+                  const u32x4 xv = ld_u32x4(b8 + 4u + q_off);
+                  ag[c] += (dg * dx) * (float)dot16_ss((u32x4){{qg[0], qg[1], qg[2], qg[3]}}, xv);
+                  au[c] += (du * dx) * (float)dot16_ss((u32x4){{qu[0], qu[1], qu[2], qu[3]}}, xv);
+                }}
+              }}
+            }}
+          }}
+          #pragma unroll
+          for (u32 c = 0u; c < {max_nc}u; ++c) {{
+            if (c < n) {{
+              const float gv = sub8_sum(ag[c]);
+              const float uv = sub8_sum(au[c]);
+              if (t == 0u) s_h[c * 128u + rp * 32u + sw] = fast_silu(gv) * uv;
+            }}
+          }}
+        }}
+        BAR();
+        if (wave < n) {{
+          float v[4];
+          #pragma unroll
+          for (u32 k = 0u; k < 4u; ++k) v[k] = s_h[wave * 128u + 32u * k + lane]{sign_mul};
+          fwht128_warp(v, lane);
+          const u64 out_b = (u64)(e + wave) * 20ull + bx * 4ull;
+          #pragma unroll
+          for (u32 k = 0u; k < 4u; ++k) q8_1_store_lane(v[k], hq_out + (out_b + k) * 36ull, lane);
+        }}
+        BAR();
       }}
     }}
   }}
@@ -702,12 +1578,12 @@ def hadamard128_entries_q8_1_src(
   has_signs: bool = True,
   name: str = "hadamard128_entries_q8_1",
 ) -> str:
-  """Fuse down-input FWHT-128 + GGUF block_q8_1 quant over active grouped entries [0, grp_start[ng])."""
+  """Fuse down-input FWHT-128 + GGUF block_q8_1 quant over active grouped entries [0, grp_start[ng]) (64t/WG)."""
   NBLK_ROW = N_FF >> 7
-  GRID_X = (max_entries * NBLK_ROW + 7) // 8
+  GRID_X = (max_entries * NBLK_ROW + 1) // 2
   sign_param = ", const float* __restrict__ signs" if has_signs else ""
   return RDNA3_PRELUDE + rf"""
-KERNEL({name}, 256)(
+KERNEL({name}, 64)(
     u8* __restrict__ hq,
     const float* __restrict__ h,
     const i32* __restrict__ grp_start,
@@ -717,8 +1593,8 @@ KERNEL({name}, 256)(
   const u32 e1 = (u32)grp_start[ng];
   const u32 total_blks = e1 * {NBLK_ROW}u;
   const u32 lane = lane_id();
-  const u32 stride = {GRID_X}u * 8u;
-  for (u32 w = wg_id() * 8u + (tid() >> 5); w < total_blks; w += stride) {{
+  const u32 stride = {GRID_X}u * 2u;
+  for (u32 w = wg_id() * 2u + (tid() >> 5); w < total_blks; w += stride) {{
     const u32 er = w / {NBLK_ROW}u;
     const u32 b = w - er * {NBLK_ROW}u;
     const u32 col0 = b << 7;
@@ -750,8 +1626,16 @@ def tq2_moe_down_combine_src(
   call_id: int = 1,
   name: str = "tq2_moe_down_combine",
 ) -> str:
-  """80-WG zero-atomic TQ2_T Down projection + weighted top-K combine + optional shared expert & GTT mailbox write."""
+  """Zero-atomic TQ2_T Down projection + weighted top-K combine + optional shared expert & GTT mailbox write.
+
+  Batches all 5 NB=5 weight & activation global loads before LUT decode for full memory-level parallelism.
+  Uses 320 WGs (8 rows/WG, 64 threads/WG) when write_gtt_mbox=False for full 96-CU saturation.
+  """
   assert 1 <= T <= 16
+  WG = 256 if write_gtt_mbox else 64
+  ROWS_PER_WG = 32 if write_gtt_mbox else 8
+  ROW_SHIFT = 5 if write_gtt_mbox else 3
+  ROW_MASK = ROWS_PER_WG - 1
   extra_params: List[str] = []
   if add_shexp:
     extra_params.append("const float* __restrict__ shexp_out")
@@ -761,87 +1645,47 @@ def tq2_moe_down_combine_src(
     extra_params.append("const u32* __restrict__ tag_buf")
   extra_sig = (", " + ", ".join(extra_params)) if extra_params else ""
 
-  return RDNA3_PRELUDE + _TQ2_DECODE_HELPERS + rf"""
-KERNEL_WPE({name}, 256, 10, 16)(
-    float* __restrict__ out,
-    const u8* __restrict__ W_experts,
-    const i32* __restrict__ grp_exp,
-    const i32* __restrict__ grp_start,
-    const i32* __restrict__ n_groups,
-    const i32* __restrict__ ent_tok,
-    const float* __restrict__ ent_weight,
-    const u8* __restrict__ hq{extra_sig}) {{
-  __attribute__((shared)) u16 s_lut[2048];
-  __attribute__((shared)) float s_acc[{T} * 32];
+  sacc_decl = "" if T == 1 else f"__attribute__((shared)) float s_acc[{T * ROWS_PER_WG}];"
+  sacc_init = "" if T == 1 else f"for (u32 i = t_id; i < {T * ROWS_PER_WG}u; i += {WG}u) s_acc[i] = 0.0f;"
+  acc_decl = "float acc0 = 0.0f;" if T == 1 else ""
+  up1 = "acc0 += w_out;" if T == 1 else f"s_acc[(u32)ent_tok[e] * {ROWS_PER_WG}u + sw] += w_out;"
+  upn = "acc0 += w_out;" if T == 1 else f"s_acc[(u32)ent_tok[e + c] * {ROWS_PER_WG}u + sw] += w_out;"
 
-  const u32 t_id = tid();
-  const u32 lane = lane_id();
-  const u32 t = t_id & 7u;
-  const u32 sw = t_id >> 3;
-  const u32 rc = wg_id();
-  const u32 r = rc * 32u + sw;
+  sh_add_t1 = f" + fast_sigmoid(sh_logit[0]) * shexp_out[dc]" if add_shexp else ""
+  sh_add_tn = f" + fast_sigmoid(sh_logit[tk]) * shexp_out[(u64)tk * {N_EMBD}ull + dc]" if add_shexp else ""
 
-  {{
-    const u32* src = (const u32*)tq_lut_i8;
-    u32* dst = (u32*)s_lut;
-    for (u32 i = t_id; i < 1024u; i += 256u) dst[i] = src[i];
-    for (u32 i = t_id; i < {T * 32}u; i += 256u) s_acc[i] = 0.0f;
-    BAR();
+  if T == 1 and not write_gtt_mbox:
+    epilogue = rf"""
+  if (t == 0u) {{
+    const u32 dc = rc * {ROWS_PER_WG}u + sw;
+    out[dc] = acc0{sh_add_t1};
+  }}"""
+  elif T == 1 and write_gtt_mbox:
+    epilogue = rf"""
+  if (t == 0u) {{
+    const u32 dc = rc * 32u + sw;
+    const float v = acc0{sh_add_t1};
+    out[dc] = v;
+    s_acc[sw] = v;
   }}
-
-  const u32 ng = (u32)n_groups[0];
-  #pragma clang loop unroll(disable)
-  for (u32 g = 0u; g < ng; ++g) {{
-    const u32 e0 = (u32)grp_start[g];
-    const u32 e1 = (u32)grp_start[g + 1u];
-    if (e0 >= e1) continue;
-    const u8* blob = W_experts + (u64)(u32)grp_exp[g] * {EXPERT_BLOB_BYTES}ull;
-    const u8* bw = blob + {DOWN_OFF}ull + (u64)r * {D_ROW_BYTES}ull;
-
-    for (u32 e = e0; e < e1; e += {max_nc}u) {{
-      const u32 n = (e1 - e < {max_nc}u) ? (e1 - e) : {max_nc}u;
-      if (n == 1u) {{
-        const u32 o1[1] = {{ e * 20u }};
-        float s1[1];
-        tq2_row_dot_l0<5u, 1u, true>(bw, hq, o1, 1u, lane, t, s_lut, s1);
-        if (t == 0u) {{
-          const u32 tk = (u32)ent_tok[e];
-          s_acc[tk * 32u + sw] += ent_weight[e] * s1[0];
-        }}
-      }} else if (n == 2u) {{
-        const u32 o2[2] = {{ e * 20u, (e + 1u) * 20u }};
-        float s2[2];
-        tq2_row_dot_l0<5u, 2u, true>(bw, hq, o2, 2u, lane, t, s_lut, s2);
-        if (t == 0u) {{
-          s_acc[(u32)ent_tok[e] * 32u + sw] += ent_weight[e] * s2[0];
-          s_acc[(u32)ent_tok[e + 1u] * 32u + sw] += ent_weight[e + 1u] * s2[1];
-        }}
-      }} else {{
-        u32 oN[{max_nc}];
-        #pragma unroll
-        for (u32 c = 0u; c < {max_nc}u; ++c) oN[c] = (e + ((c < n) ? c : (n - 1u))) * 20u;
-        float sN[{max_nc}];
-        tq2_row_dot_l0<5u, {max_nc}u, false>(bw, hq, oN, n, lane, t, s_lut, sN);
-        if (t == 0u) {{
-          for (u32 c = 0u; c < n; ++c) {{
-            s_acc[(u32)ent_tok[e + c] * 32u + sw] += ent_weight[e + c] * sN[c];
-          }}
-        }}
-      }}
-    }}
-  }}
+  BAR();"""
+  else:
+    epilogue = rf"""
   BAR();
-
-  for (u32 i = t_id; i < {T * 32}u; i += 256u) {{
-    const u32 tk = i >> 5;
-    const u32 col = i & 31u;
-    const u32 dc = rc * 32u + col;
-    float v = s_acc[i];
-    {"v += fast_sigmoid(sh_logit[tk]) * shexp_out[(u64)tk * " + str(N_EMBD) + "ull + dc];" if add_shexp else ""}
+  for (u32 i = t_id; i < {T * ROWS_PER_WG}u; i += {WG}u) {{
+    const u32 tk = i >> {ROW_SHIFT}u;
+    const u32 col = i & {ROW_MASK}u;
+    const u32 dc = rc * {ROWS_PER_WG}u + col;
+    const float v = s_acc[i]{sh_add_tn};
     out[(u64)tk * {N_EMBD}ull + dc] = v;
-    s_acc[i] = v;
-  }}
-  {rf'''
+    {"s_acc[i] = v;" if write_gtt_mbox else ""}
+  }}"""
+
+  if write_gtt_mbox:
+    sacc_decl = f"__attribute__((shared)) float s_acc[{T * ROWS_PER_WG}];"
+    if T > 1:
+      sacc_init = f"for (u32 i = t_id; i < {T * ROWS_PER_WG}u; i += {WG}u) s_acc[i] = 0.0f;"
+    mbox_ep = rf"""
   BAR();
   const u32 tag = tag_buf[0] * 256u + {call_id}u + 1u;
   const u32 set = tag & 1u;
@@ -863,7 +1707,120 @@ KERNEL_WPE({name}, 256, 10, 16)(
     u32* my_flag = (u32*)mbox_vas[2] + (u64)set * mbox_vas[6];
     sys_fence_release();
     st_u32_volatile(my_flag + rc, tag);
-  }}''' if write_gtt_mbox else ""}
+  }}"""
+  else:
+    mbox_ep = ""
+
+  return RDNA3_PRELUDE + _TQ2_DECODE_HELPERS + rf"""
+KERNEL_WPE({name}, {WG}, 10, 16)(
+    float* __restrict__ out,
+    const u8* __restrict__ W_experts,
+    const i32* __restrict__ grp_exp,
+    const i32* __restrict__ grp_start,
+    const i32* __restrict__ n_groups,
+    const i32* __restrict__ ent_tok,
+    const float* __restrict__ ent_weight,
+    const u8* __restrict__ hq{extra_sig}) {{
+  __attribute__((shared)) u16 s_lut[2048];
+  {sacc_decl}
+
+  const u32 t_id = tid();
+  const u32 lane = lane_id();
+  const u32 t = t_id & 7u;
+  const u32 sw = t_id >> 3;
+  const u32 rc = wg_id();
+  const u32 r = rc * {ROWS_PER_WG}u + sw;
+
+  {{
+    const u32* src = (const u32*)tq_lut_i8;
+    u32* dst = (u32*)s_lut;
+    for (u32 i = t_id; i < 1024u; i += {WG}u) dst[i] = src[i];
+    {sacc_init}
+    BAR();
+  }}
+
+  {acc_decl}
+  const u32 ng = (u32)n_groups[0];
+  const u32 q_off = (t & 1u) * 16u;
+  const u32 b8_sub = t >> 1;
+
+  #pragma clang loop unroll(disable)
+  for (u32 g = 0u; g < ng; ++g) {{
+    const u32 e0 = (u32)grp_start[g];
+    const u32 e1 = (u32)grp_start[g + 1u];
+    if (e0 >= e1) continue;
+    const u8* blob = W_experts + (u64)(u32)grp_exp[g] * {EXPERT_BLOB_BYTES}ull;
+    const u8* bw = blob + {DOWN_OFF}ull + (u64)r * {D_ROW_BYTES}ull;
+
+    for (u32 e = e0; e < e1; e += {max_nc}u) {{
+      const u32 n = (e1 - e < {max_nc}u) ? (e1 - e) : {max_nc}u;
+      if (n == 1u) {{
+        float acc = 0.0f;
+        u32 wr[5], d16[5], dx_raw[5];
+        u32x4 xv[5];
+        const u8* hbase = hq + (u64)(e * 20u + b8_sub) * 36ull;
+        #pragma unroll
+        for (u32 kbx = 0u; kbx < 5u; ++kbx) {{
+          const u8* bp = bw + kbx * 34u;
+          wr[kbx] = ld_u32(bp + 2u + 4u * t);
+          d16[kbx] = ld_u32(bp) & 0xffffu;
+          const u8* b8 = hbase + (u64)kbx * 4ull * 36ull;
+          dx_raw[kbx] = ld_u32(b8);
+          xv[kbx] = ld_u32x4(b8 + 4u + q_off);
+        }}
+        #pragma unroll
+        for (u32 kbx = 0u; kbx < 5u; ++kbx) {{
+          u32 q[4];
+          float d;
+          tq2_load_sub8_from_raw(wr[kbx], d16[kbx], lane, t, s_lut, q, d);
+          const float dx = f16_to_f32(dx_raw[kbx]) * TQ_LUT_I8_SCALE;
+          acc += (d * dx) * (float)dot16_ss((u32x4){{q[0], q[1], q[2], q[3]}}, xv[kbx]);
+        }}
+        acc = sub8_sum(acc);
+        if (t == 0u) {{
+          const float w_out = ent_weight[e] * acc;
+          {up1}
+        }}
+      }} else {{
+        float sN[{max_nc}];
+        #pragma unroll
+        for (u32 c = 0u; c < {max_nc}u; ++c) sN[c] = 0.0f;
+        u32 wr[5], d16[5];
+        #pragma unroll
+        for (u32 kbx = 0u; kbx < 5u; ++kbx) {{
+          const u8* bp = bw + kbx * 34u;
+          wr[kbx] = ld_u32(bp + 2u + 4u * t);
+          d16[kbx] = ld_u32(bp) & 0xffffu;
+        }}
+        #pragma unroll
+        for (u32 kbx = 0u; kbx < 5u; ++kbx) {{
+          u32 q[4];
+          float d;
+          tq2_load_sub8_from_raw(wr[kbx], d16[kbx], lane, t, s_lut, q, d);
+          const u32 xb = kbx * 4u + b8_sub;
+          #pragma unroll
+          for (u32 c = 0u; c < {max_nc}u; ++c) {{
+            if (c < n) {{
+              const u8* b8 = hq + (u64)((e + c) * 20u + xb) * 36ull;
+              const float dx = f16_to_f32(ld_u32(b8)) * TQ_LUT_I8_SCALE;
+              const u32x4 xv = ld_u32x4(b8 + 4u + q_off);
+              sN[c] += (d * dx) * (float)dot16_ss((u32x4){{q[0], q[1], q[2], q[3]}}, xv);
+            }}
+          }}
+        }}
+        #pragma unroll
+        for (u32 c = 0u; c < {max_nc}u; ++c) {{
+          if (c < n) {{
+            const float sv = sub8_sum(sN[c]);
+            if (t == 0u) {{
+              const float w_out = ent_weight[e + c] * sv;
+              {upn}
+            }}
+          }}
+        }}
+      }}
+    }}
+  }}{epilogue}{mbox_ep}
 }}
 """
 
@@ -886,6 +1843,7 @@ def shexp_gate_up_swiglu_q8_src(
   NBLK_FF = n_ff_local // 32
   T_CHUNK = min(T, 4)
   N_CHUNKS = (T + T_CHUNK - 1) // T_CHUNK
+
   return RDNA3_PRELUDE + rf"""
 KERNEL({name}, 256)(
     u8* __restrict__ hq_out,
@@ -896,11 +1854,10 @@ KERNEL({name}, 256)(
   const u32 lane = lane_id();
   const u32 wave = tid() >> 5;
   const u32 rblk = wg_id();
-  if (rblk >= {NBLK_FF}u) return;
 
+  #pragma clang loop unroll(disable)
   for (u32 tc = 0u; tc < {N_CHUNKS}u; ++tc) {{
     const u32 t0 = tc * {T_CHUNK}u;
-    #pragma clang loop unroll(disable)
     for (u32 rr = 0u; rr < 4u; ++rr) {{
       const u32 local_r = wave * 4u + rr;
       const u32 row = rblk * 32u + local_r;
@@ -915,16 +1872,16 @@ KERNEL({name}, 256)(
       for (u32 b = lane; b < {NB}u; b += 32u) {{
         const u8* bpg = wg_row + (u64)b * 34ull;
         const u8* bpu = wu_row + (u64)b * 34ull;
-        const float dg = f16_to_f32(ld_u16(bpg));
+        const float dg = f16_to_f32(ld_u32(bpg));
         const u32x4 qgA = ld_u32x4(bpg + 2u), qgB = ld_u32x4(bpg + 18u);
-        const float du = f16_to_f32(ld_u16(bpu));
+        const float du = f16_to_f32(ld_u32(bpu));
         const u32x4 quA = ld_u32x4(bpu + 2u), quB = ld_u32x4(bpu + 18u);
         #pragma unroll
         for (int tk = 0; tk < {T_CHUNK}; ++tk) {{
           const u32 tk_g = t0 + (u32)tk;
           if (tk_g < {T}u) {{
             const u8* xp = xq + (u64)tk_g * {X_ROW_BYTES}ull + (u64)b * 36ull;
-            const float dx = f16_to_f32(ld_u16(xp));
+            const float dx = f16_to_f32(ld_u32(xp));
             const u32x4 xA = ld_u32x4(xp + 4u), xB = ld_u32x4(xp + 20u);
             ag[tk] += dg * dx * (float)(dot16_ss(qgA, xA) + dot16_ss(qgB, xB));
             au[tk] += du * dx * (float)(dot16_ss(quA, xA) + dot16_ss(quB, xB));
@@ -980,6 +1937,7 @@ KERNEL({name}, 256)(
   if (row >= {N_EMBD}u) return;
   const u8* wrow = W_down + (u64)row * {ROW_BYTES}ull;
 
+  #pragma clang loop unroll(disable)
   for (u32 tc = 0u; tc < {N_CHUNKS}u; ++tc) {{
     const u32 t0 = tc * {T_CHUNK}u;
     float acc[{T_CHUNK}];
@@ -989,14 +1947,14 @@ KERNEL({name}, 256)(
     #pragma clang loop unroll(disable)
     for (u32 b = lane; b < {NB}u; b += 32u) {{
       const u8* bp = wrow + (u64)b * 34ull;
-      const float dw = f16_to_f32(ld_u16(bp));
+      const float dw = f16_to_f32(ld_u32(bp));
       const u32x4 qA = ld_u32x4(bp + 2u), qB = ld_u32x4(bp + 18u);
       #pragma unroll
       for (int tk = 0; tk < {T_CHUNK}; ++tk) {{
         const u32 tk_g = t0 + (u32)tk;
         if (tk_g < {T}u) {{
           const u8* xp = hq + (u64)tk_g * {X_ROW_BYTES}ull + (u64)b * 36ull;
-          const float dx = f16_to_f32(ld_u16(xp));
+          const float dx = f16_to_f32(ld_u32(xp));
           const u32x4 xA = ld_u32x4(xp + 4u), xB = ld_u32x4(xp + 20u);
           acc[tk] += dw * dx * (float)(dot16_ss(qA, xA) + dot16_ss(qB, xB));
         }}
@@ -1016,8 +1974,191 @@ KERNEL({name}, 256)(
 """
 
 
+def shexp_gu_f32_src(
+  T: int,
+  n_ff_local: int = N_FF,
+  *,
+  name: str = "shexp_gu_f32",
+) -> str:
+  """High-CU-saturation Q8_0 Shared Expert Gate+Up -> SwiGLU -> f32[T, n_ff_local] (2 rows/WG, 4 waves/row)."""
+  assert n_ff_local % 32 == 0 and 1 <= T <= 16
+  NB = N_EMBD // 32  # 80
+  ROW_BYTES = NB * Q8_0_BLOCK_BYTES
+  X_ROW_BYTES = NB * Q8_1_BLOCK_BYTES
+  T_CHUNK = T if T <= 8 else 4
+  N_CHUNKS = (T + T_CHUNK - 1) // T_CHUNK
+  return RDNA3_PRELUDE + rf"""
+KERNEL({name}, 256)(
+    float* __restrict__ h_out,
+    const u8* __restrict__ W_gate,
+    const u8* __restrict__ W_up,
+    const u8* __restrict__ xq) {{
+  __attribute__((shared)) float sg[8 * {T_CHUNK}];
+  __attribute__((shared)) float su[8 * {T_CHUNK}];
+  const u32 t_id = tid();
+  const u32 lane = lane_id();
+  const u32 wave = t_id >> 5;
+  const u32 rr_w = wave >> 2;
+  const u32 kw = wave & 3u;
+  const u32 row = wg_id() * 2u + rr_w;
+  if (row >= {n_ff_local}u) return;
+
+  const u8* wg_row = W_gate + (u64)row * {ROW_BYTES}ull;
+  const u8* wu_row = W_up + (u64)row * {ROW_BYTES}ull;
+
+  #pragma clang loop unroll(disable)
+  for (u32 tc = 0u; tc < {N_CHUNKS}u; ++tc) {{
+    const u32 t0 = tc * {T_CHUNK}u;
+    float ag[{T_CHUNK}], au[{T_CHUNK}];
+    #pragma unroll
+    for (int tk = 0; tk < {T_CHUNK}; ++tk) ag[tk] = au[tk] = 0.0f;
+
+    if (lane < 20u) {{
+      const u32 bb = kw * 20u + lane;
+      const u8* bpg = wg_row + (u64)bb * 34ull;
+      const u8* bpu = wu_row + (u64)bb * 34ull;
+      const float dg = f16_to_f32(ld_u32(bpg));
+      const u32x4 qgA = ld_u32x4(bpg + 2u), qgB = ld_u32x4(bpg + 18u);
+      const float du = f16_to_f32(ld_u32(bpu));
+      const u32x4 quA = ld_u32x4(bpu + 2u), quB = ld_u32x4(bpu + 18u);
+      #pragma unroll
+      for (int tk = 0; tk < {T_CHUNK}; ++tk) {{
+        const u32 tk_g = t0 + (u32)tk;
+        if (tk_g < {T}u) {{
+          const u8* xp = xq + (u64)tk_g * {X_ROW_BYTES}ull + (u64)bb * 36ull;
+          const float dx = f16_to_f32(ld_u32(xp));
+          const u32x4 xA = ld_u32x4(xp + 4u), xB = ld_u32x4(xp + 20u);
+          ag[tk] = dg * dx * (float)(dot16_ss(qgA, xA) + dot16_ss(qgB, xB));
+          au[tk] = du * dx * (float)(dot16_ss(quA, xA) + dot16_ss(quB, xB));
+        }}
+      }}
+    }}
+    #pragma unroll
+    for (int tk = 0; tk < {T_CHUNK}; ++tk) {{
+      const float gs = wave_sum(ag[tk]);
+      const float us = wave_sum(au[tk]);
+      if (lane == 0u) {{
+        sg[wave * {T_CHUNK}u + (u32)tk] = gs;
+        su[wave * {T_CHUNK}u + (u32)tk] = us;
+      }}
+    }}
+    BAR();
+    if (t_id < 2u * {T_CHUNK}u) {{
+      const u32 rr = t_id / {T_CHUNK}u;
+      const u32 tk = t_id - rr * {T_CHUNK}u;
+      const u32 tk_g = t0 + tk;
+      if (tk_g < {T}u) {{
+        const u32 wb = rr * 4u;
+        const float gv = sg[wb * {T_CHUNK}u + tk] + sg[(wb + 1u) * {T_CHUNK}u + tk]
+                       + sg[(wb + 2u) * {T_CHUNK}u + tk] + sg[(wb + 3u) * {T_CHUNK}u + tk];
+        const float uv = su[wb * {T_CHUNK}u + tk] + su[(wb + 1u) * {T_CHUNK}u + tk]
+                       + su[(wb + 2u) * {T_CHUNK}u + tk] + su[(wb + 3u) * {T_CHUNK}u + tk];
+        h_out[(u64)tk_g * {n_ff_local}ull + wg_id() * 2u + rr] = fast_silu(gv) * uv;
+      }}
+    }}
+    BAR();
+  }}
+}}
+"""
+
+
+def shexp_down_f32_src(
+  T: int,
+  n_ff_local: int = N_FF,
+  *,
+  apply_gate: bool = True,
+  name: str = "shexp_down_f32",
+) -> str:
+  """LDS-quantizing Q8_0 Shared Expert Down projection reading f32[T, n_ff_local] with 20-lane dot16_ss."""
+  assert n_ff_local % 32 == 0 and 1 <= T <= 16
+  NB = n_ff_local // 32
+  ROW_BYTES = NB * Q8_0_BLOCK_BYTES
+  T_CHUNK = min(T, 8)
+  N_CHUNKS = (T + T_CHUNK - 1) // T_CHUNK
+  gate_param = ", const float* __restrict__ sh_logit" if apply_gate else ""
+
+  if NB == 10:
+    dot_body = rf"""
+    if (lane < 20u) {{
+      const u32 b = lane >> 1;
+      const u32 h_half = lane & 1u;
+      const u8* bp = wrow + (u64)b * 34ull;
+      const float dw = f16_to_f32(ld_u32(bp));
+      const u32x4 qw = ld_u32x4(bp + 2u + h_half * 16u);
+      #pragma unroll
+      for (int tk = 0; tk < {T_CHUNK}; ++tk) {{
+        const u32 tk_g = t0 + (u32)tk;
+        if (tk_g < {T}u) {{
+          const u8* xp = s_hq + (u64)((u32)tk * {NB}u + b) * 36ull;
+          const float dx = f16_to_f32(ld_u32(xp));
+          const u32x4 xw = ld_u32x4(xp + 4u + h_half * 16u);
+          acc[tk] = dw * dx * (float)dot16_ss(qw, xw);
+        }}
+      }}
+    }}"""
+  else:
+    dot_body = rf"""
+    #pragma clang loop unroll(disable)
+    for (u32 b = lane; b < {NB}u; b += 32u) {{
+      const u8* bp = wrow + (u64)b * 34ull;
+      const float dw = f16_to_f32(ld_u32(bp));
+      const u32x4 qA = ld_u32x4(bp + 2u), qB = ld_u32x4(bp + 18u);
+      #pragma unroll
+      for (int tk = 0; tk < {T_CHUNK}; ++tk) {{
+        const u32 tk_g = t0 + (u32)tk;
+        if (tk_g < {T}u) {{
+          const u8* xp = s_hq + (u64)((u32)tk * {NB}u + b) * 36ull;
+          const float dx = f16_to_f32(ld_u32(xp));
+          const u32x4 xA = ld_u32x4(xp + 4u), xB = ld_u32x4(xp + 20u);
+          acc[tk] += dw * dx * (float)(dot16_ss(qA, xA) + dot16_ss(qB, xB));
+        }}
+      }}
+    }}"""
+
+  return RDNA3_PRELUDE + rf"""
+KERNEL({name}, 256)(
+    float* __restrict__ out,
+    const u8* __restrict__ W_down,
+    const float* __restrict__ h_in{gate_param}) {{
+  __attribute__((shared)) u8 s_hq[{T_CHUNK * NB * Q8_1_BLOCK_BYTES}];
+  const u32 t_id = tid();
+  const u32 lane = lane_id();
+  const u32 wave = t_id >> 5;
+  const u32 row = wg_id() * 8u + wave;
+  const u8* wrow = W_down + (u64)row * {ROW_BYTES}ull;
+
+  #pragma clang loop unroll(disable)
+  for (u32 tc = 0u; tc < {N_CHUNKS}u; ++tc) {{
+    const u32 t0 = tc * {T_CHUNK}u;
+    const u32 cur_t = ({T}u - t0 < {T_CHUNK}u) ? ({T}u - t0) : {T_CHUNK}u;
+    for (u32 b_idx = wave; b_idx < cur_t * {NB}u; b_idx += 8u) {{
+      const u32 tk = b_idx / {NB}u;
+      const u32 blk = b_idx - tk * {NB}u;
+      const float xi = h_in[(u64)(t0 + tk) * {n_ff_local}ull + blk * 32u + lane];
+      q8_1_store_lane(xi, s_hq + (u64)b_idx * 36ull, lane);
+    }}
+    BAR();
+
+    float acc[{T_CHUNK}];
+    #pragma unroll
+    for (int tk = 0; tk < {T_CHUNK}; ++tk) acc[tk] = 0.0f;{dot_body}
+    #pragma unroll
+    for (int tk = 0; tk < {T_CHUNK}; ++tk) {{
+      const u32 tk_g = t0 + (u32)tk;
+      if (tk_g < {T}u) {{
+        float s = wave_sum(acc[tk]);
+        {"s *= fast_sigmoid(sh_logit[tk_g]);" if apply_gate else ""}
+        if (lane == 0u) out[(u64)tk_g * {N_EMBD}ull + row] = s;
+      }}
+    }}
+    BAR();
+  }}
+}}
+"""
+
+
 # -----------------------------------------------------------------------------
-# 4. RDNA3 TQ2_T FP16 WMMA Prefill MoE (T=64..4096, exact native_h11p_kernel port)
+# 4. RDNA3 TQ2_T FP16 WMMA Prefill MoE (T=64..4096, 128x64x32 High-Occupancy)
 # -----------------------------------------------------------------------------
 
 def hadamard128_f32_to_f16_src(
@@ -1108,118 +2249,105 @@ DEV f16x16 nh_ld_f16x16(const f16* p) {
   return v;
 }
 
-// Exact Strata native_h11p_kernel nh_put_fast<T_TQ2_T>:
-// Decodes 32 weights (8 trellis steps, quarter ib in 0..3) of one 128-weight block_tq2_t
-// using 8 KB pre-scaled FP16 LDS LUT (s_lut_f16[2048]) into 16 packed f16x2 words.
-DEV void nh_put_fast_tq2(const u8* __restrict__ bp, u32 ib, const u32* __restrict__ lut32, u32 (&hw)[16]) {
-  const u32 w0 = ld_u32(bp + 2u + 8u * ib);
-  const u32 w1 = ld_u32(bp + 6u + 8u * ib);
-  const u32 w2 = ld_u8_safe(bp + 2u + ((8u * ib + 31u) & 31u));
-  const f16 d = __builtin_bit_cast(f16, (u16)ld_u16(bp));
+// Decodes 16 weights (4 trellis steps, 32 B into 8 f16x2 words) using 8 KB pre-scaled FP16 LDS LUT.
+DEV void nh_put_32_from_128(
+    u32 w_a, u32 prev_byte, u32 d_raw, const u32* __restrict__ lut32, u32 (&hw)[8]) {
+  const f16 d = __builtin_bit_cast(f16, (u16)(d_raw & 0xffffu));
   const f16x2 d2 = {d, d};
-  const f16x2 z2 = {(f16)0.0f, (f16)0.0f};
-  u32 prev = w2;
+    u32 prev = prev_byte;
   #pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    const u32 word = (j < 4) ? w0 : w1;
-    const u32 b = (word >> (8u * (u32)(j & 3))) & 0xffu;
+  for (int j = 0; j < 4; ++j) {
+    const u32 b = (w_a >> (8u * (u32)j)) & 0xffu;
     const u32 st = ((prev << 8) | b) & 0x7fffu;
     prev = b;
     const u32 x = st * 0x9e3779b1u;
     const u32 p0 = lut32[x >> 21];
     const u32 p1 = lut32[(x >> 10) & 2047u];
-    hw[2 * j]     = __builtin_bit_cast(u32, __builtin_bit_cast(f16x2, p0) * d2 + z2);
-    hw[2 * j + 1] = __builtin_bit_cast(u32, __builtin_bit_cast(f16x2, p1) * d2 + z2);
+    hw[2 * j]     = __builtin_bit_cast(u32, __builtin_bit_cast(f16x2, p0) * d2);
+    hw[2 * j + 1] = __builtin_bit_cast(u32, __builtin_bit_cast(f16x2, p1) * d2);
   }
 }
 """
 
 
 def _tq2_moe_wmma_prefill_src(*, is_gu: bool, name: str) -> str:
-  """Persistent WGP work-stealing FP16 WMMA TQ2_T prefill kernel (128x128 tile pairs, 45.5 KB LDS)."""
+  """Persistent WGP work-stealing FP16 WMMA TQ2_T prefill kernel (8-wave M-owned, zero wt LDS, double-buffered bt, 18.25 KB LDS)."""
   KD = N_EMBD if is_gu else N_FF
-  NS = KD // 64
+  NB = KD // 128
+  NS = KD // 32
   NFB = (2 * N_FF // 128) if is_gu else (N_EMBD // 128)
   CTR_IDX = 2 if is_gu else 3
-  HLD = 72
+  HLD = 40
   out_decl = "f16* __restrict__ h16_out" if is_gu else "float* __restrict__ dm_out"
   extra_in = ", const i32* __restrict__ ent_tok" if is_gu else ""
 
   if is_gu:
-    wrow_expr = rf"(blob + ((ur & 1u) ? {UP_OFF}ull : 0ull) + (u64)(fb * 64u + (ur >> 1)) * {GU_ROW_BYTES}ull)"
+    wrow_expr = rf"(blob + ((l16 & 1u) ? {UP_OFF}ull : 0ull) + (u64)(fb * 64u + wave * 8u + (l16 >> 1)) * {GU_ROW_BYTES}ull)"
     srow_expr = "ent_tok[row0 + ((t_id < nrows) ? t_id : 0u)]"
     epilogue = rf"""
-      if (on) {{
-        const u32 ncol = ((nrows - 64u * wn + 15u) >> 4) < 4u ? ((nrows - 64u * wn + 15u) >> 4) : 4u;
-        #pragma unroll
-        for (u32 mt = 0u; mt < 2u; ++mt) {{
+      #pragma unroll
+      for (u32 j = 0u; j < 4u; ++j) {{
+        const u32 r = 16u * j + l16;
+        if (r < nrows) {{
+          float hv[8];
           #pragma unroll
-          for (u32 nt = 0u; nt < 4u; ++nt) {{
-            if (nt < ncol) {{
-              float hv[8];
-              #pragma unroll
-              for (u32 i = 0u; i < 8u; ++i) {{
-                const float up = permlanex16_f32(acc[mt][nt][i]);
-                const float gt = acc[mt][nt][i];
-                hv[i] = fast_silu(gt) * up;
-              }}
-              const u32 r = 64u * wn + 16u * nt + l16;
-              if (hi == 0u && r < nrows) {{
-                u32x4 pack4;
-                pack4.x = pack_f16x2((float)f32_to_f16_clamped(hv[0]), (float)f32_to_f16_clamped(hv[1]));
-                pack4.y = pack_f16x2((float)f32_to_f16_clamped(hv[2]), (float)f32_to_f16_clamped(hv[3]));
-                pack4.z = pack_f16x2((float)f32_to_f16_clamped(hv[4]), (float)f32_to_f16_clamped(hv[5]));
-                pack4.w = pack_f16x2((float)f32_to_f16_clamped(hv[6]), (float)f32_to_f16_clamped(hv[7]));
-                __builtin_memcpy(h16_out + (u64)(row0 + r) * {N_FF}ull + fb * 64u + 16u * wm + 8u * mt, &pack4, 16);
-              }}
-            }}
+          for (u32 i = 0u; i < 8u; ++i) {{
+            const float up = permlanex16_f32(acc[j][i]);
+            hv[i] = fast_silu(acc[j][i]) * up;
+          }}
+          if (hi == 0u) {{
+            u32x4 pack4;
+            pack4.x = pack_f16x2((float)f32_to_f16_clamped(hv[0]), (float)f32_to_f16_clamped(hv[1]));
+            pack4.y = pack_f16x2((float)f32_to_f16_clamped(hv[2]), (float)f32_to_f16_clamped(hv[3]));
+            pack4.z = pack_f16x2((float)f32_to_f16_clamped(hv[4]), (float)f32_to_f16_clamped(hv[5]));
+            pack4.w = pack_f16x2((float)f32_to_f16_clamped(hv[6]), (float)f32_to_f16_clamped(hv[7]));
+            __builtin_memcpy(h16_out + (u64)(row0 + r) * {N_FF}ull + fb * 64u + wave * 8u, &pack4, 16);
           }}
         }}
       }}"""
   else:
-    wrow_expr = rf"(blob + {DOWN_OFF}ull + (u64)(fb * 128u + ur) * {D_ROW_BYTES}ull)"
+    wrow_expr = rf"(blob + {DOWN_OFF}ull + (u64)(fb * 128u + wave * 16u + l16) * {D_ROW_BYTES}ull)"
     srow_expr = "(i32)(row0 + ((t_id < nrows) ? t_id : 0u))"
     epilogue = rf"""
-      if (on) {{
-        const u32 ncol = ((nrows - 64u * wn + 15u) >> 4) < 4u ? ((nrows - 64u * wn + 15u) >> 4) : 4u;
-        #pragma unroll
-        for (u32 mt = 0u; mt < 2u; ++mt) {{
-          #pragma unroll
-          for (u32 nt = 0u; nt < 4u; ++nt) {{
-            if (nt < ncol) {{
-              const u32 r = 64u * wn + 16u * nt + l16;
-              if (r < nrows) {{
-                float* dp = dm_out + (u64)(row0 + r) * {N_EMBD}ull + fb * 128u + 32u * wm + 16u * mt + hi;
-                #pragma unroll
-                for (u32 i = 0u; i < 8u; ++i) dp[2u * i] = acc[mt][nt][i];
-              }}
-            }}
+      #pragma unroll
+      for (u32 j = 0u; j < 4u; ++j) {{
+        const u32 r = 16u * j + l16;
+        if (r < nrows) {{
+          f32x4 p;
+          p[0] = shfl_xor_c_f32<16u>((hi == 0u) ? acc[j][4] : acc[j][0]);
+          p[1] = shfl_xor_c_f32<16u>((hi == 0u) ? acc[j][5] : acc[j][1]);
+          p[2] = shfl_xor_c_f32<16u>((hi == 0u) ? acc[j][6] : acc[j][2]);
+          p[3] = shfl_xor_c_f32<16u>((hi == 0u) ? acc[j][7] : acc[j][3]);
+          float* dp = dm_out + (u64)(row0 + r) * {N_EMBD}ull + fb * 128u + wave * 16u + hi * 8u;
+          if (hi == 0u) {{
+            st_f32x4(dp + 0u, (f32x4){{acc[j][0], p[0], acc[j][1], p[1]}});
+            st_f32x4(dp + 4u, (f32x4){{acc[j][2], p[2], acc[j][3], p[3]}});
+          }} else {{
+            st_f32x4(dp + 0u, (f32x4){{p[0], acc[j][4], p[1], acc[j][5]}});
+            st_f32x4(dp + 4u, (f32x4){{p[2], acc[j][6], p[3], acc[j][7]}});
           }}
         }}
       }}"""
 
   return RDNA3_PRELUDE + _NH11P_HELPERS + rf"""
-KERNEL({name}, 256)(
+KERNEL_WPE({name}, 256, 12, 16)(
     {out_decl},
     const u8* __restrict__ W_experts,
     const f16* __restrict__ act,
     const i32* __restrict__ tiles,
     i32* __restrict__ meta_inout{extra_in}) {{
-  __attribute__((shared)) f16 wt[128][{HLD}];
-  __attribute__((shared)) f16 bt[128][{HLD}];
+  __attribute__((shared)) f16 bt[2][64][{HLD}];
   __attribute__((shared)) u32 s_lut_f16[2048];
-  __attribute__((shared)) i32 srow[128];
+  __attribute__((shared)) i32 srow[64];
   __attribute__((shared)) u32 s_work;
 
   const u32 t_id = tid();
   const u32 lane = lane_id();
-  const u32 wave = t_id >> 5;
-  const u32 wm = wave & 3u;
-  const u32 wn = wave >> 2;
+  const u32 wave = __builtin_amdgcn_readfirstlane(t_id >> 5);
   const u32 l16 = lane & 15u;
   const u32 hi = lane >> 4;
-  const u32 ur = t_id >> 1;
-  const u32 uj = t_id & 1u;
+  const u32 br = t_id >> 2;
+  const u32 bc = t_id & 3u;
 
   for (u32 i = t_id; i < 1024u; i += 256u) {{
     const u32 g = ((const u32*)tq_lut_i8)[i];
@@ -1253,76 +2381,80 @@ KERNEL({name}, 256)(
     const u32 nrows = (u32)tiles[(u64)ti * 4ull + 2ull];
     if (nrows == 0u) continue;
 
-    if (t_id < 128u) srow[t_id] = {srow_expr};
+    if (t_id < 64u) srow[t_id] = {srow_expr};
     BAR();
 
     const u8* blob = W_experts + (u64)e_loc * {EXPERT_BLOB_BYTES}ull;
     const u8* wrow = {wrow_expr};
-    const f16* b_base = act + (u64)(u32)srow[ur] * {KD}ull + 32u * uj;
+    const f16* b_ptr = act + (u64)(u32)srow[br] * {KD}ull + 8u * bc;
 
-    f32x8 acc[2][4];
-    #pragma unroll
-    for (u32 mt = 0u; mt < 2u; ++mt)
-      #pragma unroll
-      for (u32 nt = 0u; nt < 4u; ++nt)
-        acc[mt][nt] = (f32x8){{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+    f32x8 acc[4];
+    acc[0] = acc[1] = acc[2] = acc[3] = (f32x8){{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
 
-    const bool on = (64u * wn) < nrows;
-    const u32 ncol = on ? (((nrows - 64u * wn + 15u) >> 4) < 4u ? ((nrows - 64u * wn + 15u) >> 4) : 4u) : 0u;
+    const bool j1 = __builtin_amdgcn_readfirstlane((nrows > 16u) ? 1u : 0u) != 0u;
+    const bool j2 = __builtin_amdgcn_readfirstlane((nrows > 32u) ? 1u : 0u) != 0u;
+    const bool j3 = __builtin_amdgcn_readfirstlane((nrows > 48u) ? 1u : 0u) != 0u;
+
+    u32x4 b_cur = ld_u32x4((const u8*)b_ptr);
+    u32x4 w_cur_a = ld_u32x4(wrow + 2u);
+    u32x4 w_cur_b = ld_u32x4(wrow + 18u);
+    u32 d_val = ld_u32(wrow);
+    __builtin_memcpy(&bt[0][br][8u * bc], &b_cur, 16);
+    BAR();
+    if ({NS}u > 1u) b_cur = ld_u32x4((const u8*)(b_ptr + 32u));
 
     #pragma clang loop unroll(disable)
-    for (u32 s = 0u; s < {NS}u; ++s) {{
-      u32 hw[16];
-      nh_put_fast_tq2(wrow + (s >> 1) * 34u, 2u * (s & 1u) + uj, s_lut_f16, hw);
-      __builtin_memcpy(&wt[ur][32u * uj], hw, 64);
+    for (u32 kbx = 0u; kbx < {NB}u; ++kbx) {{
+      u32x4 w_nxt_a = {{0u, 0u, 0u, 0u}}, w_nxt_b = {{0u, 0u, 0u, 0u}};
+      u32 d_nxt = 0u;
+      if (kbx + 1u < {NB}u) {{
+        const u8* bp_n = wrow + (kbx + 1u) * 34ull;
+        w_nxt_a = ld_u32x4(bp_n + 2u);
+        w_nxt_b = ld_u32x4(bp_n + 18u);
+        d_nxt = ld_u32(bp_n);
+      }}
 
-      const u8* bsrc = (const u8*)(b_base + s * 64u);
-      const u32x4 b0 = ld_u32x4(bsrc), b1 = ld_u32x4(bsrc + 16u), b2 = ld_u32x4(bsrc + 32u), b3 = ld_u32x4(bsrc + 48u);
-      u8* bdst = (u8*)&bt[ur][32u * uj];
-      __builtin_memcpy(bdst,       &b0, 16);
-      __builtin_memcpy(bdst + 16u, &b1, 16);
-      __builtin_memcpy(bdst + 32u, &b2, 16);
-      __builtin_memcpy(bdst + 48u, &b3, 16);
-      BAR();
-
-      if (on) {{
-        if (ncol == 4u) {{
-          #pragma unroll
-          for (u32 q = 0u; q < 4u; ++q) {{
-            const f16x16 A0 = nh_ld_f16x16(&wt[32u * wm + l16][16u * q]);
-            const f16x16 A1 = nh_ld_f16x16(&wt[32u * wm + 16u + l16][16u * q]);
-            const f16x16 B0 = nh_ld_f16x16(&bt[64u * wn + l16][16u * q]);
-            const f16x16 B1 = nh_ld_f16x16(&bt[64u * wn + 16u + l16][16u * q]);
-            const f16x16 B2 = nh_ld_f16x16(&bt[64u * wn + 32u + l16][16u * q]);
-            const f16x16 B3 = nh_ld_f16x16(&bt[64u * wn + 48u + l16][16u * q]);
-            acc[0][0] = wmma_f16_f32(A0, B0, acc[0][0]);
-            acc[0][1] = wmma_f16_f32(A0, B1, acc[0][1]);
-            acc[0][2] = wmma_f16_f32(A0, B2, acc[0][2]);
-            acc[0][3] = wmma_f16_f32(A0, B3, acc[0][3]);
-            acc[1][0] = wmma_f16_f32(A1, B0, acc[1][0]);
-            acc[1][1] = wmma_f16_f32(A1, B1, acc[1][1]);
-            acc[1][2] = wmma_f16_f32(A1, B2, acc[1][2]);
-            acc[1][3] = wmma_f16_f32(A1, B3, acc[1][3]);
-          }}
-        }} else {{
-          #pragma unroll
-          for (u32 q = 0u; q < 4u; ++q) {{
-            const f16x16 A0 = nh_ld_f16x16(&wt[32u * wm + l16][16u * q]);
-            const f16x16 A1 = nh_ld_f16x16(&wt[32u * wm + 16u + l16][16u * q]);
-            #pragma unroll
-            for (u32 nt = 0u; nt < 3u; ++nt) {{
-              if (nt < ncol) {{
-                const f16x16 Bn = nh_ld_f16x16(&bt[64u * wn + 16u * nt + l16][16u * q]);
-                acc[0][nt] = wmma_f16_f32(A0, Bn, acc[0][nt]);
-                acc[1][nt] = wmma_f16_f32(A1, Bn, acc[1][nt]);
-              }}
-            }}
-          }}
+      #pragma clang loop unroll(disable)
+      for (u32 q32 = 0u; q32 < 4u; ++q32) {{
+        const u32 s_abs = kbx * 4u + q32;
+        const u32 buf = s_abs & 1u;
+        const u32 w0 = (q32 == 0u) ? w_cur_a.x : ((q32 == 1u) ? w_cur_a.z : ((q32 == 2u) ? w_cur_b.x : w_cur_b.z));
+        const u32 w1 = (q32 == 0u) ? w_cur_a.y : ((q32 == 1u) ? w_cur_a.w : ((q32 == 2u) ? w_cur_b.y : w_cur_b.w));
+        const u32 p0 = (q32 == 0u) ? (w_cur_b.w >> 24) : ((q32 == 1u) ? (w_cur_a.y >> 24) : ((q32 == 2u) ? (w_cur_a.w >> 24) : (w_cur_b.y >> 24)));
+        const u32 p1 = w0 >> 24;
+        u32 hw0[8], hw1[8];
+        nh_put_32_from_128(w0, p0, d_val, s_lut_f16, hw0);
+        f16x16 A0;
+        __builtin_memcpy(&A0, hw0, 32);
+        {{ const f16x16 B = nh_ld_f16x16(&bt[buf][l16][0u]); acc[0] = wmma_f16_f32(A0, B, acc[0]); }}
+        __builtin_amdgcn_sched_barrier(0);
+        nh_put_32_from_128(w1, p1, d_val, s_lut_f16, hw1);
+        if (j1) {{ const f16x16 B = nh_ld_f16x16(&bt[buf][16u + l16][0u]); acc[1] = wmma_f16_f32(A0, B, acc[1]); }}
+        __builtin_amdgcn_sched_barrier(0);
+        if (j2) {{ const f16x16 B = nh_ld_f16x16(&bt[buf][32u + l16][0u]); acc[2] = wmma_f16_f32(A0, B, acc[2]); }}
+        __builtin_amdgcn_sched_barrier(0);
+        if (j3) {{ const f16x16 B = nh_ld_f16x16(&bt[buf][48u + l16][0u]); acc[3] = wmma_f16_f32(A0, B, acc[3]); }}
+        __builtin_amdgcn_sched_barrier(0);
+        f16x16 A1;
+        __builtin_memcpy(&A1, hw1, 32);
+        {{ const f16x16 B = nh_ld_f16x16(&bt[buf][l16][16u]); acc[0] = wmma_f16_f32(A1, B, acc[0]); }}
+        __builtin_amdgcn_sched_barrier(0);
+        if (j1) {{ const f16x16 B = nh_ld_f16x16(&bt[buf][16u + l16][16u]); acc[1] = wmma_f16_f32(A1, B, acc[1]); }}
+        __builtin_amdgcn_sched_barrier(0);
+        if (j2) {{ const f16x16 B = nh_ld_f16x16(&bt[buf][32u + l16][16u]); acc[2] = wmma_f16_f32(A1, B, acc[2]); }}
+        __builtin_amdgcn_sched_barrier(0);
+        if (j3) {{ const f16x16 B = nh_ld_f16x16(&bt[buf][48u + l16][16u]); acc[3] = wmma_f16_f32(A1, B, acc[3]); }}
+        __builtin_amdgcn_sched_barrier(0);
+        if (s_abs + 1u < {NS}u) {{
+          __builtin_memcpy(&bt[buf ^ 1u][br][8u * bc], &b_cur, 16);
+          BAR();
+          if (s_abs + 2u < {NS}u) b_cur = ld_u32x4((const u8*)(b_ptr + (s_abs + 2u) * 32u));
         }}
       }}
-      BAR();
-    }}
-    {epilogue}
+      w_cur_a = w_nxt_a;
+      w_cur_b = w_nxt_b;
+      d_val = d_nxt;
+    }}{epilogue}
     BAR();
   }}
 }}
@@ -1338,28 +2470,31 @@ def tq2_moe_wmma_prefill_down_src(name: str = "tq2_moe_wmma_prefill_down") -> st
 
 
 def moe_prefill_combine_src(T: int, *, add_shexp: bool = True, name: str = "moe_prefill_combine") -> str:
-  """Zero-atomic gather-combine of local-rank prefill MoE down projections + optional gated shared expert."""
+  """Zero-atomic 128-bit vectorized gather-combine of local-rank prefill MoE down projections + optional shared expert."""
   extra_sig = ", const float* __restrict__ shexp_out, const float* __restrict__ sh_logit" if add_shexp else ""
+  sh_add = (
+    f"\n  const float shg = fast_sigmoid(sh_logit[tok]);"
+    f"\n  s += shg * ld_f32x4(shexp_out + (u64)tok * {N_EMBD}ull + d);"
+  ) if add_shexp else ""
   return RDNA3_PRELUDE + rf"""
-KERNEL({name}, 256)(
+KERNEL({name}, 64)(
     float* __restrict__ out,
     const float* __restrict__ dm,
     const i32* __restrict__ tok_ent_idx,
     const float* __restrict__ top_w{extra_sig}) {{
   const u32 tok = wg_id_y();
-  const u32 d = wg_id() * 256u + tid();
+  const u32 d = (wg_id() * 64u + tid()) * 4u;
   if (tok >= {T}u || d >= {N_EMBD}u) return;
 
-  float s = 0.0f;
+  f32x4 s = {{0.0f, 0.0f, 0.0f, 0.0f}};
   #pragma unroll
   for (u32 k = 0u; k < {TOP_K}u; ++k) {{
     const i32 ent = tok_ent_idx[(u64)tok * {TOP_K}ull + k];
     if (ent >= 0) {{
-      s += top_w[(u64)tok * {TOP_K}ull + k] * dm[(u64)(u32)ent * {N_EMBD}ull + d];
+      s += top_w[(u64)tok * {TOP_K}ull + k] * ld_f32x4(dm + (u64)(u32)ent * {N_EMBD}ull + d);
     }}
-  }}
-  {"s += fast_sigmoid(sh_logit[tok]) * shexp_out[(u64)tok * " + str(N_EMBD) + "ull + d];" if add_shexp else ""}
-  out[(u64)tok * {N_EMBD}ull + d] = s;
+  }}{sh_add}
+  st_f32x4(out + (u64)tok * {N_EMBD}ull + d, s);
 }}
 """
 
@@ -1380,7 +2515,19 @@ def router_topk_group(
   """Compute F32 router logits, exact softmax top-10, and EP=2 local-rank grouping."""
   dev, arch = x.device, get_device_arch(x.device)
   has_sh = w_sh_gate is not None
-  n_wg_log = T * (65 if has_sh else 64)
+  if T <= 4:
+    n_wg_log = 256 + (1 if has_sh else 0)
+    wg_log = 128
+  elif T <= 16:
+    n_wg_log = 128 + (1 if has_sh else 0)
+    wg_log = 128
+  elif T >= 512:
+    n_wg_log = ((T + 63) // 64) * 8 + ((T + 7) // 8 if has_sh else 0)
+    wg_log = 256
+  else:
+    t_blk = 16 if T <= 128 else 32
+    n_wg_log = ((T + t_blk - 1) // t_blk) * 16 + ((T + 7) // 8 if has_sh else 0)
+    wg_log = 256
   name_log = f"router_logits_t{T}" + ("_sh" if has_sh else "")
   src_log = router_logits_src(T, has_sh_gate=has_sh, name=name_log)
   logits = Tensor.empty(T * N_EXPERT, dtype=dtypes.float32, device=dev)
@@ -1390,77 +2537,115 @@ def router_topk_group(
     sh_buf = Tensor.empty(T, dtype=dtypes.float32, device=dev)
     outs = logits.custom_kernel(
       sh_buf, w_sh_gate.reshape(-1), x.reshape(-1), w_router.reshape(-1),
-      fxn=make_program_fxn(name_log, src_log, n_wg_log, 256, est_log, arch),
+      fxn=make_program_fxn(name_log, src_log, n_wg_log, wg_log, est_log, arch),
     )
     logits_t, sh_logit = outs[0], outs[1]
   else:
     logits_t = logits.custom_kernel(
       x.reshape(-1), w_router.reshape(-1),
-      fxn=make_program_fxn(name_log, src_log, n_wg_log, 256, est_log, arch),
+      fxn=make_program_fxn(name_log, src_log, n_wg_log, wg_log, est_log, arch),
     )[0]
 
-  name_tk = f"router_topk_t{T}"
-  src_tk = router_topk_src(T, name=name_tk)
-  top_idx = Tensor.empty(T * TOP_K, dtype=dtypes.int32, device=dev)
-  top_w = Tensor.empty(T * TOP_K, dtype=dtypes.float32, device=dev)
-  tk_outs = top_idx.custom_kernel(
-    top_w, logits_t,
-    fxn=make_program_fxn(name_tk, src_tk, T, 256, Estimates(ops=T * N_EXPERT * 16, mem=T * N_EXPERT * 4), arch),
-  )
-  top_idx_t, top_w_t = tk_outs[0], tk_outs[1]
-
-  out: Dict[str, Tensor] = {"top_idx": top_idx_t.reshape(T, TOP_K), "top_w": top_w_t.reshape(T, TOP_K)}
+  out: Dict[str, Tensor] = {}
   if sh_logit is not None:
     out["sh_logit"] = sh_logit.reshape(T)
 
   if T <= 16:
-    name_grp = f"router_group_dec_t{T}_e{e_start}"
-    src_grp = router_topk_group_decode_src(T, e_start=e_start, n_local_experts=n_local_experts, name=name_grp)
+    name_fused = f"router_topk_group_dec_t{T}_e{e_start}"
+    src_fused = router_topk_group_decode_fused_src(T, e_start=e_start, n_local_experts=n_local_experts, name=name_fused)
+    top_idx = Tensor.empty(T * TOP_K, dtype=dtypes.int32, device=dev)
+    top_w = Tensor.empty(T * TOP_K, dtype=dtypes.float32, device=dev)
     grp_exp = Tensor.empty(n_local_experts, dtype=dtypes.int32, device=dev)
     grp_start = Tensor.empty(n_local_experts + 1, dtype=dtypes.int32, device=dev)
     n_groups = Tensor.empty(1, dtype=dtypes.int32, device=dev)
     ent_tok = Tensor.empty(T * TOP_K, dtype=dtypes.int32, device=dev)
     ent_slot = Tensor.empty(T * TOP_K, dtype=dtypes.int32, device=dev)
     ent_weight = Tensor.empty(T * TOP_K, dtype=dtypes.float32, device=dev)
-    g = grp_exp.custom_kernel(
-      grp_start, n_groups, ent_tok, ent_slot, ent_weight, top_idx_t, top_w_t,
-      fxn=make_program_fxn(name_grp, src_grp, 1, 256, Estimates(ops=T * TOP_K * 4, mem=T * TOP_K * 16), arch),
+    f_outs = top_idx.custom_kernel(
+      top_w, grp_exp, grp_start, n_groups, ent_tok, ent_slot, ent_weight, logits_t,
+      fxn=make_program_fxn(name_fused, src_fused, 1, 256, Estimates(ops=T * N_EXPERT * 16, mem=T * N_EXPERT * 4), arch),
     )
     out.update({
-      "grp_exp": g[0], "grp_start": g[1], "n_groups": g[2],
-      "ent_tok": g[3], "ent_slot": g[4], "ent_weight": g[5],
+      "top_idx": f_outs[0].reshape(T, TOP_K),
+      "top_w": f_outs[1].reshape(T, TOP_K),
+      "grp_exp": f_outs[2],
+      "grp_start": f_outs[3],
+      "n_groups": f_outs[4],
+      "ent_tok": f_outs[5],
+      "ent_slot": f_outs[6],
+      "ent_weight": f_outs[7],
     })
   else:
-    max_tiles = (T * TOP_K) // 128 + n_local_experts + 1
-    name_grp = f"moe_prefill_group_t{T}_e{e_start}"
-    src_grp = moe_prefill_group_tiles_src(T, e_start=e_start, n_local_experts=n_local_experts, name=name_grp)
+    name_tk = f"router_topk_t{T}"
+    src_tk = router_topk_src(T, name=name_tk)
+    top_idx = Tensor.empty(T * TOP_K, dtype=dtypes.int32, device=dev)
+    top_w = Tensor.empty(T * TOP_K, dtype=dtypes.float32, device=dev)
+    tk_outs = top_idx.custom_kernel(
+      top_w, logits_t,
+      fxn=make_program_fxn(name_tk, src_tk, (T + 7) // 8, 256, Estimates(ops=T * N_EXPERT * 16, mem=T * N_EXPERT * 4), arch),
+    )
+    top_idx_t, top_w_t = tk_outs[0], tk_outs[1]
+    out["top_idx"] = top_idx_t.reshape(T, TOP_K)
+    out["top_w"] = top_w_t.reshape(T, TOP_K)
+
+    tile_rows = 64
+    max_tiles = (T * TOP_K) // tile_rows + n_local_experts + 1
     tiles = Tensor.empty(max_tiles * 4, dtype=dtypes.int32, device=dev)
     meta_out = Tensor.empty(4, dtype=dtypes.int32, device=dev)
     ent_tok = Tensor.empty(T * TOP_K, dtype=dtypes.int32, device=dev)
     ent_weight = Tensor.empty(T * TOP_K, dtype=dtypes.float32, device=dev)
     tok_ent_idx = Tensor.empty(T * TOP_K, dtype=dtypes.int32, device=dev)
-    g = tiles.custom_kernel(
-      meta_out, ent_tok, ent_weight, tok_ent_idx, top_idx_t, top_w_t,
-      fxn=make_program_fxn(name_grp, src_grp, 1, 256, Estimates(ops=T * TOP_K * 8, mem=T * TOP_K * 20), arch),
-    )
-    out.update({
-      "tiles": g[0].reshape(max_tiles, 4), "meta_out": g[1],
-      "ent_tok": g[2], "ent_weight": g[3], "tok_ent_idx": g[4].reshape(T, TOP_K),
-    })
+    if T >= 128:
+      n_hist = 64
+      block_cnt = Tensor.empty(n_hist * 256, dtype=dtypes.uint32, device=dev)
+      block_off = Tensor.empty(n_hist * 256, dtype=dtypes.uint32, device=dev)
+      name_hist = f"moe_prefill_hist_t{T}_e{e_start}"
+      src_hist = moe_prefill_hist_src(T, e_start=e_start, n_local_experts=n_local_experts, n_hist=n_hist, name=name_hist)
+      block_cnt_t = block_cnt.custom_kernel(
+        top_idx_t, fxn=make_program_fxn(name_hist, src_hist, n_hist, 256, Estimates(ops=T * TOP_K * 4, mem=T * TOP_K * 4), arch),
+      )[0]
+      name_scan = f"moe_prefill_scan_e{e_start}"
+      src_scan = moe_prefill_scan_sort_tiles_src(n_local_experts=n_local_experts, tile_rows=tile_rows, n_hist=n_hist, name=name_scan)
+      s_outs = tiles.custom_kernel(
+        meta_out, block_off, block_cnt_t,
+        fxn=make_program_fxn(name_scan, src_scan, 1, 256, Estimates(ops=4096, mem=n_hist * 256 * 8), arch),
+      )
+      tiles_t, meta_out_t, block_off_t = s_outs[0], s_outs[1], s_outs[2]
+      name_scat = f"moe_prefill_scatter_t{T}_e{e_start}"
+      src_scat = moe_prefill_scatter_src(T, e_start=e_start, n_local_experts=n_local_experts, n_hist=n_hist, name=name_scat)
+      sc_outs = ent_tok.custom_kernel(
+        ent_weight, tok_ent_idx, block_off_t, top_idx_t, top_w_t,
+        fxn=make_program_fxn(name_scat, src_scat, n_hist, 256, Estimates(ops=T * TOP_K * 4, mem=T * TOP_K * 20), arch),
+      )
+      out.update({
+        "tiles": tiles_t.reshape(max_tiles, 4), "meta_out": meta_out_t,
+        "ent_tok": sc_outs[0], "ent_weight": sc_outs[1], "tok_ent_idx": sc_outs[2].reshape(T, TOP_K),
+      })
+    else:
+      name_grp = f"moe_prefill_group_t{T}_e{e_start}"
+      src_grp = moe_prefill_group_tiles_src(T, e_start=e_start, n_local_experts=n_local_experts, tile_rows=tile_rows, name=name_grp)
+      g = tiles.custom_kernel(
+        meta_out, ent_tok, ent_weight, tok_ent_idx, top_idx_t, top_w_t,
+        fxn=make_program_fxn(name_grp, src_grp, 1, 256, Estimates(ops=T * TOP_K * 8, mem=T * TOP_K * 20), arch),
+      )
+      out.update({
+        "tiles": g[0].reshape(max_tiles, 4), "meta_out": g[1],
+        "ent_tok": g[2], "ent_weight": g[3], "tok_ent_idx": g[4].reshape(T, TOP_K),
+      })
   return out
 
 
 def hadamard128_q8_1(x: Tensor, T: int, width: int = N_EMBD, signs: Optional[Tensor] = None) -> Tensor:
   """0-LDS Wave32 FWHT-128 + GGUF block_q8_1 quant -> uint8 [T, (width // 32) * 36]."""
   dev, arch = x.device, get_device_arch(x.device)
-  n_wg = (T * (width >> 7) + 7) // 8
+  n_wg = T * (width >> 7)
   has_s = signs is not None
   name = f"hadamard128_q8_1_t{T}_w{width}" + ("_s" if has_s else "")
   src = hadamard128_q8_1_src(T, width, has_signs=has_s, name=name)
   out = Tensor.empty(T * (width // 32) * Q8_1_BLOCK_BYTES, dtype=dtypes.uint8, device=dev)
   args = [x.reshape(-1)] + ([signs.reshape(-1)] if has_s else [])
   est = Estimates(ops=T * width * 10, mem=T * width * 5)
-  return out.custom_kernel(*args, fxn=make_program_fxn(name, src, n_wg, 256, est, arch))[0].reshape(T, (width // 32) * Q8_1_BLOCK_BYTES)
+  return out.custom_kernel(*args, fxn=make_program_fxn(name, src, n_wg, 32, est, arch))[0].reshape(T, (width // 32) * Q8_1_BLOCK_BYTES)
 
 
 def tq2_moe_decode(
@@ -1477,27 +2662,43 @@ def tq2_moe_decode(
   tag_buf: Optional[Tensor] = None,
   call_id: int = 1,
 ) -> Tensor:
-  """Full RDNA3 TQ2_T grouped decode MoE (T=1..16): FWHT-128 -> GU SwiGLU -> FWHT-128 -> Down+Combine(+GTT)."""
+  """Full RDNA3 TQ2_T grouped decode MoE (T=1..16): FWHT-128 -> Fused GU+SwiGLU+FWHT-128+Q8_1 -> Down+Combine(+GTT)."""
   dev, arch = x.device, get_device_arch(x.device)
   xq = hadamard128_q8_1(x, T, N_EMBD, signs=gu_signs)
 
   max_entries = T * TOP_K
-  gy = min(64, max_entries)
-  name_gu = "tq2_moe_gu_decode_nc4"
-  src_gu = tq2_moe_gu_decode_src(max_nc=4, name=name_gu)
-  h_buf = Tensor.empty(max_entries * N_FF, dtype=dtypes.float32, device=dev)
-  h_t = h_buf.custom_kernel(
-    w_experts.reshape(-1), route["grp_exp"], route["grp_start"], route["n_groups"], route["ent_tok"], xq.reshape(-1),
-    fxn=make_program_fxn(name_gu, src_gu, (20, gy), 256, Estimates(ops=4 * max_entries * N_EMBD * N_FF, mem=max_entries * 870400), arch),
-  )[0]
-
+  gy = min(128, max_entries)
   has_ds = d_signs is not None
-  name_hd = f"hadamard128_entries_q8_1_e{max_entries}" + ("_s" if has_ds else "")
-  src_hd = hadamard128_entries_q8_1_src(max_entries, has_signs=has_ds, name=name_hd)
-  hq_buf = Tensor.empty(max_entries * (N_FF // 32) * Q8_1_BLOCK_BYTES, dtype=dtypes.uint8, device=dev)
-  hd_args = [h_t, route["grp_start"], route["n_groups"]] + ([d_signs.reshape(-1)] if has_ds else [])
-  grid_hd = (max_entries * (N_FF >> 7) + 7) // 8
-  hq_t = hq_buf.custom_kernel(*hd_args, fxn=make_program_fxn(name_hd, src_hd, grid_hd, 256, Estimates(ops=max_entries * N_FF * 10, mem=max_entries * N_FF * 5), arch))[0]
+  if T <= 2:
+    # For T <= 2 (<= 20 entries), grid_x=20 saturates all 96 CUs (100+ active WGs vs 25 at grid_x=5).
+    name_gu = f"tq2_moe_gu_decode_nc4_gy{gy}"
+    src_gu = tq2_moe_gu_decode_src(max_nc=4, grid_y=gy, name=name_gu)
+    h_buf = Tensor.empty(max_entries * N_FF, dtype=dtypes.float32, device=dev)
+    h_t = h_buf.custom_kernel(
+      w_experts.reshape(-1), route["grp_exp"], route["grp_start"], route["n_groups"], route["ent_tok"], xq.reshape(-1),
+      fxn=make_program_fxn(name_gu, src_gu, (N_FF // 32, gy), 256, Estimates(ops=4 * max_entries * N_EMBD * N_FF, mem=max_entries * 870400), arch),
+    )[0]
+    name_h2 = f"hadamard128_entries_q8_1_e{max_entries}" + ("_s" if has_ds else "")
+    src_h2 = hadamard128_entries_q8_1_src(max_entries, has_signs=has_ds, name=name_h2)
+    hq_buf = Tensor.empty(max_entries * (N_FF // 32) * Q8_1_BLOCK_BYTES, dtype=dtypes.uint8, device=dev)
+    h2_args: List[Tensor] = [h_t, route["grp_start"], route["n_groups"]]
+    if has_ds:
+      h2_args.append(d_signs.reshape(-1))
+    grid_h2 = (max_entries * (N_FF >> 7) + 1) // 2
+    hq_t = hq_buf.custom_kernel(*h2_args, fxn=make_program_fxn(name_h2, src_h2, grid_h2, 64, Estimates(ops=max_entries * N_FF * 10, mem=max_entries * N_FF * 5), arch))[0]
+  else:
+    name_gu = f"tq2_moe_gu_hq_decode_nc4_gy{gy}" + ("_s" if has_ds else "")
+    src_gu = tq2_moe_gu_hq_decode_src(max_nc=4, has_signs=has_ds, grid_y=gy, name=name_gu)
+    hq_buf = Tensor.empty(max_entries * (N_FF // 32) * Q8_1_BLOCK_BYTES, dtype=dtypes.uint8, device=dev)
+    gu_args: List[Tensor] = [
+      w_experts.reshape(-1), route["grp_exp"], route["grp_start"], route["n_groups"], route["ent_tok"], xq.reshape(-1),
+    ]
+    if has_ds:
+      gu_args.append(d_signs.reshape(-1))
+    hq_t = hq_buf.custom_kernel(
+      *gu_args,
+      fxn=make_program_fxn(name_gu, src_gu, (5, gy), 256, Estimates(ops=4 * max_entries * N_EMBD * N_FF, mem=max_entries * 870400), arch),
+    )[0]
 
   add_sh = (shexp_out is not None) and (sh_logit is not None)
   write_mbox = mbox_vas is not None
@@ -1514,8 +2715,10 @@ def tq2_moe_decode(
     dn_args.extend([shexp_out.reshape(-1), sh_logit.reshape(-1)])
   if write_mbox:
     dn_args.extend([mbox_vas.reshape(-1), tag_buf.reshape(-1)])
+  grid_dn = 80 if write_mbox else 320
+  wg_dn = 256 if write_mbox else 64
   est_dn = Estimates(ops=2 * max_entries * N_FF * N_EMBD, mem=max_entries * 435200 + T * N_EMBD * 4)
-  return out_buf.custom_kernel(*dn_args, fxn=make_program_fxn(name_dn, src_dn, 80, 256, est_dn, arch))[0].reshape(T, N_EMBD)
+  return out_buf.custom_kernel(*dn_args, fxn=make_program_fxn(name_dn, src_dn, grid_dn, wg_dn, est_dn, arch))[0].reshape(T, N_EMBD)
 
 
 def shexp_decode(
@@ -1528,20 +2731,20 @@ def shexp_decode(
   n_ff_local: int = N_FF,
   sh_logit: Optional[Tensor] = None,
 ) -> Tensor:
-  """Shared expert fused SwiGLU (Q8_0 gate/up -> Q8_1 -> Q8_0 down with optional sigmoid(sh_logit))."""
+  """Shared expert fused SwiGLU (Q8_0 gate/up -> f32 -> LDS Q8_1 -> Q8_0 down with optional sigmoid(sh_logit))."""
   dev, arch = xq_q8_1.device, get_device_arch(xq_q8_1.device)
-  name_gu = f"shexp_gu_swiglu_q8_t{T}_ff{n_ff_local}"
-  src_gu = shexp_gate_up_swiglu_q8_src(T, n_ff_local, name=name_gu)
-  hq = Tensor.empty(T * (n_ff_local // 32) * Q8_1_BLOCK_BYTES, dtype=dtypes.uint8, device=dev)
-  hq_t = hq.custom_kernel(
+  name_gu = f"shexp_gu_f32_t{T}_ff{n_ff_local}"
+  src_gu = shexp_gu_f32_src(T, n_ff_local, name=name_gu)
+  h_f32 = Tensor.empty(T * n_ff_local, dtype=dtypes.float32, device=dev)
+  h_t = h_f32.custom_kernel(
     w_gate_q8.reshape(-1), w_up_q8.reshape(-1), xq_q8_1.reshape(-1),
-    fxn=make_program_fxn(name_gu, src_gu, n_ff_local // 32, 256, Estimates(ops=4 * T * n_ff_local * N_EMBD, mem=2 * n_ff_local * 80 * 34), arch),
+    fxn=make_program_fxn(name_gu, src_gu, n_ff_local // 2, 256, Estimates(ops=4 * T * n_ff_local * N_EMBD, mem=2 * n_ff_local * 80 * 34), arch),
   )[0]
   apply_g = sh_logit is not None
-  name_dn = f"shexp_down_t{T}_ff{n_ff_local}" + ("_g" if apply_g else "")
-  src_dn = shexp_down_gated_src(T, n_ff_local, apply_gate=apply_g, name=name_dn)
+  name_dn = f"shexp_down_f32_t{T}_ff{n_ff_local}" + ("_g" if apply_g else "")
+  src_dn = shexp_down_f32_src(T, n_ff_local, apply_gate=apply_g, name=name_dn)
   out = Tensor.empty(T * N_EMBD, dtype=dtypes.float32, device=dev)
-  dn_args = [w_down_q8.reshape(-1), hq_t] + ([sh_logit.reshape(-1)] if apply_g else [])
+  dn_args = [w_down_q8.reshape(-1), h_t] + ([sh_logit.reshape(-1)] if apply_g else [])
   return out.custom_kernel(
     *dn_args,
     fxn=make_program_fxn(name_dn, src_dn, N_EMBD // 8, 256, Estimates(ops=2 * T * N_EMBD * n_ff_local, mem=N_EMBD * (n_ff_local // 32) * 34), arch),
@@ -1574,9 +2777,10 @@ def tq2_moe_prefill(
   name_gu = "tq2_moe_wmma_prefill_gu"
   src_gu = tq2_moe_wmma_prefill_gu_src(name=name_gu)
   h16 = Tensor.empty(max_entries * N_FF, dtype=dtypes.float16, device=dev)
+  n_wgs = 288 if persistent_wgs == 192 else persistent_wgs
   gu_outs = h16.custom_kernel(
     w_experts.reshape(-1), x16_t, route["tiles"].reshape(-1), route["meta_out"], route["ent_tok"],
-    fxn=make_program_fxn(name_gu, src_gu, persistent_wgs, 256, Estimates(ops=4 * max_entries * N_EMBD * N_FF, mem=max_entries * N_EMBD * 2), arch),
+    fxn=make_program_fxn(name_gu, src_gu, n_wgs, 256, Estimates(ops=4 * max_entries * N_EMBD * N_FF, mem=max_entries * N_EMBD * 2), arch),
   )
   h16_t, meta_after_gu = gu_outs[0], gu_outs[4]
 
@@ -1592,7 +2796,7 @@ def tq2_moe_prefill(
   dm = Tensor.empty(max_entries * N_EMBD, dtype=dtypes.float32, device=dev)
   dm_t = dm.custom_kernel(
     w_experts.reshape(-1), h16_rot, route["tiles"].reshape(-1), meta_after_gu,
-    fxn=make_program_fxn(name_dn, src_dn, persistent_wgs, 256, Estimates(ops=2 * max_entries * N_FF * N_EMBD, mem=max_entries * N_EMBD * 4), arch),
+    fxn=make_program_fxn(name_dn, src_dn, n_wgs, 256, Estimates(ops=2 * max_entries * N_FF * N_EMBD, mem=max_entries * N_EMBD * 4), arch),
   )[0]
 
   add_sh = (shexp_out is not None) and (sh_logit is not None)
@@ -1604,7 +2808,7 @@ def tq2_moe_prefill(
     cb_args.extend([shexp_out.reshape(-1), sh_logit.reshape(-1)])
   return out.custom_kernel(
     *cb_args,
-    fxn=make_program_fxn(name_cb, src_cb, ((N_EMBD + 255) // 256, T), 256, Estimates(ops=T * N_EMBD * TOP_K * 2, mem=T * N_EMBD * 24), arch),
+    fxn=make_program_fxn(name_cb, src_cb, ((N_EMBD // 4 + 63) // 64, T), 64, Estimates(ops=T * N_EMBD * TOP_K * 2, mem=T * N_EMBD * 24), arch),
   )[0].reshape(T, N_EMBD)
 
 
@@ -1612,16 +2816,21 @@ def get_tq2_moe_verification_kernels() -> Dict[str, str]:
   """Return representative (kernel_name -> HIP source) pairs for offline gfx1100 verification."""
   return {
     "router_logits_t8_sh": router_logits_src(8, has_sh_gate=True, name="router_logits_t8_sh"),
+    "router_logits_t2048_sh": router_logits_src(2048, has_sh_gate=True, name="router_logits_t2048_sh"),
     "router_topk_t8": router_topk_src(8, name="router_topk_t8"),
     "router_topk_group_decode_t8": router_topk_group_decode_src(8, e_start=0, name="router_topk_group_decode_t8"),
+    "router_topk_group_decode_fused_t8": router_topk_group_decode_fused_src(8, e_start=0, name="router_topk_group_decode_fused_t8"),
     "moe_prefill_group_tiles_t2048": moe_prefill_group_tiles_src(2048, e_start=256, name="moe_prefill_group_tiles_t2048"),
     "hadamard128_q8_1_t8": hadamard128_q8_1_src(8, N_EMBD, has_signs=True, name="hadamard128_q8_1_t8"),
     "tq2_moe_gu_decode_nc4": tq2_moe_gu_decode_src(max_nc=4, name="tq2_moe_gu_decode_nc4"),
+    "tq2_moe_gu_hq_decode_nc4_s": tq2_moe_gu_hq_decode_src(max_nc=4, has_signs=True, name="tq2_moe_gu_hq_decode_nc4_s"),
     "hadamard128_entries_q8_1_e160": hadamard128_entries_q8_1_src(160, has_signs=True, name="hadamard128_entries_q8_1_e160"),
     "tq2_moe_down_combine_t1_sh_gtt": tq2_moe_down_combine_src(1, max_nc=4, add_shexp=True, write_gtt_mbox=True, name="tq2_moe_down_combine_t1_sh_gtt"),
     "tq2_moe_down_combine_t16_sh": tq2_moe_down_combine_src(16, max_nc=4, add_shexp=True, write_gtt_mbox=False, name="tq2_moe_down_combine_t16_sh"),
     "shexp_gate_up_swiglu_q8_t8": shexp_gate_up_swiglu_q8_src(8, 320, name="shexp_gate_up_swiglu_q8_t8"),
     "shexp_down_gated_t8": shexp_down_gated_src(8, 320, apply_gate=True, name="shexp_down_gated_t8"),
+    "shexp_gu_f32_t8": shexp_gu_f32_src(8, 320, name="shexp_gu_f32_t8"),
+    "shexp_down_f32_t8": shexp_down_f32_src(8, 320, apply_gate=True, name="shexp_down_f32_t8"),
     "hadamard128_f32_to_f16_t2048": hadamard128_f32_to_f16_src(2048, N_EMBD, has_signs=True, name="hadamard128_f32_to_f16_t2048"),
     "hadamard128_f16_inplace_e20480": hadamard128_f16_inplace_src(20480, N_FF, has_signs=True, name="hadamard128_f16_inplace_e20480"),
     "tq2_moe_wmma_prefill_gu": tq2_moe_wmma_prefill_gu_src(name="tq2_moe_wmma_prefill_gu"),

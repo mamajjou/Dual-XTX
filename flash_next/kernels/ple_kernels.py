@@ -397,13 +397,15 @@ def ple_conv_snap_rollback_src(
   kname = kernel_name or "ple_conv_snap_rollback_kernel"
   return _PLE_HEADER + rf"""
 KERNEL({kname}, 256)(
-    u8* __restrict__ hist,
-    const u8* __restrict__ snap_hist,
+    float* __restrict__ hist_p,
+    const float* __restrict__ snap_hist_p,
     const i32* __restrict__ accept_idx) {{
   const u32 i = wg_id() * 256u + tid();
   if (i >= {n_vec16}u) return;
   const i32 idx = accept_idx[0];
   if (idx < 0) return;
+  u8* hist = (u8*)hist_p;
+  const u8* snap_hist = (const u8*)snap_hist_p;
   const u64 src_off = (u64)idx * {total_bytes}ull + (u64)i * 16ull;
   u32x4 v;
   __builtin_memcpy(&v, snap_hist + src_off, 16);
@@ -592,11 +594,11 @@ def ple_conv_snap_rollback(hist: Tensor, snap_hist: Tensor, accept_idx: Tensor) 
   kname = "ple_conv_snap_rollback_kernel"
   src = ple_conv_snap_rollback_src(kernel_name=kname)
   prog = make_program_fxn(kname, src, n_wg, 256, Estimates(ops=0, mem=2 * total_bytes), arch=arch)
-  out = hist.reshape(-1).bitcast(dtypes.uint8).custom_kernel(
-    snap_hist.reshape(-1).bitcast(dtypes.uint8), accept_idx.reshape(-1),
+  out = hist.reshape(-1).custom_kernel(
+    snap_hist.reshape(-1), accept_idx.reshape(-1),
     fxn=prog,
   )[0]
-  return out.bitcast(dtypes.float32).reshape(PLE_HC_DIM, PLE_HIST_ROWS)
+  return out.reshape(PLE_HC_DIM, PLE_HIST_ROWS)
 
 
 # ---------------------------------------------------------------------------

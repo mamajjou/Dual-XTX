@@ -56,8 +56,22 @@ DEV double gdn_rsqrt_f64(double x) {
   return y;
 }
 
+// Coalesced 32-bit global load helper for FP16 state (avoids flat_load_b32 provenance loss)
+DEV u16 gdn_ld_u16_g(const u8* p) {
+  const u32 mis = (u32)((u64)p & 3ull);
+  const u32 w = ld_u32(p - mis);
+  return (u16)(w >> (mis * 8u));
+}
+
 DEV float gdn_ld_f16(const f16* p) {
-  return f16_to_f32(ld_u16((const u8*)p));
+  return f16_to_f32(gdn_ld_u16_g((const u8*)p));
+}
+
+DEV double gdn_shfl_xor_f64(double v, u32 mask) {
+  const u64 bits = __builtin_bit_cast(u64, v);
+  const u32 lo = shfl_xor_u32((u32)(bits & 0xffffffffull), mask);
+  const u32 hi = shfl_xor_u32((u32)(bits >> 32), mask);
+  return __builtin_bit_cast(double, (u64)lo | ((u64)hi << 32));
 }
 """
 
@@ -108,10 +122,13 @@ KERNEL({kname}, 128)(
     const float* __restrict__ beta_raw,
     const float* __restrict__ dt_bias,
     const float* __restrict__ ssm_a) {{
-  __attribute__((shared)) double smem[128];
+  // Ping-ponged 4-wave reduction slots eliminate multi-barrier tree + cross-token races
+  __attribute__((shared)) double smem[2][4];
   const u32 head_idx = wg_id();
   if (head_idx >= {N_HEADS_TOTAL}u) return;
   const u32 d = tid();
+  const u32 wave = d >> 5;
+  const u32 lane = d & 31u;
   const u32 c = head_idx * {S}u + d;
 
   const u64 cs_base = (u64)c * 3ull;
@@ -140,24 +157,18 @@ KERNEL({kname}, 128)(
     const float y = gdn_silu(conv_val);
 
     if (is_q || is_k) {{
-      // Exact float64 L2-Norm on Q and K ONLY (NOT V!)
-      smem[d] = (double)y * (double)y;
+      // Exact float64 L2-Norm on Q and K ONLY (NOT V!); head_idx is WG-uniform
+      const u32 pp = t & 1u;
+      double sq = (double)y * (double)y;
+      sq += gdn_shfl_xor_f64(sq, 16u);
+      sq += gdn_shfl_xor_f64(sq, 8u);
+      sq += gdn_shfl_xor_f64(sq, 4u);
+      sq += gdn_shfl_xor_f64(sq, 2u);
+      sq += gdn_shfl_xor_f64(sq, 1u);
+      if (lane == 0u) smem[pp][wave] = sq;
       BAR();
-      if (d < 64u) smem[d] += smem[d + 64u];
-      BAR();
-      if (d < 32u) smem[d] += smem[d + 32u];
-      BAR();
-      if (d < 16u) smem[d] += smem[d + 16u];
-      BAR();
-      if (d < 8u)  smem[d] += smem[d + 8u];
-      BAR();
-      if (d < 4u)  smem[d] += smem[d + 4u];
-      BAR();
-      if (d < 2u)  smem[d] += smem[d + 2u];
-      BAR();
-      if (d == 0u) smem[0] = gdn_rsqrt_f64(smem[0] + smem[1] + {eps!r});
-      BAR();
-      const float inv = (float)smem[0];
+      const double tot = smem[pp][0] + smem[pp][1] + smem[pp][2] + smem[pp][3];
+      const float inv = (float)gdn_rsqrt_f64(tot + {eps!r});
       if (is_q) {{
         q_out[(u64)t * {h_k * S}ull + head_idx * {S}u + d] = y * inv * {INV_SQRT_S!r}f;
       }} else {{
@@ -209,64 +220,72 @@ KERNEL({kname}, 128)(
     const float* __restrict__ beta_raw,
     const float* __restrict__ dt_bias,
     const float* __restrict__ ssm_a) {{
-  __attribute__((shared)) double smem[128];
+  __attribute__((shared)) double smem[2][4];
   const u32 idx = wg_id();
-  const u32 t = idx / {N_HEADS_TOTAL}u;
+  const u32 t0 = (idx / {N_HEADS_TOTAL}u) * 32u;
   const u32 head_idx = idx % {N_HEADS_TOTAL}u;
-  if (t >= {T}u) return;
+  if (t0 >= {T}u) return;
   const u32 d = tid();
+  const u32 wave = d >> 5;
+  const u32 lane = d & 31u;
   const u32 c = head_idx * {S}u + d;
 
   const u64 cs_base = (u64)c * 3ull;
-  const float x0 = (t >= 3u) ? qkv[(u64)(t - 3u) * {C}ull + c] : conv_state_in[cs_base + t];
-  const float x1 = (t >= 2u) ? qkv[(u64)(t - 2u) * {C}ull + c] : conv_state_in[cs_base + t + 1u];
-  const float x2 = (t >= 1u) ? qkv[(u64)(t - 1u) * {C}ull + c] : conv_state_in[cs_base + t + 2u];
-  const float x3 = qkv[(u64)t * {C}ull + c];
+  float x0 = (t0 >= 3u) ? qkv[(u64)(t0 - 3u) * {C}ull + c] : conv_state_in[cs_base + t0];
+  float x1 = (t0 >= 2u) ? qkv[(u64)(t0 - 2u) * {C}ull + c] : conv_state_in[cs_base + t0 + 1u];
+  float x2 = (t0 >= 1u) ? qkv[(u64)(t0 - 1u) * {C}ull + c] : conv_state_in[cs_base + t0 + 2u];
 
   const u64 cw_base = (u64)c * 4ull;
-  const float conv_val = __builtin_fmaf(x0, conv_w[cw_base + 0u],
-                         __builtin_fmaf(x1, conv_w[cw_base + 1u],
-                         __builtin_fmaf(x2, conv_w[cw_base + 2u],
-                                        x3 * conv_w[cw_base + 3u])));
+  const float w0 = conv_w[cw_base + 0u];
+  const float w1 = conv_w[cw_base + 1u];
+  const float w2 = conv_w[cw_base + 2u];
+  const float w3 = conv_w[cw_base + 3u];
 
-  if (t + 1u == {T}u) {{
-    conv_state_out[cs_base + 0u] = x1;
-    conv_state_out[cs_base + 1u] = x2;
-    conv_state_out[cs_base + 2u] = x3;
-  }}
+  const bool is_q = head_idx < {h_k}u;
+  const bool is_qk = head_idx < {2 * h_k}u;
+  const u32 vh = is_qk ? 0u : (head_idx - {2 * h_k}u);
+  const float dt_h = (!is_qk && d == 0u) ? dt_bias[vh] : 0.0f;
+  const float a_h  = (!is_qk && d == 0u) ? ssm_a[vh] : 0.0f;
 
-  const float y = gdn_silu(conv_val);
-  if (head_idx < {2 * h_k}u) {{
-    smem[d] = (double)y * (double)y;
-    BAR();
-    if (d < 64u) smem[d] += smem[d + 64u];
-    BAR();
-    if (d < 32u) smem[d] += smem[d + 32u];
-    BAR();
-    if (d < 16u) smem[d] += smem[d + 16u];
-    BAR();
-    if (d < 8u)  smem[d] += smem[d + 8u];
-    BAR();
-    if (d < 4u)  smem[d] += smem[d + 4u];
-    BAR();
-    if (d < 2u)  smem[d] += smem[d + 2u];
-    BAR();
-    if (d == 0u) smem[0] = gdn_rsqrt_f64(smem[0] + smem[1] + {eps!r});
-    BAR();
-    const float inv = (float)smem[0];
-    if (head_idx < {h_k}u) {{
-      q_out[(u64)t * {h_k * S}ull + head_idx * {S}u + d] = y * inv * {INV_SQRT_S!r}f;
-    }} else {{
-      k_out[(u64)t * {h_k * S}ull + (head_idx - {h_k}u) * {S}u + d] = y * inv;
+  const u32 n = ({T}u - t0 < 32u) ? ({T}u - t0) : 32u;
+  for (u32 dt = 0u; dt < n; ++dt) {{
+    const u32 t = t0 + dt;
+    const float x3 = qkv[(u64)t * {C}ull + c];
+    const float conv_val = __builtin_fmaf(x0, w0, __builtin_fmaf(x1, w1, __builtin_fmaf(x2, w2, x3 * w3)));
+    x0 = x1; x1 = x2; x2 = x3;
+
+    if (t + 1u == {T}u) {{
+      conv_state_out[cs_base + 0u] = x0;
+      conv_state_out[cs_base + 1u] = x1;
+      conv_state_out[cs_base + 2u] = x2;
     }}
-  }} else {{
-    const u32 vh = head_idx - {2 * h_k}u;
-    v_out[(u64)t * {h_v * S}ull + vh * {S}u + d] = y;
-    if (d == 0u) {{
-      const float ar = alpha_raw[(u64)t * {h_v}ull + vh] + dt_bias[vh];
-      const float br = beta_raw[(u64)t * {h_v}ull + vh];
-      gate_out[(u64)t * {h_v}ull + vh] = gdn_softplus(ar) * ssm_a[vh];
-      beta_out[(u64)t * {h_v}ull + vh] = gdn_sigmoid(br);
+
+    const float y = gdn_silu(conv_val);
+    if (is_qk) {{
+      const u32 pp = dt & 1u;
+      double sq = (double)y * (double)y;
+      sq += gdn_shfl_xor_f64(sq, 16u);
+      sq += gdn_shfl_xor_f64(sq, 8u);
+      sq += gdn_shfl_xor_f64(sq, 4u);
+      sq += gdn_shfl_xor_f64(sq, 2u);
+      sq += gdn_shfl_xor_f64(sq, 1u);
+      if (lane == 0u) smem[pp][wave] = sq;
+      BAR();
+      const double tot = smem[pp][0] + smem[pp][1] + smem[pp][2] + smem[pp][3];
+      const float inv = (float)gdn_rsqrt_f64(tot + {eps!r});
+      if (is_q) {{
+        q_out[(u64)t * {h_k * S}ull + head_idx * {S}u + d] = y * inv * {INV_SQRT_S!r}f;
+      }} else {{
+        k_out[(u64)t * {h_k * S}ull + (head_idx - {h_k}u) * {S}u + d] = y * inv;
+      }}
+    }} else {{
+      v_out[(u64)t * {h_v * S}ull + vh * {S}u + d] = y;
+      if (d == 0u) {{
+        const float ar = alpha_raw[(u64)t * {h_v}ull + vh] + dt_h;
+        const float br = beta_raw[(u64)t * {h_v}ull + vh];
+        gate_out[(u64)t * {h_v}ull + vh] = gdn_softplus(ar) * a_h;
+        beta_out[(u64)t * {h_v}ull + vh] = gdn_sigmoid(br);
+      }}
     }}
   }}
 }}
@@ -300,9 +319,22 @@ def gdn_step_snap_src(
   def _st_s(lhs: str, rhs: str) -> str:
     return f"{lhs} = ({rhs});" if state_dtype == "fp32" else f"{lhs} = f32_to_f16_clamped({rhs});"
 
-  load_lines = "\n  ".join(
-    f"float s{r} = {_ld_s(f'state[s_head + (u64)(r0 + {r}u) * {S}u + col]')};"
-    for r in range(32)
+  # Step a single pointer by 8*128 across 4 blocks with asm("+v") to prevent LICM/CSE
+  # address hoisting from inflating VGPRs across the token loop.
+  def _off_blocks(base_ptr: str, init_off: str, row_fn) -> str:
+    out = [f"{{ u64 gp_off = {init_off};"]
+    for g in range(4):
+      out.append('  asm volatile("" : "+v"(gp_off));')
+      for r in range(8):
+        out.append("  " + row_fn(g * 8 + r, f"{base_ptr}[gp_off + {r * 128}u]"))
+      if g < 3:
+        out.append("  gp_off += 1024u;")
+    out.append("}")
+    return "\n  ".join(out)
+
+  load_lines = "float " + ", ".join(f"s{r}" for r in range(32)) + ";\n  " + _off_blocks(
+    "state", "s_head + (u64)r0 * 128u + col",
+    lambda idx, elem: f"s{idx} = {_ld_s(elem)};",
   )
   decay_kv_lines = "\n    ".join(
     f"s{r} *= g; kv = __builtin_fmaf(s{r}, sk[r0 + {r}u], kv);"
@@ -313,20 +345,19 @@ def gdn_step_snap_src(
     for r in range(32)
   )
   if emit_snap and T > 1:
-    snap_body = "\n      ".join(
-      _st_s(f"snap_state[snap_base + (u64)(r0 + {r}u) * {S}u + col]", f"s{r}")
-      for r in range(32)
+    snap_body = _off_blocks(
+      "snap_state", f"((u64)t * {h_v}ull + (u64)h) * {S * S}ull + (u64)r0 * 128u + col",
+      lambda idx, elem: _st_s(elem, f"s{idx}"),
     )
     snap_block = f"""if (t + 1u < {T}u) {{
-      const u64 snap_base = ((u64)t * {h_v}ull + (u64)h) * {S * S}ull;
       {snap_body}
     }}"""
   else:
     snap_block = ""
 
-  store_lines = "\n  ".join(
-    _st_s(f"state[s_head + (u64)(r0 + {r}u) * {S}u + col]", f"s{r}")
-    for r in range(32)
+  store_lines = _off_blocks(
+    "state", "s_head + (u64)r0 * 128u + col",
+    lambda idx, elem: _st_s(elem, f"s{idx}"),
   )
 
   return _GDN_HEADER + rf"""
@@ -344,7 +375,7 @@ KERNEL({kname}, 512)(
   __attribute__((shared)) float sq[128];
   __attribute__((shared)) float red_kv[4][128];
   __attribute__((shared)) float red_o[4][128];
-  __attribute__((shared)) double smem_norm[128];
+  __attribute__((shared)) double smem_norm[4];
 
   const u32 h = wg_id();
   if (h >= {h_v}u) return;
@@ -391,25 +422,18 @@ KERNEL({kname}, 512)(
     float oc = 0.0f;
     if (rg == 0u) {{
       oc = red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col];
-      smem_norm[col] = (double)oc * (double)oc;
+      double s2 = (double)oc * (double)oc;
+      s2 += gdn_shfl_xor_f64(s2, 16u);
+      s2 += gdn_shfl_xor_f64(s2, 8u);
+      s2 += gdn_shfl_xor_f64(s2, 4u);
+      s2 += gdn_shfl_xor_f64(s2, 2u);
+      s2 += gdn_shfl_xor_f64(s2, 1u);
+      if ((col & 31u) == 0u) smem_norm[col >> 5] = s2;
     }}
     BAR();
-    if (rg == 0u && col < 64u) smem_norm[col] += smem_norm[col + 64u];
-    BAR();
-    if (rg == 0u && col < 32u) smem_norm[col] += smem_norm[col + 32u];
-    BAR();
-    if (rg == 0u && col < 16u) smem_norm[col] += smem_norm[col + 16u];
-    BAR();
-    if (rg == 0u && col < 8u)  smem_norm[col] += smem_norm[col + 8u];
-    BAR();
-    if (rg == 0u && col < 4u)  smem_norm[col] += smem_norm[col + 4u];
-    BAR();
-    if (rg == 0u && col < 2u)  smem_norm[col] += smem_norm[col + 2u];
-    BAR();
-    if (tidx == 0u) smem_norm[0] = gdn_rsqrt_f64((smem_norm[0] + smem_norm[1]) * (1.0 / 128.0) + {eps!r});
-    BAR();
     if (rg == 0u) {{
-      const float inv = (float)smem_norm[0];
+      const double tot = smem_norm[0] + smem_norm[1] + smem_norm[2] + smem_norm[3];
+      const float inv = (float)gdn_rsqrt_f64(tot * (1.0 / 128.0) + {eps!r});
       y_out[vh_off] = oc * inv * ssm_norm[col] * gdn_sigmoid(z[vh_off]);
     }}
     BAR();
@@ -437,15 +461,18 @@ def gdn_rollback_src(
   assert total_bytes % 16 == 0
   n_vec16 = total_bytes // 16
   kname = kernel_name or f"gdn_rollback_hv{h_v}_{state_dtype}"
+  c_ty = "float" if state_dtype == "fp32" else "f16"
   return _GDN_HEADER + rf"""
 KERNEL({kname}, 256)(
-    u8* __restrict__ state,
-    const u8* __restrict__ snap_state,
+    {c_ty}* __restrict__ state_p,
+    const {c_ty}* __restrict__ snap_state_p,
     const i32* __restrict__ accept_idx) {{
   const u32 i = wg_id() * 256u + tid();
   if (i >= {n_vec16}u) return;
   const i32 idx = accept_idx[0];
   if (idx < 0) return;
+  u8* state = (u8*)state_p;
+  const u8* snap_state = (const u8*)snap_state_p;
   const u64 src_off = (u64)idx * {total_bytes}ull + (u64)i * 16ull;
   u32x4 v;
   __builtin_memcpy(&v, snap_state + src_off, 16);
@@ -467,13 +494,15 @@ def gdn_conv_rollback_src(
   kname = kernel_name or f"gdn_conv_rollback_hk{h_k}_hv{h_v}"
   return _GDN_HEADER + rf"""
 KERNEL({kname}, 256)(
-    u8* __restrict__ conv_state,
-    const u8* __restrict__ snap_conv,
+    float* __restrict__ conv_state_p,
+    const float* __restrict__ snap_conv_p,
     const i32* __restrict__ accept_idx) {{
   const u32 i = wg_id() * 256u + tid();
   if (i >= {n_vec16}u) return;
   const i32 idx = accept_idx[0];
   if (idx < 0) return;
+  u8* conv_state = (u8*)conv_state_p;
+  const u8* snap_conv = (const u8*)snap_conv_p;
   const u64 src_off = (u64)idx * {total_bytes}ull + (u64)i * 16ull;
   u32x4 v;
   __builtin_memcpy(&v, snap_conv + src_off, 16);
@@ -504,14 +533,62 @@ def gdn_chunk64_wy_prefill_src(
   wmma_op = "wmma_bf16_f32" if use_bf16 else "wmma_f16_f32"
   to_w = "(i16)f32_to_bf16_bits" if use_bf16 else "f32_to_f16_clamped"
   from_w = "bf16_to_f32((u16)" if use_bf16 else "(float)("
+  pack_w = "pack_bf16x2" if use_bf16 else "pack_f16x2"
   tag = "bf16" if use_bf16 else "f16"
   kname = kernel_name or f"gdn_chunk64_wy_prefill_t{T}_hk{h_k}_hv{h_v}_{state_dtype}_{tag}"
 
   ld_st = lambda expr: f"({expr})" if state_dtype == "fp32" else f"gdn_ld_f16(&({expr}))"
   st_st = lambda lhs, rhs: f"{lhs} = ({rhs});" if state_dtype == "fp32" else f"{lhs} = f32_to_f16_clamped({rhs});"
 
+  # 16-step 4x4 blocked WY solve with compile-time constant VGPRs (0 dynamic indexing / waterfalls).
+  solve_lines = [
+    "{",
+    "float " + ", ".join(f"dr{k}" for k in range(16)) + ";",
+    "const u32 g_idx = lane >> 3; const u32 col_c = wave * 8u + (lane & 7u);",
+  ]
+  for k in range(16):
+    solve_lines.append(f"dr{k} = sm.run.u.s2.dlt[({k * 4}u + g_idx) * 32u + col_c];")
+  for tg in range(16):
+    t0_s = tg * 4
+    solve_lines.append(f"if ({t0_s}u < n) {{")
+    tw = tg >> 2
+    tbase = (tw * (tw + 1)) // 2
+    trl0 = (tg & 3) * 4
+    if tg > 0:
+      solve_lines.append("  float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;")
+      for k in range(tg):
+        s_tile = k >> 2
+        sc = (k & 3) * 4
+        as_off = (tbase + s_tile) * 256
+        solve_lines.append(f"  p0 = __builtin_fmaf(-{from_w}sm.run.u.s2.As[{as_off + (trl0+0)*16 + sc}u + g_idx]), dr{k}, p0);")
+        solve_lines.append(f"  p1 = __builtin_fmaf(-{from_w}sm.run.u.s2.As[{as_off + (trl0+1)*16 + sc}u + g_idx]), dr{k}, p1);")
+        solve_lines.append(f"  p2 = __builtin_fmaf(-{from_w}sm.run.u.s2.As[{as_off + (trl0+2)*16 + sc}u + g_idx]), dr{k}, p2);")
+        solve_lines.append(f"  p3 = __builtin_fmaf(-{from_w}sm.run.u.s2.As[{as_off + (trl0+3)*16 + sc}u + g_idx]), dr{k}, p3);")
+      for m in range(4):
+        solve_lines.append(f"  p{m} += shfl_xor_c_f32<8u>(p{m}); p{m} += shfl_xor_c_f32<16u>(p{m});")
+      solve_lines.append(f"  if (g_idx == 0u) dr{tg} += p0;")
+      solve_lines.append(f"  else if (g_idx == 1u) dr{tg} += p1;")
+      solve_lines.append(f"  else if (g_idx == 2u) dr{tg} += p2;")
+      solve_lines.append(f"  else dr{tg} += p3;")
+    sc = (tg & 3) * 4
+    as_off = (tbase + (tg >> 2)) * 256
+    solve_lines.append(f"  {{ const u32 l7 = lane & 7u;")
+    solve_lines.append(f"    const float d0 = shfl_idx_f32(dr{tg}, l7);")
+    solve_lines.append(f"    const float d1 = shfl_idx_f32(dr{tg}, l7 + 8u) - {from_w}sm.run.u.s2.As[{as_off + (trl0+1)*16 + sc}u]) * d0;")
+    solve_lines.append(f"    if (g_idx == 1u) dr{tg} = d1;")
+    solve_lines.append(f"    const float d2 = shfl_idx_f32(dr{tg}, l7 + 16u) - {from_w}sm.run.u.s2.As[{as_off + (trl0+2)*16 + sc}u]) * d0 - {from_w}sm.run.u.s2.As[{as_off + (trl0+2)*16 + sc + 1}u]) * d1;")
+    solve_lines.append(f"    if (g_idx == 2u) dr{tg} = d2;")
+    solve_lines.append(f"    const float d3 = shfl_idx_f32(dr{tg}, l7 + 24u) - {from_w}sm.run.u.s2.As[{as_off + (trl0+3)*16 + sc}u]) * d0 - {from_w}sm.run.u.s2.As[{as_off + (trl0+3)*16 + sc + 1}u]) * d1 - {from_w}sm.run.u.s2.As[{as_off + (trl0+3)*16 + sc + 2}u]) * d2;")
+    solve_lines.append(f"    if (g_idx == 3u) dr{tg} = d3;")
+    solve_lines.append("  }")
+    solve_lines.append("}")
+  for k in range(16):
+    solve_lines.append(f"sm.run.u.s2.dlt[({k * 4}u + g_idx) * 32u + col_c] = dr{k};")
+  solve_lines.append("}")
+  solve_body = "\n".join(solve_lines)
+
   return _GDN_HEADER + rf"""
-KERNEL({kname}, 128)(
+KERNEL_WPE({kname}, 128, 12, 16)(
     float* __restrict__ oc_out,
     {st_t}* __restrict__ state,
     const float* __restrict__ q,
@@ -519,20 +596,20 @@ KERNEL({kname}, 128)(
     const float* __restrict__ v,
     const float* __restrict__ gate,
     const float* __restrict__ beta) {{
-  // Total LDS = 16KB (Ks) + 16KB (Qs/dlt16_T) + 16KB (scratch_u) + 8KB (dlt) + 0.5KB (gcum/beta) = 56.5 KB <= 64 KB!
-  __attribute__((shared)) {wt} Ks[64 * 128];
-  __attribute__((shared)) {wt} Qs[64 * 128];
-  __attribute__((shared)) u8   scratch_u[16384];
-  __attribute__((shared)) float dlt[64 * 32];
-  __attribute__((shared)) float gcum[64];
-  __attribute__((shared)) float beta_s[64];
-
-  {wt}* W16       = ({wt}*)scratch_u;
-  {wt}* As        = ({wt}*)scratch_u;
-  {wt}* Ps        = ({wt}*)scratch_u;
-  {wt}* Ks_T      = ({wt}*)scratch_u;
-  float* qW_buf   = (float*)(scratch_u + 8192);
-  {wt}* dlt16_T   = Qs;
+  // <= 30,208 B LDS (<= 32 KB -> 2 WGs/WGP, all 96 WGs resident simultaneously across 48 WGPs)
+  __attribute__((shared, aligned(16))) union {{
+    struct {{
+      float gcum[64];
+      float beta_s[64];
+      union {{
+        struct {{ {wt} Ks[64 * 128]; {wt} W16[32 * 128]; }} s1;
+        struct {{ {wt} Ks[64 * 128]; float dlt[64 * 32]; {wt} As[10 * 256]; }} s2;
+        struct {{ {wt} Ks[64 * 128]; {wt} dlt_p4[32 * 64]; {wt} dlt_p3[32 * 64]; {wt} P_scr[4 * 256]; }} s3;
+        struct {{ {wt} Ks_R[64 * 64]; {wt} Ks_dead[64 * 64]; {wt} dlt_p4[32 * 64]; {wt} Ks_L[64 * 64]; }} s4;
+      }} u;
+    }} run;
+    float st_lds[128 * 32];
+  }} sm;
 
   const u32 idx  = wg_id();
   const u32 hh   = idx >> 2;
@@ -540,273 +617,323 @@ KERNEL({kname}, 128)(
   if (hh >= {h_v}u) return;
   const u32 j0   = sl * 32u;
   const u32 qh   = hh % {h_k}u;       // MODULO head pairing!
-  const u32 tidx = tid();
-  const u32 wave = tidx >> 5;
-  const u32 lane = lane_id();
-  const u32 l16  = lane & 15u;
-  const u32 half = lane >> 4;
   const u64 s_head = (u64)hh * {S * S}ull;
 
-  // Register-resident state slice W[128, 32]: 2x2 WMMA tiles/wave = 32 VGPRs across ALL chunks
+  // Register-resident state slice W[128, 32] loaded coalesced via st_lds
   f32x8 w00, w01, w10, w11;
-  #pragma unroll
-  for (u32 i = 0u; i < 8u; ++i) {{
-    const u32 r0 = wave * 32u + 2u * i + half;
-    const u32 r1 = r0 + 16u;
-    const u32 c0 = j0 + l16;
-    const u32 c1 = c0 + 16u;
-    w00[i] = {ld_st("state[s_head + (u64)r0 * 128u + c0]")};
-    w01[i] = {ld_st("state[s_head + (u64)r0 * 128u + c1]")};
-    w10[i] = {ld_st("state[s_head + (u64)r1 * 128u + c0]")};
-    w11[i] = {ld_st("state[s_head + (u64)r1 * 128u + c1]")};
+  {{
+    const u32 tidx = tid();
+    const u32 wave = __builtin_amdgcn_readfirstlane(tidx >> 5);
+    const u32 lane = tidx & 31u;
+    const u32 l16  = lane & 15u;
+    const u32 half = lane >> 4;
+    #pragma nounroll
+    for (u32 e = tidx; e < 128u * 32u; e += 128u) {{
+      sm.st_lds[e] = {ld_st("state[s_head + (u64)(e >> 5) * 128u + j0 + (e & 31u)]")};
+    }}
+    BAR();
+    #pragma unroll
+    for (u32 i = 0u; i < 8u; ++i) {{
+      const u32 r0 = wave * 32u + 2u * i + half;
+      const u32 r1 = r0 + 16u;
+      w00[i] = sm.st_lds[r0 * 32u + l16];
+      w01[i] = sm.st_lds[r0 * 32u + l16 + 16u];
+      w10[i] = sm.st_lds[r1 * 32u + l16];
+      w11[i] = sm.st_lds[r1 * 32u + l16 + 16u];
+    }}
+    BAR();
   }}
 
   #pragma nounroll
   for (u32 ch = 0u; ch < {nchunks}u; ++ch) {{
     const u32 t0 = ch * 64u;
     const u32 n  = ({T}u - t0) < 64u ? ({T}u - t0) : 64u;
+    u32 tidx = tid();
+    u32 lane = tidx & 31u;
+    u32 wave = __builtin_amdgcn_readfirstlane(tidx >> 5);
+    u32 l16  = lane & 15u;
+    u32 half = lane >> 4;
+    asm volatile("" : "+v"(tidx), "+v"(lane), "+s"(wave), "+v"(l16), "+v"(half));
 
+    // Wave32 warp prefix sum for gcum + vectorized f32x4 Q load + W16 stage
     if (tidx < 64u) {{
-      gcum[tidx]   = (tidx < n) ? gate[(u64)(t0 + tidx) * {h_v}ull + hh] : 0.0f;
-      beta_s[tidx] = (tidx < n) ? beta[(u64)(t0 + tidx) * {h_v}ull + hh] : 0.0f;
-    }}
-    #pragma nounroll
-    for (u32 e = tidx; e < 64u * 128u; e += 128u) {{
-      const u32 tr = e >> 7;
-      const u32 dd = e & 127u;
-      if (tr < n) {{
-        const u64 qk_off = (u64)(t0 + tr) * {h_k * S}ull + (u64)qh * 128u + dd;
-        Ks[e] = {to_w}(k[qk_off]);
-        Qs[e] = {to_w}(q[qk_off]);
-      }} else {{
-        Ks[e] = {to_w}(0.0f);
-        Qs[e] = {to_w}(0.0f);
+      const u32 gt = (t0 + tidx < {T}u) ? (t0 + tidx) : ({T - 1}u);
+      float g = (tidx < n) ? gate[(u64)gt * {h_v}ull + hh] : 0.0f;
+      sm.run.beta_s[tidx] = (tidx < n) ? beta[(u64)gt * {h_v}ull + hh] : 0.0f;
+      #pragma unroll
+      for (u32 d = 1u; d < 32u; d <<= 1u) {{
+        const float prev = shfl_idx_f32(g, (lane >= d) ? (lane - d) : 0u);
+        if (lane >= d) g += prev;
       }}
+      sm.run.gcum[tidx] = g;
+    }}
+    #pragma unroll 4
+    for (u32 e4 = tidx; e4 < 64u * 32u; e4 += 128u) {{
+      const u32 tr = e4 >> 5;
+      const u32 gt = (t0 + tr < {T}u) ? (t0 + tr) : ({T - 1}u);
+      const f32x4 qv = (tr < n) ? ld_f32x4(q + (u64)gt * {h_k * S}ull + (u64)qh * 128u + (e4 & 31u) * 4u) : (f32x4){{0, 0, 0, 0}};
+      ((u32*)sm.run.u.s1.Ks)[e4 * 2u + 0u] = {pack_w}(qv[0], qv[1]);
+      ((u32*)sm.run.u.s1.Ks)[e4 * 2u + 1u] = {pack_w}(qv[2], qv[3]);
     }}
     #pragma unroll
     for (u32 i = 0u; i < 8u; ++i) {{
       const u32 r0 = wave * 32u + 2u * i + half;
       const u32 r1 = r0 + 16u;
-      W16[(l16)       * 128u + r0] = {to_w}(w00[i]);
-      W16[(l16 + 16u) * 128u + r0] = {to_w}(w01[i]);
-      W16[(l16)       * 128u + r1] = {to_w}(w10[i]);
-      W16[(l16 + 16u) * 128u + r1] = {to_w}(w11[i]);
+      sm.run.u.s1.W16[(l16)       * 128u + r0] = {to_w}(w00[i]);
+      sm.run.u.s1.W16[(l16 + 16u) * 128u + r0] = {to_w}(w01[i]);
+      sm.run.u.s1.W16[(l16)       * 128u + r1] = {to_w}(w10[i]);
+      sm.run.u.s1.W16[(l16 + 16u) * 128u + r1] = {to_w}(w11[i]);
     }}
     BAR();
+    if (wave == 1u) sm.run.gcum[32u + lane] += sm.run.gcum[31u];
+    BAR();
 
-    // Kogge-Stone inclusive cumsum over gcum[0..63]
-    #pragma nounroll
-    for (u32 off = 1u; off < 64u; off <<= 1u) {{
-      const float add = (tidx < 64u && tidx >= off) ? gcum[tidx - off] : 0.0f;
-      BAR();
-      if (tidx < 64u) gcum[tidx] += add;
-      BAR();
-    }}
-
-    // Phase 1a: Inter-chunk kW = K @ W_in -> dlt = beta * (v - exp(c_t) * kW)
+    // Phase 1b: Inter-chunk qW = exp(c_t) * (Q @ W_in) -> oc_out
     {{
-      f32x8 kw0 = {{0,0,0,0,0,0,0,0}}, kw1 = {{0,0,0,0,0,0,0,0}};
-      #pragma nounroll
-      for (u32 ks = 0u; ks < 8u; ++ks) {{
-        {wvec} ak, b;
-        __builtin_memcpy(&ak, Ks + (wave * 16u + l16) * 128u + ks * 16u, 32);
-        __builtin_memcpy(&b, W16 + l16 * 128u + ks * 16u, 32);
-        kw0 = {wmma_op}(ak, b, kw0);
-        __builtin_memcpy(&b, W16 + (l16 + 16u) * 128u + ks * 16u, 32);
-        kw1 = {wmma_op}(ak, b, kw1);
-      }}
-      #pragma unroll
-      for (u32 i = 0u; i < 8u; ++i) {{
-        const u32 tr = wave * 16u + 2u * i + half;
-        const float ect = (tr < n) ? gdn_expf(gcum[tr]) : 0.0f;
-        const float bt  = (tr < n) ? beta_s[tr] : 0.0f;
-        const float v0  = (tr < n) ? v[(u64)(t0 + tr) * {h_v * S}ull + (u64)hh * 128u + j0 + l16] : 0.0f;
-        const float v1  = (tr < n) ? v[(u64)(t0 + tr) * {h_v * S}ull + (u64)hh * 128u + j0 + l16 + 16u] : 0.0f;
-        dlt[tr * 32u + l16]       = bt * (v0 - ect * kw0[i]);
-        dlt[tr * 32u + l16 + 16u] = bt * (v1 - ect * kw1[i]);
-      }}
-    }}
-    // Phase 1b: Inter-chunk qW = Q @ W_in -> qW_buf = exp(c_t) * qW
-    {{
+      asm volatile("" : "+v"(tidx), "+v"(lane), "+s"(wave), "+v"(l16), "+v"(half));
       f32x8 qw0 = {{0,0,0,0,0,0,0,0}}, qw1 = {{0,0,0,0,0,0,0,0}};
-      #pragma nounroll
+      #pragma unroll 2
       for (u32 ks = 0u; ks < 8u; ++ks) {{
         {wvec} aq, b;
-        __builtin_memcpy(&aq, Qs + (wave * 16u + l16) * 128u + ks * 16u, 32);
-        __builtin_memcpy(&b, W16 + l16 * 128u + ks * 16u, 32);
+        __builtin_memcpy(&aq, &sm.run.u.s1.Ks[(wave * 16u + l16) * 128u + ks * 16u], 32);
+        __builtin_memcpy(&b, &sm.run.u.s1.W16[l16 * 128u + ks * 16u], 32);
         qw0 = {wmma_op}(aq, b, qw0);
-        __builtin_memcpy(&b, W16 + (l16 + 16u) * 128u + ks * 16u, 32);
+        __builtin_memcpy(&b, &sm.run.u.s1.W16[(l16 + 16u) * 128u + ks * 16u], 32);
         qw1 = {wmma_op}(aq, b, qw1);
       }}
       #pragma unroll
       for (u32 i = 0u; i < 8u; ++i) {{
         const u32 tr = wave * 16u + 2u * i + half;
-        const float ect = (tr < n) ? gdn_expf(gcum[tr]) : 0.0f;
-        qW_buf[tr * 32u + l16]       = ect * qw0[i];
-        qW_buf[tr * 32u + l16 + 16u] = ect * qw1[i];
-      }}
-    }}
-    BAR();
-
-    // Phase 2: Intra-chunk A = strict_lower(beta_t * exp(c_t - c_s) * (K @ K^T))
-    #pragma nounroll
-    for (u32 ct = 0u; ct < 4u; ++ct) {{
-      if (ct <= wave) {{
-        f32x8 acc = {{0,0,0,0,0,0,0,0}};
-        #pragma nounroll
-        for (u32 ks = 0u; ks < 8u; ++ks) {{
-          {wvec} a, b;
-          __builtin_memcpy(&a, Ks + (wave * 16u + l16) * 128u + ks * 16u, 32);
-          __builtin_memcpy(&b, Ks + (ct   * 16u + l16) * 128u + ks * 16u, 32);
-          acc = {wmma_op}(a, b, acc);
-        }}
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) {{
-          const u32 tr = wave * 16u + 2u * i + half;
-          const u32 sc = ct * 16u + l16;
-          float val = 0.0f;
-          if (sc < tr && tr < n) {{
-            val = beta_s[tr] * gdn_expf(gcum[tr] - gcum[sc]) * acc[i];
-          }}
-          As[tr * 64u + sc] = {to_w}(val);
-        }}
-      }} else {{
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) {{
-          const u32 tr = wave * 16u + 2u * i + half;
-          As[tr * 64u + ct * 16u + l16] = {to_w}(0.0f);
+        if (tr < n) {{
+          const float ect = gdn_expf(sm.run.gcum[tr]);
+          const u64 out_row = (u64)(t0 + tr) * {h_v * S}ull + (u64)hh * 128u + j0;
+          oc_out[out_row + l16]       = ect * qw0[i];
+          oc_out[out_row + l16 + 16u] = ect * qw1[i];
         }}
       }}
     }}
     BAR();
 
-    // Lower-triangular WY solve: (I + strict_lower(A)) delta = b
-    if (wave == 0u) {{
-      const u32 c = lane;
-      #pragma nounroll
-      for (u32 t = 1u; t < n; ++t) {{
-        float d = dlt[t * 32u + c];
-        const {wt}* arow = As + t * 64u;
-        #pragma nounroll
-        for (u32 s = 0u; s < t; ++s) {{
-          d = __builtin_fmaf(-{from_w}arow[s]), dlt[s * 32u + c], d);
-        }}
-        dlt[t * 32u + c] = d;
-      }}
-    }}
-    BAR();
-
-    // Phase 3: Intra-chunk P = lower(exp(c_t - c_s) * (Q @ K^T)) (reuses As -> Ps)
-    #pragma nounroll
-    for (u32 ct = 0u; ct < 4u; ++ct) {{
-      if (ct <= wave) {{
-        f32x8 acc = {{0,0,0,0,0,0,0,0}};
-        #pragma nounroll
-        for (u32 ks = 0u; ks < 8u; ++ks) {{
-          {wvec} a, b;
-          __builtin_memcpy(&a, Qs + (wave * 16u + l16) * 128u + ks * 16u, 32);
-          __builtin_memcpy(&b, Ks + (ct   * 16u + l16) * 128u + ks * 16u, 32);
-          acc = {wmma_op}(a, b, acc);
-        }}
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) {{
-          const u32 tr = wave * 16u + 2u * i + half;
-          const u32 sc = ct * 16u + l16;
-          float val = 0.0f;
-          if (sc <= tr && tr < n) {{
-            val = gdn_expf(gcum[tr] - gcum[sc]) * acc[i];
-          }}
-          Ps[tr * 64u + sc] = {to_w}(val);
-        }}
-      }} else {{
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) {{
-          const u32 tr = wave * 16u + 2u * i + half;
-          Ps[tr * 64u + ct * 16u + l16] = {to_w}(0.0f);
-        }}
-      }}
-    }}
-    BAR();
-
-    // Reuse Qs as dlt16_T[32][64], compute o = exp(c_t)*qW + P @ delta
-    #pragma nounroll
-    for (u32 e = tidx; e < 32u * 64u; e += 128u) {{
-      const u32 c = e >> 6;
-      const u32 s = e & 63u;
-      dlt16_T[e] = (s < n) ? {to_w}(dlt[s * 32u + c]) : {to_w}(0.0f);
+    // Vectorized f32x4 K load -> compute kW = K @ W_in -> dlt
+    #pragma unroll 4
+    for (u32 e4 = tidx; e4 < 64u * 32u; e4 += 128u) {{
+      const u32 tr = e4 >> 5;
+      const u32 gt = (t0 + tr < {T}u) ? (t0 + tr) : ({T - 1}u);
+      const f32x4 kv = (tr < n) ? ld_f32x4(k + (u64)gt * {h_k * S}ull + (u64)qh * 128u + (e4 & 31u) * 4u) : (f32x4){{0, 0, 0, 0}};
+      ((u32*)sm.run.u.s1.Ks)[e4 * 2u + 0u] = {pack_w}(kv[0], kv[1]);
+      ((u32*)sm.run.u.s1.Ks)[e4 * 2u + 1u] = {pack_w}(kv[2], kv[3]);
     }}
     BAR();
 
     {{
+      f32x8 kw0 = {{0,0,0,0,0,0,0,0}}, kw1 = {{0,0,0,0,0,0,0,0}};
+      #pragma unroll 2
+      for (u32 ks = 0u; ks < 8u; ++ks) {{
+        {wvec} ak, b;
+        __builtin_memcpy(&ak, &sm.run.u.s1.Ks[(wave * 16u + l16) * 128u + ks * 16u], 32);
+        __builtin_memcpy(&b, &sm.run.u.s1.W16[l16 * 128u + ks * 16u], 32);
+        kw0 = {wmma_op}(ak, b, kw0);
+        __builtin_memcpy(&b, &sm.run.u.s1.W16[(l16 + 16u) * 128u + ks * 16u], 32);
+        kw1 = {wmma_op}(ak, b, kw1);
+      }}
+      BAR();
+      #pragma unroll
+      for (u32 i = 0u; i < 8u; ++i) {{
+        const u32 tr = wave * 16u + 2u * i + half;
+        const u32 gt = (t0 + tr < {T}u) ? (t0 + tr) : ({T - 1}u);
+        const float ect = (tr < n) ? gdn_expf(sm.run.gcum[tr]) : 0.0f;
+        const float bt  = (tr < n) ? sm.run.beta_s[tr] : 0.0f;
+        const u64 vo = (u64)gt * {h_v * S}ull + (u64)hh * 128u + j0 + l16;
+        sm.run.u.s2.dlt[tr * 32u + l16]       = bt * (((tr < n) ? v[vo] : 0.0f) - ect * kw0[i]);
+        sm.run.u.s2.dlt[tr * 32u + l16 + 16u] = bt * (((tr < n) ? v[vo + 16u] : 0.0f) - ect * kw1[i]);
+      }}
+    }}
+
+    // Phase 2: Intra-chunk A + 4-wave blocked WY solve
+    asm volatile("" : "+v"(tidx), "+v"(lane), "+s"(wave), "+v"(l16), "+v"(half));
+    const u32 w_tbase = (wave * (wave + 1u)) >> 1u;
+    #pragma nounroll
+    for (u32 ct = 0u; ct <= wave; ++ct) {{
+      f32x8 acc = {{0,0,0,0,0,0,0,0}};
+      #pragma unroll 2
+      for (u32 ks = 0u; ks < 8u; ++ks) {{
+        {wvec} a, b;
+        __builtin_memcpy(&a, &sm.run.u.s2.Ks[(wave * 16u + l16) * 128u + ks * 16u], 32);
+        __builtin_memcpy(&b, &sm.run.u.s2.Ks[(ct   * 16u + l16) * 128u + ks * 16u], 32);
+        acc = {wmma_op}(a, b, acc);
+      }}
+      {wt}* tile_p = &sm.run.u.s2.As[(w_tbase + ct) * 256u];
+      #pragma unroll
+      for (u32 i = 0u; i < 8u; ++i) {{
+        const u32 rl = 2u * i + half;
+        const u32 tr = wave * 16u + rl;
+        const u32 sc = ct * 16u + l16;
+        float val = 0.0f;
+        if (sc < tr && tr < n) {{
+          val = sm.run.beta_s[tr] * gdn_expf(sm.run.gcum[tr] - sm.run.gcum[sc]) * acc[i];
+        }}
+        tile_p[rl * 16u + l16] = {to_w}(val);
+      }}
+    }}
+    BAR();
+
+    {solve_body}
+    BAR();
+
+    const float sigma = sm.run.gcum[n - 1u];
+    const float sig_exp = gdn_expf(sigma);
+    {{
+      u32 p3[8], p4[8];
+      #pragma unroll
+      for (u32 p = 0u; p < 8u; ++p) {{
+        const u32 e = tidx + p * 128u;
+        const u32 c = e >> 5;
+        const u32 sbase = (e & 31u) * 2u;
+        const float v0 = (sbase + 0u < n) ? sm.run.u.s2.dlt[(sbase + 0u) * 32u + c] : 0.0f;
+        const float v1 = (sbase + 1u < n) ? sm.run.u.s2.dlt[(sbase + 1u) * 32u + c] : 0.0f;
+        p3[p] = {pack_w}(v0, v1);
+        const float e0 = (sbase + 0u < n) ? (v0 * gdn_expf(sigma - sm.run.gcum[sbase + 0u])) : 0.0f;
+        const float e1 = (sbase + 1u < n) ? (v1 * gdn_expf(sigma - sm.run.gcum[sbase + 1u])) : 0.0f;
+        p4[p] = {pack_w}(e0, e1);
+      }}
+      BAR();
+      #pragma unroll
+      for (u32 p = 0u; p < 8u; ++p) {{
+        ((u32*)sm.run.u.s3.dlt_p3)[tidx + p * 128u] = p3[p];
+        ((u32*)sm.run.u.s3.dlt_p4)[tidx + p * 128u] = p4[p];
+      }}
+    }}
+    BAR();
+
+    // Phase 3: Wave-private P_scr[wave*256] requires 0 BAR() inside ct loop!
+    asm volatile("" : "+v"(tidx), "+v"(lane), "+s"(wave), "+v"(l16), "+v"(half));
+    {{
       f32x8 o0 = {{0,0,0,0,0,0,0,0}}, o1 = {{0,0,0,0,0,0,0,0}};
+      const u32 tr_q = wave * 16u + l16;
+      const u32 gt_q = (t0 + tr_q < {T}u) ? (t0 + tr_q) : ({T - 1}u);
+      const float* q_row = (tr_q < n) ? (q + (u64)gt_q * {h_k * S}ull + (u64)qh * 128u) : (const float*)0;
+
       #pragma nounroll
-      for (u32 ks = 0u; ks <= wave; ++ks) {{
-        {wvec} ap, b;
-        __builtin_memcpy(&ap, Ps + (wave * 16u + l16) * 64u + ks * 16u, 32);
-        __builtin_memcpy(&b, dlt16_T + l16 * 64u + ks * 16u, 32);
-        o0 = {wmma_op}(ap, b, o0);
-        __builtin_memcpy(&b, dlt16_T + (l16 + 16u) * 64u + ks * 16u, 32);
-        o1 = {wmma_op}(ap, b, o1);
+      for (u32 ct = 0u; ct <= wave; ++ct) {{
+        f32x8 acc = {{0,0,0,0,0,0,0,0}};
+        #pragma unroll 2
+        for (u32 ks = 0u; ks < 8u; ++ks) {{
+          {wvec} aq, bk;
+          if (q_row) {{
+            const float* qp = q_row + ks * 16u;
+            const f32x4 q0 = ld_f32x4(qp + 0u), q1 = ld_f32x4(qp + 4u);
+            const f32x4 q2 = ld_f32x4(qp + 8u), q3 = ld_f32x4(qp + 12u);
+            u32* aq32 = (u32*)&aq;
+            aq32[0] = {pack_w}(q0[0], q0[1]); aq32[1] = {pack_w}(q0[2], q0[3]);
+            aq32[2] = {pack_w}(q1[0], q1[1]); aq32[3] = {pack_w}(q1[2], q1[3]);
+            aq32[4] = {pack_w}(q2[0], q2[1]); aq32[5] = {pack_w}(q2[2], q2[3]);
+            aq32[6] = {pack_w}(q3[0], q3[1]); aq32[7] = {pack_w}(q3[2], q3[3]);
+          }} else {{
+            u32* aq32 = (u32*)&aq;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) aq32[m] = 0u;
+          }}
+          __builtin_memcpy(&bk, &sm.run.u.s3.Ks[(ct * 16u + l16) * 128u + ks * 16u], 32);
+          acc = {wmma_op}(aq, bk, acc);
+        }}
+        {wt}* my_p = &sm.run.u.s3.P_scr[wave * 256u];
+        #pragma unroll
+        for (u32 i = 0u; i < 8u; ++i) {{
+          const u32 rl = 2u * i + half;
+          const u32 tr = wave * 16u + rl;
+          const u32 sc = ct * 16u + l16;
+          float val = 0.0f;
+          if (sc <= tr && tr < n) val = gdn_expf(sm.run.gcum[tr] - sm.run.gcum[sc]) * acc[i];
+          my_p[rl * 16u + l16] = {to_w}(val);
+        }}
+        __builtin_amdgcn_wave_barrier();
+        {wvec} ap, bd;
+        __builtin_memcpy(&ap, &sm.run.u.s3.P_scr[wave * 256u + l16 * 16u], 32);
+        __builtin_memcpy(&bd, &sm.run.u.s3.dlt_p3[l16 * 64u + ct * 16u], 32);
+        o0 = {wmma_op}(ap, bd, o0);
+        __builtin_memcpy(&bd, &sm.run.u.s3.dlt_p3[(l16 + 16u) * 64u + ct * 16u], 32);
+        o1 = {wmma_op}(ap, bd, o1);
       }}
       #pragma unroll
       for (u32 i = 0u; i < 8u; ++i) {{
         const u32 tr = wave * 16u + 2u * i + half;
         if (tr < n) {{
           const u64 out_row = (u64)(t0 + tr) * {h_v * S}ull + (u64)hh * 128u + j0;
-          oc_out[out_row + l16]       = qW_buf[tr * 32u + l16]       + o0[i];
-          oc_out[out_row + l16 + 16u] = qW_buf[tr * 32u + l16 + 16u] + o1[i];
+          oc_out[out_row + l16]       += o0[i];
+          oc_out[out_row + l16 + 16u] += o1[i];
         }}
       }}
     }}
     BAR();
 
-    // Phase 4: Inter-chunk state update W_out = exp(sigma) * W_in + K^T @ (exp(sigma - c_s) * delta)
-    const float sigma = gcum[n - 1u];
-    const float sig_exp = gdn_expf(sigma);
+    // Phase 4: Race-free Ks transpose via Ks_L + register tmp_r[32] -> single BAR before Ks_R write
+    asm volatile("" : "+v"(tidx), "+v"(lane), "+s"(wave), "+v"(l16), "+v"(half));
     #pragma unroll
     for (u32 i = 0u; i < 8u; ++i) {{
       w00[i] *= sig_exp; w01[i] *= sig_exp; w10[i] *= sig_exp; w11[i] *= sig_exp;
     }}
     #pragma nounroll
-    for (u32 e = tidx; e < 128u * 64u; e += 128u) {{
+    for (u32 e = tidx; e < 64u * 64u; e += 128u) {{
       const u32 dd = e >> 6;
       const u32 s  = e & 63u;
-      Ks_T[e] = Ks[s * 128u + dd];
+      sm.run.u.s4.Ks_L[e] = sm.run.u.s3.Ks[s * 128u + dd];
     }}
-    #pragma nounroll
-    for (u32 e = tidx; e < 32u * 64u; e += 128u) {{
-      const u32 c = e >> 6;
-      const u32 s = e & 63u;
-      dlt16_T[e] = (s < n) ? {to_w}(dlt[s * 32u + c] * gdn_expf(sigma - gcum[s])) : {to_w}(0.0f);
+    {{
+      {wt} tmp_r[32];
+      #pragma unroll
+      for (u32 p = 0u; p < 32u; ++p) {{
+        const u32 e = tidx + p * 128u;
+        const u32 dd = e >> 6;
+        const u32 s  = e & 63u;
+        tmp_r[p] = sm.run.u.s3.Ks[s * 128u + 64u + dd];
+      }}
+      BAR();
+      #pragma unroll
+      for (u32 p = 0u; p < 32u; ++p) {{
+        sm.run.u.s4.Ks_R[tidx + p * 128u] = tmp_r[p];
+      }}
     }}
     BAR();
-
-    #pragma nounroll
-    for (u32 ks = 0u; ks < 4u; ++ks) {{
-      {wvec} ak, bd0, bd1;
-      __builtin_memcpy(&bd0, dlt16_T + l16         * 64u + ks * 16u, 32);
-      __builtin_memcpy(&bd1, dlt16_T + (l16 + 16u) * 64u + ks * 16u, 32);
-      __builtin_memcpy(&ak, Ks_T + (wave * 32u + l16)       * 64u + ks * 16u, 32);
-      w00 = {wmma_op}(ak, bd0, w00);
-      w01 = {wmma_op}(ak, bd1, w01);
-      __builtin_memcpy(&ak, Ks_T + (wave * 32u + 16u + l16) * 64u + ks * 16u, 32);
-      w10 = {wmma_op}(ak, bd0, w10);
-      w11 = {wmma_op}(ak, bd1, w11);
+    {{
+      {wt}* my_ks = (wave < 2u) ? &sm.run.u.s4.Ks_L[wave * 32u * 64u] : &sm.run.u.s4.Ks_R[(wave - 2u) * 32u * 64u];
+      #pragma unroll 2
+      for (u32 ks = 0u; ks < 4u; ++ks) {{
+        {wvec} ak, bd;
+        __builtin_memcpy(&bd, &sm.run.u.s4.dlt_p4[l16 * 64u + ks * 16u], 32);
+        __builtin_memcpy(&ak, &my_ks[l16 * 64u + ks * 16u], 32);
+        w00 = {wmma_op}(ak, bd, w00);
+        __builtin_memcpy(&ak, &my_ks[(16u + l16) * 64u + ks * 16u], 32);
+        w10 = {wmma_op}(ak, bd, w10);
+        __builtin_memcpy(&bd, &sm.run.u.s4.dlt_p4[(l16 + 16u) * 64u + ks * 16u], 32);
+        w11 = {wmma_op}(ak, bd, w11);
+        __builtin_memcpy(&ak, &my_ks[l16 * 64u + ks * 16u], 32);
+        w01 = {wmma_op}(ak, bd, w01);
+      }}
     }}
     BAR();
   }}
 
-  // Store final register-resident state slice ONCE
-  #pragma unroll
-  for (u32 i = 0u; i < 8u; ++i) {{
-    const u32 r0 = wave * 32u + 2u * i + half;
-    const u32 r1 = r0 + 16u;
-    const u32 c0 = j0 + l16;
-    const u32 c1 = c0 + 16u;
-    {st_st("state[s_head + (u64)r0 * 128u + c0]", "w00[i]")}
-    {st_st("state[s_head + (u64)r0 * 128u + c1]", "w01[i]")}
-    {st_st("state[s_head + (u64)r1 * 128u + c0]", "w10[i]")}
-    {st_st("state[s_head + (u64)r1 * 128u + c1]", "w11[i]")}
+  // Store final register-resident state slice ONCE (coalesced via st_lds)
+  {{
+    const u32 tidx = tid();
+    const u32 wave = __builtin_amdgcn_readfirstlane(tidx >> 5);
+    const u32 lane = tidx & 31u;
+    const u32 l16  = lane & 15u;
+    const u32 half = lane >> 4;
+    #pragma unroll
+    for (u32 i = 0u; i < 8u; ++i) {{
+      const u32 r0 = wave * 32u + 2u * i + half;
+      const u32 r1 = r0 + 16u;
+      sm.st_lds[r0 * 32u + l16]       = w00[i];
+      sm.st_lds[r0 * 32u + l16 + 16u] = w01[i];
+      sm.st_lds[r1 * 32u + l16]       = w10[i];
+      sm.st_lds[r1 * 32u + l16 + 16u] = w11[i];
+    }}
+    BAR();
+    #pragma nounroll
+    for (u32 e = tidx; e < 128u * 32u; e += 128u) {{
+      {st_st("state[s_head + (u64)(e >> 5) * 128u + j0 + (e & 31u)]", "sm.st_lds[e]")}
+    }}
   }}
 }}
 """
@@ -822,37 +949,32 @@ def gdn_out_norm_prefill_src(
   assert S == 128 and T >= 1
   kname = kernel_name or f"gdn_out_norm_prefill_t{T}_hv{h_v}"
   return _GDN_HEADER + rf"""
-KERNEL({kname}, 128)(
+KERNEL({kname}, 256)(
     float* __restrict__ y_out,
     const float* __restrict__ oc,
     const float* __restrict__ z,
     const float* __restrict__ ssm_norm) {{
-  __attribute__((shared)) double smem[128];
-  const u32 idx = wg_id();
-  const u32 t = idx / {h_v}u;
-  const u32 h = idx % {h_v}u;
-  if (t >= {T}u) return;
-  const u32 d = tid();
-  const u64 off = ((u64)t * {h_v}ull + (u64)h) * 128ull + d;
-  const float o = oc[off];
-  smem[d] = (double)o * (double)o;
-  BAR();
-  if (d < 64u) smem[d] += smem[d + 64u];
-  BAR();
-  if (d < 32u) smem[d] += smem[d + 32u];
-  BAR();
-  if (d < 16u) smem[d] += smem[d + 16u];
-  BAR();
-  if (d < 8u)  smem[d] += smem[d + 8u];
-  BAR();
-  if (d < 4u)  smem[d] += smem[d + 4u];
-  BAR();
-  if (d < 2u)  smem[d] += smem[d + 2u];
-  BAR();
-  if (d == 0u) smem[0] = gdn_rsqrt_f64((smem[0] + smem[1]) * (1.0 / 128.0) + {eps!r});
-  BAR();
-  const float inv = (float)smem[0];
-  y_out[off] = o * inv * ssm_norm[d] * gdn_sigmoid(z[off]);
+  const u32 idx = wg_id() * 8u + (tid() >> 5);
+  if (idx >= {T * h_v}u) return;
+  const u32 lane = lane_id();
+  const u64 off = (u64)idx * 128ull + lane * 4u;
+  const f32x4 o = ld_f32x4(oc + off);
+  const f32x4 zv = ld_f32x4(z + off);
+  const f32x4 sn = ld_f32x4(ssm_norm + lane * 4u);
+  double sq = (double)o[0] * (double)o[0] + (double)o[1] * (double)o[1]
+            + (double)o[2] * (double)o[2] + (double)o[3] * (double)o[3];
+  sq += gdn_shfl_xor_f64(sq, 16u);
+  sq += gdn_shfl_xor_f64(sq, 8u);
+  sq += gdn_shfl_xor_f64(sq, 4u);
+  sq += gdn_shfl_xor_f64(sq, 2u);
+  sq += gdn_shfl_xor_f64(sq, 1u);
+  const float inv = (float)gdn_rsqrt_f64(sq * (1.0 / 128.0) + {eps!r});
+  f32x4 out;
+  out[0] = o[0] * inv * sn[0] * gdn_sigmoid(zv[0]);
+  out[1] = o[1] * inv * sn[1] * gdn_sigmoid(zv[1]);
+  out[2] = o[2] * inv * sn[2] * gdn_sigmoid(zv[2]);
+  out[3] = o[3] * inv * sn[3] * gdn_sigmoid(zv[3]);
+  st_f32x4(y_out + off, out);
 }}
 """
 
@@ -961,7 +1083,7 @@ def gdn_pre_prefill(
   beta_out = Tensor.empty(T * h_v, dtype=dtypes.float32, device=dev)
   conv_state_out = Tensor.empty(C * 3, dtype=dtypes.float32, device=dev)
   est = Estimates(ops=T * C * 14, mem=T * C * 20)
-  prog = make_program_fxn(kname, src, T * (2 * h_k + h_v), 128, est, arch=arch)
+  prog = make_program_fxn(kname, src, ((T + 31) // 32) * (2 * h_k + h_v), 128, est, arch=arch)
 
   outs = q_out.custom_kernel(
     k_out, v_out, gate_out, beta_out, conv_state_out,
@@ -1049,12 +1171,11 @@ def gdn_rollback(
   kname = f"gdn_rollback_hv{h_v}_{state_dtype}"
   src = gdn_rollback_src(h_v=h_v, S=S, state_dtype=state_dtype, kernel_name=kname)
   prog = make_program_fxn(kname, src, n_wg, 256, Estimates(ops=0, mem=2 * total_bytes), arch=arch)
-  out = state.reshape(-1).bitcast(dtypes.uint8).custom_kernel(
-    snap_state.reshape(-1).bitcast(dtypes.uint8), accept_idx.reshape(-1),
+  out = state.reshape(-1).custom_kernel(
+    snap_state.reshape(-1), accept_idx.reshape(-1),
     fxn=prog,
   )[0]
-  tg_dt = dtypes.float32 if state_dtype == "fp32" else dtypes.float16
-  return out.bitcast(tg_dt).reshape(h_v, S, S)
+  return out.reshape(h_v, S, S)
 
 
 def gdn_conv_rollback(
@@ -1075,11 +1196,11 @@ def gdn_conv_rollback(
   kname = f"gdn_conv_rollback_hk{h_k}_hv{h_v}"
   src = gdn_conv_rollback_src(h_k=h_k, h_v=h_v, S=S, kernel_name=kname)
   prog = make_program_fxn(kname, src, n_wg, 256, Estimates(ops=0, mem=2 * total_bytes), arch=arch)
-  out = conv_state.reshape(-1).bitcast(dtypes.uint8).custom_kernel(
-    snap_conv.reshape(-1).bitcast(dtypes.uint8), accept_idx.reshape(-1),
+  out = conv_state.reshape(-1).custom_kernel(
+    snap_conv.reshape(-1), accept_idx.reshape(-1),
     fxn=prog,
   )[0]
-  return out.bitcast(dtypes.float32).reshape(C, 3)
+  return out.reshape(C, 3)
 
 
 def gdn_chunk64_wy_prefill(
@@ -1125,7 +1246,7 @@ def gdn_chunk64_wy_prefill(
   est_n = Estimates(ops=T * h_v * S * 8, mem=T * h_v * S * 12)
   y_out = y_out.custom_kernel(
     oc_buf, z.reshape(-1), ssm_norm.reshape(-1),
-    fxn=make_program_fxn(kname_n, src_n, T * h_v, 128, est_n, arch=arch),
+    fxn=make_program_fxn(kname_n, src_n, (T * h_v + 7) // 8, 256, est_n, arch=arch),
   )[0]
   return y_out.reshape(T, h_v, S), state_new
 

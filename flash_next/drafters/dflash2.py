@@ -1439,19 +1439,106 @@ def dflash2_q4_gemv_t8_src(
     n_in: int = 2560,
     max_cols: int = 8,
     kernel_name: str = "dflash2_q4_gemv_t8",
+    *,
+    loop_cols: Optional[int] = None,
+    rows_per_sub: int = 2,
+    sub_lanes: int = 32,
+    wg_size: int = 128,
 ) -> str:
     """RDNA3 gfx1100 Q4_0 T<=8 GEMV/GEMM kernel using Wave32 v_dot4_i32_iu8 (sudot4).
 
+    Clamped row pointers (zero inner-loop divergence), unbranched fast path for exact `ncols`,
+    multi-row activation/xsum reuse, and d16-safe global_load_b32 weight scales.
     Pointer-only ABI for TinyGrad Tensor.custom_kernel: `dims[0] = n_out`, `dims[1] = ncols`.
     """
-    assert n_in % 32 == 0 and max_cols <= 8
+    assert n_in % 32 == 0 and 1 <= max_cols <= 8
+    assert sub_lanes in (8, 16, 32) and wg_size in (32, 64, 128, 256)
+    cols_lim = max_cols if loop_cols is None else max(1, min(max_cols, int(loop_cols)))
     nb = n_in // 32
+    groups_per_wave = 32 // sub_lanes
+    waves_per_wg = wg_size // 32
+    rows_per_wave = groups_per_wave * rows_per_sub
+    sub_sum = {32: "wave_sum", 16: "sub16_sum", 8: "sub8_sum"}[sub_lanes]
+    even_nb = (nb % 2) == 0
+
+    def _load_dw(r: int) -> str:
+        if even_nb:
+            return (
+                f"u32 dwp{r}; __builtin_memcpy(&dwp{r}, (const u8*)(wrow_d{r} + (blk & ~1u)), 4); "
+                f"const float dw{r} = f16_to_f32((blk & 1u) ? (dwp{r} >> 16) : (dwp{r} & 0xffffu));"
+            )
+        return f"const float dw{r} = f16_to_f32(ld_u16((const u8*)(wrow_d{r} + blk)));"
+
+    def _col_dot_fast(c: int) -> str:
+        lines = [
+            "{",
+            f"const u8* xp = (const u8*)(xq + (u64){c}u * {n_in}u + (u64)blk * 32u);",
+            "const u32x4 xlo = ld_u32x4(xp);",
+            "const u32x4 xhi = ld_u32x4(xp + 16u);",
+            f"const float dx = xd[(u64){c}u * {nb}u + blk];",
+            "const i32 xs = 8 * (dot16_ss((u32x4){0x01010101u, 0x01010101u, 0x01010101u, 0x01010101u}, xlo)"
+            " + dot16_ss((u32x4){0x01010101u, 0x01010101u, 0x01010101u, 0x01010101u}, xhi));",
+        ]
+        for r in range(rows_per_sub):
+            lines.append(
+                f"{{\n"
+                f"  i32 isum = dot4_us(wq{r}.x & 0x0F0F0F0Fu, xlo.x, 0);\n"
+                f"  isum = dot4_us(wq{r}.y & 0x0F0F0F0Fu, xlo.y, isum);\n"
+                f"  isum = dot4_us(wq{r}.z & 0x0F0F0F0Fu, xlo.z, isum);\n"
+                f"  isum = dot4_us(wq{r}.w & 0x0F0F0F0Fu, xlo.w, isum);\n"
+                f"  isum = dot4_us((wq{r}.x >> 4) & 0x0F0F0F0Fu, xhi.x, isum);\n"
+                f"  isum = dot4_us((wq{r}.y >> 4) & 0x0F0F0F0Fu, xhi.y, isum);\n"
+                f"  isum = dot4_us((wq{r}.z >> 4) & 0x0F0F0F0Fu, xhi.z, isum);\n"
+                f"  isum = dot4_us((wq{r}.w >> 4) & 0x0F0F0F0Fu, xhi.w, isum);\n"
+                f"  acc{r}_{c} = __builtin_fmaf(dw{r} * dx, (float)(isum - xs), acc{r}_{c});\n"
+                f"}}"
+            )
+        lines.append("}")
+        return "\n".join(lines)
+
+    w_ptrs = "\n".join(
+        f"const u32 r{r} = ((i32)(row0 + {r}u) < n_out) ? (row0 + {r}u) : row0;\n"
+        f"const u8* wrow_q{r} = w_qs + (u64)r{r} * {n_in // 2}u;\n"
+        f"const u16* wrow_d{r} = w_d + (u64)r{r} * {nb}u;"
+        for r in range(rows_per_sub)
+    )
+    acc_decls = "\n".join(
+        f"float acc{r}_{c} = 0.0f;" for r in range(rows_per_sub) for c in range(cols_lim)
+    )
+    w_loads = "\n".join(
+        f"const u32x4 wq{r} = ld_u32x4(wrow_q{r} + (u64)blk * 16u);\n{_load_dw(r)}"
+        for r in range(rows_per_sub)
+    )
+    col_body_fast = "\n".join(_col_dot_fast(c) for c in range(cols_lim))
+    red_fast = "\n".join(
+        f"{{ const float s = {sub_sum}(acc{r}_{c}); if (sub_lane == 0u && (i32)(row0 + {r}u) < n_out) y[(u64){c}u * (u64)n_out + row0 + {r}u] = s; }}"
+        for c in range(cols_lim) for r in range(rows_per_sub)
+    )
+
+    fb_acc_decls = "\n".join(f"float gacc{r} = 0.0f;" for r in range(rows_per_sub))
+    fb_dots = "\n".join(
+        f"{{\n"
+        f"  i32 isum = dot4_us(wq{r}.x & 0x0F0F0F0Fu, xlo.x, 0);\n"
+        f"  isum = dot4_us(wq{r}.y & 0x0F0F0F0Fu, xlo.y, isum);\n"
+        f"  isum = dot4_us(wq{r}.z & 0x0F0F0F0Fu, xlo.z, isum);\n"
+        f"  isum = dot4_us(wq{r}.w & 0x0F0F0F0Fu, xlo.w, isum);\n"
+        f"  isum = dot4_us((wq{r}.x >> 4) & 0x0F0F0F0Fu, xhi.x, isum);\n"
+        f"  isum = dot4_us((wq{r}.y >> 4) & 0x0F0F0F0Fu, xhi.y, isum);\n"
+        f"  isum = dot4_us((wq{r}.z >> 4) & 0x0F0F0F0Fu, xhi.z, isum);\n"
+        f"  isum = dot4_us((wq{r}.w >> 4) & 0x0F0F0F0Fu, xhi.w, isum);\n"
+        f"  gacc{r} = __builtin_fmaf(dw{r} * dx, (float)(isum - xs), gacc{r});\n"
+        f"}}"
+        for r in range(rows_per_sub)
+    )
+    fb_red = "\n".join(
+        f"{{ const float s = {sub_sum}(gacc{r}); if (sub_lane == 0u && (i32)(row0 + {r}u) < n_out) y[(u64)c * (u64)n_out + row0 + {r}u] = s; }}"
+        for r in range(rows_per_sub)
+    )
+
     return RDNA3_PRELUDE + rf"""
-// Planar Q4_0 weights: qs[n_out, {n_in // 2}] u8 (16 B/block: low nibbles = 0..15, high = 16..31),
-//                      wd[n_out, {nb}] f16 scales.
+// Planar Q4_0 weights: qs[n_out, {n_in // 2}] u8 (16 B/block), wd[n_out, {nb}] f16 scales.
 // Planar int8 activations: xq[ncols, {n_in}] i8, xd[ncols, {nb}] f32 scales.
-// One Wave32 per output row, 4 waves (128 threads) per workgroup.
-KERNEL({kernel_name}, 128)(
+KERNEL({kernel_name}, {wg_size})(
     float* __restrict__ y,
     const u8* __restrict__ w_qs,
     const u16* __restrict__ w_d,
@@ -1463,55 +1550,38 @@ KERNEL({kernel_name}, 128)(
   const i32 ncols = dims[1];
   const u32 lane = lane_id();
   const u32 wave = tid() >> 5;
-  const u32 row = wg_id() * 4u + wave;
-  if ((i32)row >= n_out) return;
+  const u32 sub_gid = lane / {sub_lanes}u;
+  const u32 sub_lane = lane & {sub_lanes - 1}u;
+  const u32 row0 = (wg_id() * {waves_per_wg}u + wave) * {rows_per_wave}u + sub_gid * {rows_per_sub}u;
+  if ((i32)row0 >= n_out) return;
 
-  const u8* wrow_q = w_qs + (u64)row * {n_in // 2}u;
-  const u16* wrow_d = w_d + (u64)row * {nb}u;
+  {w_ptrs}
 
-  float acc[{max_cols}];
-  #pragma unroll
-  for (int c = 0; c < {max_cols}; c++) acc[c] = 0.0f;
+  if (ncols == {cols_lim}) {{
+    {acc_decls}
+    #pragma nounroll
+    for (u32 blk = sub_lane; blk < {nb}u; blk += {sub_lanes}u) {{
+      {w_loads}
+      {col_body_fast}
+    }}
+    {red_fast}
+    return;
+  }}
 
-  for (u32 blk = lane; blk < {nb}u; blk += 32u) {{
-    const float dw = f16_to_f32(ld_u16((const u8*)(wrow_d + blk)));
-    const u32x4 qraw = ld_u32x4(wrow_q + (u64)blk * 16u);
-    const u32 lo0 = qraw.x & 0x0F0F0F0Fu, hi0 = (qraw.x >> 4) & 0x0F0F0F0Fu;
-    const u32 lo1 = qraw.y & 0x0F0F0F0Fu, hi1 = (qraw.y >> 4) & 0x0F0F0F0Fu;
-    const u32 lo2 = qraw.z & 0x0F0F0F0Fu, hi2 = (qraw.z >> 4) & 0x0F0F0F0Fu;
-    const u32 lo3 = qraw.w & 0x0F0F0F0Fu, hi3 = (qraw.w >> 4) & 0x0F0F0F0Fu;
-
-    for (i32 c = 0; c < ncols && c < {max_cols}; c++) {{
+  for (i32 c = 0; c < ncols && c < {max_cols}; c++) {{
+    {fb_acc_decls}
+    #pragma nounroll
+    for (u32 blk = sub_lane; blk < {nb}u; blk += {sub_lanes}u) {{
+      {w_loads}
       const u8* xp = (const u8*)(xq + (u64)c * {n_in}u + (u64)blk * 32u);
       const u32x4 xlo = ld_u32x4(xp);
       const u32x4 xhi = ld_u32x4(xp + 16u);
       const float dx = xd[(u64)c * {nb}u + blk];
-
-      i32 xsum = dot4_ss(0x01010101u, xlo.x, 0);
-      xsum = dot4_ss(0x01010101u, xlo.y, xsum);
-      xsum = dot4_ss(0x01010101u, xlo.z, xsum);
-      xsum = dot4_ss(0x01010101u, xlo.w, xsum);
-      xsum = dot4_ss(0x01010101u, xhi.x, xsum);
-      xsum = dot4_ss(0x01010101u, xhi.y, xsum);
-      xsum = dot4_ss(0x01010101u, xhi.z, xsum);
-      xsum = dot4_ss(0x01010101u, xhi.w, xsum);
-
-      i32 isum = dot4_us(lo0, xlo.x, 0);
-      isum = dot4_us(lo1, xlo.y, isum);
-      isum = dot4_us(lo2, xlo.z, isum);
-      isum = dot4_us(lo3, xlo.w, isum);
-      isum = dot4_us(hi0, xhi.x, isum);
-      isum = dot4_us(hi1, xhi.y, isum);
-      isum = dot4_us(hi2, xhi.z, isum);
-      isum = dot4_us(hi3, xhi.w, isum);
-
-      acc[c] = __builtin_fmaf(dw * dx, (float)(isum - 8 * xsum), acc[c]);
+      const i32 xs = 8 * (dot16_ss((u32x4){{0x01010101u, 0x01010101u, 0x01010101u, 0x01010101u}}, xlo)
+                        + dot16_ss((u32x4){{0x01010101u, 0x01010101u, 0x01010101u, 0x01010101u}}, xhi));
+      {fb_dots}
     }}
-  }}
-
-  for (i32 c = 0; c < ncols && c < {max_cols}; c++) {{
-    const float sum = wave_sum(acc[c]);
-    if (lane == 0u) y[(u64)c * (u64)n_out + row] = sum;
+    {fb_red}
   }}
 }}
 """
@@ -1530,7 +1600,7 @@ def dflash2_dyn_conv_src(
     """
     groups = hidden // group
     return RDNA3_PRELUDE + rf"""
-KERNEL({kernel_name}, 256)(
+KERNEL({kernel_name}, 128)(
     float* __restrict__ out,
     const float* __restrict__ x,
     const float* __restrict__ dyn,
@@ -1541,7 +1611,7 @@ KERNEL({kernel_name}, 256)(
   const i32 dyn_stride = params[0];
   const i32 add_resid = params[1];
   const i32 dyn_col_off = params[2];
-  const u32 idx = wg_id() * 256u + tid();
+  const u32 idx = wg_id() * 128u + tid();
   if (idx >= {rows * hidden}u) return;
   const u32 b = idx / {hidden}u;
   const u32 c = idx % {hidden}u;
@@ -1567,17 +1637,26 @@ def dflash2_ring_attn_t8_src(
     window: int = 2048,
     block_rows: int = 8,
     kernel_name: str = "dflash2_ring_attn_t8",
+    *,
+    n_splits: int = 32,
 ) -> str:
-    """RDNA3 gfx1100 online-softmax GQA attention over tagged 2064-slot ring + 8 block keys.
+    """RDNA3 gfx1100 Split-K online-softmax GQA attention over tagged 2064-slot ring + 8 block keys.
 
+    Each WG of 256 threads (8 Wave32s = 8 query rows) processes one `(kvh, split_id)` slice:
+      - Cooperatively loads an 8-key K/V tile into 8.2 KB LDS using coalesced `f32x4` loads.
+      - Reuses each ring KV load across all 8 block rows x 4 GQA heads (= 32 Q vectors!).
+      - Computes tile-level online softmax (`sub8_sum` across 8 dim-groups of 4x f32x4) and writes
+        partial `(part_o, part_m, part_l)` for `dflash2_ring_attn_t8_merge_src`.
     Pointer-only ABI for TinyGrad Tensor.custom_kernel: `params[0] = anchor_pos`, `params[1] = epoch`.
     """
-    assert head_dim == 128 and gqa == 4
+    assert head_dim == 128 and gqa == 4 and n_splits >= 1
     n_heads_local = n_kv_local * gqa
     scale = 1.0 / math.sqrt(head_dim)
     return RDNA3_PRELUDE + rf"""
-KERNEL({kernel_name}, 128)(
-    float* __restrict__ out,
+KERNEL({kernel_name}, 256)(
+    float* __restrict__ part_o,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
     const float* __restrict__ q,
     const float* __restrict__ k_ring,
     const float* __restrict__ v_ring,
@@ -1589,77 +1668,282 @@ KERNEL({kernel_name}, 128)(
   const i32 anchor_pos = params[0];
   const i32 epoch = params[1];
   const u32 kvh = wg_id();
-  const u32 row = wg_id_y();
-  if (kvh >= {n_kv_local}u || row >= {block_rows}u) return;
+  const u32 sp = wg_id_y() % {n_splits}u;
+  const u32 rg = wg_id_y() / {n_splits}u;
+  if (kvh >= {n_kv_local}u) return;
 
   const u32 th = tid();
   const u32 wave = th >> 5;
   const u32 lane = th & 31u;
+  const u32 row = rg * 8u + wave;
+  const u32 g = lane >> 3;
+  const u32 d_grp = lane & 7u;
+  const u32 qh = kvh * {gqa}u + g;
 
-  __attribute__((shared)) float s_k[128];
-  __attribute__((shared)) float s_v[128];
-
-  const u32 qh = kvh * {gqa}u + wave;
-  const float* qp = q + ((u64)row * {n_heads_local}u + qh) * 128u + lane * 4u;
-  const float q0 = qp[0] * {scale:.9f}f;
-  const float q1 = qp[1] * {scale:.9f}f;
-  const float q2 = qp[2] * {scale:.9f}f;
-  const float q3 = qp[3] * {scale:.9f}f;
-
-  float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-  float m_cur = -3.0e38f;
-  float l_cur = 0.0f;
-
-  const i32 q_pos = anchor_pos + (i32)row;
   i32 lo = anchor_pos - ({window} - 1);
   if (lo < 0) lo = 0;
-  const i32 nctx = anchor_pos - lo;
+  i32 nctx = anchor_pos - lo;
+  if (nctx < 0) nctx = 0;
   const i32 nkeys = nctx + {block_rows};
-  const i64 ep_hi = ((i64)epoch) << 32;
+  const i32 chunk = (nkeys + {n_splits - 1}) / {n_splits};
+  const i32 s_lo = (i32)sp * chunk;
+  i32 s_hi = s_lo + chunk;
+  if (s_hi > nkeys) s_hi = nkeys;
 
-  for (i32 ki = 0; ki < nkeys; ki++) {{
-    i32 valid = 1;
-    if (ki < nctx) {{
-      const i32 kp = lo + ki;
-      const u32 slot = (u32)(kp % {ring_slots});
-      const i64 expected = ep_hi | (i64)kp;
-      valid = ((q_pos - kp) < {window}) && (tags[slot] == expected);
-      if (valid) {{
-        const u64 base = ((u64)kvh * {ring_slots}u + slot) * 128u;
-        s_k[th] = k_ring[base + th];
-        s_v[th] = v_ring[base + th];
-      }}
-    }} else {{
-      const u32 bi = (u32)(ki - nctx);
-      const u64 base = ((u64)bi * {n_kv_local}u + kvh) * 128u;
-      s_k[th] = k_blk[base + th];
-      s_v[th] = v_blk[base + th];
+  if (s_lo >= s_hi) {{
+    if (row < {block_rows}u && lane < {gqa}u) {{
+      const u64 ml_idx = ((u64)row * {n_heads_local}u + (kvh * {gqa}u + lane)) * {n_splits}u + sp;
+      part_m[ml_idx] = -3.0e38f;
+      part_l[ml_idx] = 0.0f;
     }}
-    BAR();
-
-    if (valid) {{
-      const u32 d0 = lane * 4u;
-      float dot = q0 * s_k[d0] + q1 * s_k[d0 + 1u] + q2 * s_k[d0 + 2u] + q3 * s_k[d0 + 3u];
-      const float score = wave_sum(dot);
-      const float m_new = __builtin_fmaxf(m_cur, score);
-      const float alpha = (m_cur <= -2.0e38f) ? 0.0f : fast_expf(m_cur - m_new);
-      const float p = fast_expf(score - m_new);
-      l_cur = l_cur * alpha + p;
-      m_cur = m_new;
-      o0 = __builtin_fmaf(p, s_v[d0], o0 * alpha);
-      o1 = __builtin_fmaf(p, s_v[d0 + 1u], o1 * alpha);
-      o2 = __builtin_fmaf(p, s_v[d0 + 2u], o2 * alpha);
-      o3 = __builtin_fmaf(p, s_v[d0 + 3u], o3 * alpha);
-    }}
-    BAR();
+    return;
   }}
 
-  const float inv_l = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
-  float* op = out + ((u64)row * {n_heads_local}u + qh) * 128u + lane * 4u;
-  op[0] = o0 * inv_l;
-  op[1] = o1 * inv_l;
-  op[2] = o2 * inv_l;
-  op[3] = o3 * inv_l;
+  __attribute__((shared)) f32x4 s_k[8 * 32];
+  __attribute__((shared)) f32x4 s_v[8 * 32];
+  __attribute__((shared)) i32 s_kp[8];
+
+  f32x4 q0 = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  f32x4 q1 = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  f32x4 q2 = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  f32x4 q3 = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  if (row < {block_rows}u) {{
+    const float* qp = q + ((u64)row * {n_heads_local}u + qh) * 128u + d_grp * 4u;
+    q0 = ld_f32x4(qp + 0u) * {scale:.9f}f;
+    q1 = ld_f32x4(qp + 32u) * {scale:.9f}f;
+    q2 = ld_f32x4(qp + 64u) * {scale:.9f}f;
+    q3 = ld_f32x4(qp + 96u) * {scale:.9f}f;
+  }}
+
+  f32x4 o0 = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  f32x4 o1 = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  f32x4 o2 = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  f32x4 o3 = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  float m_cur = -3.0e38f;
+  float l_cur = 0.0f;
+  const i32 q_pos = anchor_pos + (i32)row;
+  const i64 ep_hi = ((i64)epoch) << 32;
+
+  const i32 c_hi = (s_hi < nctx) ? s_hi : nctx;
+  if (s_lo < c_hi) {{
+    u32 slot0 = (u32)((lo + s_lo) % {ring_slots});
+    for (i32 base_ki = s_lo; base_ki < c_hi; base_ki += 8) {{
+      const i32 ki = base_ki + (i32)wave;
+      i32 kp_val = -1;
+      if (ki < c_hi) {{
+        const i32 kp = lo + ki;
+        u32 slot = slot0 + wave;
+        if (slot >= {ring_slots}u) slot -= {ring_slots}u;
+        i32 is_ok = 0;
+        if (lane == 0u) is_ok = (tags[slot] == (ep_hi | (i64)kp)) ? 1 : 0;
+        is_ok = read_lane_i32(is_ok, 0u);
+        if (is_ok) {{
+          const u64 kbase = ((u64)kvh * {ring_slots}u + slot) * 128u + lane * 4u;
+          s_k[wave * 32u + lane] = ld_f32x4(k_ring + kbase);
+          s_v[wave * 32u + lane] = ld_f32x4(v_ring + kbase);
+          kp_val = kp;
+        }}
+      }}
+      if (lane == 0u) s_kp[wave] = kp_val;
+      slot0 += 8u;
+      if (slot0 >= {ring_slots}u) slot0 -= {ring_slots}u;
+      BAR();
+
+      if (row < {block_rows}u) {{
+        float sc[8];
+        u32 vmask = 0u;
+        float m_tile = -3.0e38f;
+        #pragma unroll
+        for (u32 k = 0u; k < 8u; k++) {{
+          const i32 kp_k = s_kp[k];
+          if (kp_k >= 0 && (q_pos - kp_k) < {window}) {{
+            const u32 sb = k * 32u + d_grp;
+            const f32x4 k0 = s_k[sb + 0u];
+            const f32x4 k1 = s_k[sb + 8u];
+            const f32x4 k2 = s_k[sb + 16u];
+            const f32x4 k3 = s_k[sb + 24u];
+            float dot = q0.x * k0.x + q0.y * k0.y + q0.z * k0.z + q0.w * k0.w;
+            dot = __builtin_fmaf(q1.x, k1.x, __builtin_fmaf(q1.y, k1.y, __builtin_fmaf(q1.z, k1.z, __builtin_fmaf(q1.w, k1.w, dot))));
+            dot = __builtin_fmaf(q2.x, k2.x, __builtin_fmaf(q2.y, k2.y, __builtin_fmaf(q2.z, k2.z, __builtin_fmaf(q2.w, k2.w, dot))));
+            dot = __builtin_fmaf(q3.x, k3.x, __builtin_fmaf(q3.y, k3.y, __builtin_fmaf(q3.z, k3.z, __builtin_fmaf(q3.w, k3.w, dot))));
+            const float s_val = sub8_sum(dot);
+            sc[k] = s_val;
+            m_tile = __builtin_fmaxf(m_tile, s_val);
+            vmask |= (1u << k);
+          }}
+        }}
+        if (vmask != 0u) {{
+          const float m_new = __builtin_fmaxf(m_cur, m_tile);
+          const float alpha = (m_cur <= -2.0e38f) ? 0.0f : fast_expf(m_cur - m_new);
+          o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+          float l_tile = 0.0f;
+          #pragma unroll
+          for (u32 k = 0u; k < 8u; k++) {{
+            if (vmask & (1u << k)) {{
+              const float p = fast_expf(sc[k] - m_new);
+              l_tile += p;
+              const u32 sb = k * 32u + d_grp;
+              const f32x4 v0 = s_v[sb + 0u];
+              const f32x4 v1 = s_v[sb + 8u];
+              const f32x4 v2 = s_v[sb + 16u];
+              const f32x4 v3 = s_v[sb + 24u];
+              o0.x = __builtin_fmaf(p, v0.x, o0.x); o0.y = __builtin_fmaf(p, v0.y, o0.y); o0.z = __builtin_fmaf(p, v0.z, o0.z); o0.w = __builtin_fmaf(p, v0.w, o0.w);
+              o1.x = __builtin_fmaf(p, v1.x, o1.x); o1.y = __builtin_fmaf(p, v1.y, o1.y); o1.z = __builtin_fmaf(p, v1.z, o1.z); o1.w = __builtin_fmaf(p, v1.w, o1.w);
+              o2.x = __builtin_fmaf(p, v2.x, o2.x); o2.y = __builtin_fmaf(p, v2.y, o2.y); o2.z = __builtin_fmaf(p, v2.z, o2.z); o2.w = __builtin_fmaf(p, v2.w, o2.w);
+              o3.x = __builtin_fmaf(p, v3.x, o3.x); o3.y = __builtin_fmaf(p, v3.y, o3.y); o3.z = __builtin_fmaf(p, v3.z, o3.z); o3.w = __builtin_fmaf(p, v3.w, o3.w);
+            }}
+          }}
+          l_cur = __builtin_fmaf(l_cur, alpha, l_tile);
+          m_cur = m_new;
+        }}
+      }}
+      BAR();
+    }}
+  }}
+
+  const i32 b_lo = (s_lo > nctx) ? s_lo : nctx;
+  if (b_lo < s_hi) {{
+    for (i32 base_ki = b_lo; base_ki < s_hi; base_ki += 8) {{
+      const i32 ki = base_ki + (i32)wave;
+      i32 kp_val = -1;
+      if (ki < s_hi) {{
+        const u32 bi = (u32)(ki - nctx);
+        const u64 kbase = ((u64)bi * {n_kv_local}u + kvh) * 128u + lane * 4u;
+        s_k[wave * 32u + lane] = ld_f32x4(k_blk + kbase);
+        s_v[wave * 32u + lane] = ld_f32x4(v_blk + kbase);
+        kp_val = 1;
+      }}
+      if (lane == 0u) s_kp[wave] = kp_val;
+      BAR();
+
+      if (row < {block_rows}u) {{
+        float sc[8];
+        u32 vmask = 0u;
+        float m_tile = -3.0e38f;
+        #pragma unroll
+        for (u32 k = 0u; k < 8u; k++) {{
+          if (s_kp[k] >= 0) {{
+            const u32 sb = k * 32u + d_grp;
+            const f32x4 k0 = s_k[sb + 0u];
+            const f32x4 k1 = s_k[sb + 8u];
+            const f32x4 k2 = s_k[sb + 16u];
+            const f32x4 k3 = s_k[sb + 24u];
+            float dot = q0.x * k0.x + q0.y * k0.y + q0.z * k0.z + q0.w * k0.w;
+            dot = __builtin_fmaf(q1.x, k1.x, __builtin_fmaf(q1.y, k1.y, __builtin_fmaf(q1.z, k1.z, __builtin_fmaf(q1.w, k1.w, dot))));
+            dot = __builtin_fmaf(q2.x, k2.x, __builtin_fmaf(q2.y, k2.y, __builtin_fmaf(q2.z, k2.z, __builtin_fmaf(q2.w, k2.w, dot))));
+            dot = __builtin_fmaf(q3.x, k3.x, __builtin_fmaf(q3.y, k3.y, __builtin_fmaf(q3.z, k3.z, __builtin_fmaf(q3.w, k3.w, dot))));
+            const float s_val = sub8_sum(dot);
+            sc[k] = s_val;
+            m_tile = __builtin_fmaxf(m_tile, s_val);
+            vmask |= (1u << k);
+          }}
+        }}
+        if (vmask != 0u) {{
+          const float m_new = __builtin_fmaxf(m_cur, m_tile);
+          const float alpha = (m_cur <= -2.0e38f) ? 0.0f : fast_expf(m_cur - m_new);
+          o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+          float l_tile = 0.0f;
+          #pragma unroll
+          for (u32 k = 0u; k < 8u; k++) {{
+            if (vmask & (1u << k)) {{
+              const float p = fast_expf(sc[k] - m_new);
+              l_tile += p;
+              const u32 sb = k * 32u + d_grp;
+              const f32x4 v0 = s_v[sb + 0u];
+              const f32x4 v1 = s_v[sb + 8u];
+              const f32x4 v2 = s_v[sb + 16u];
+              const f32x4 v3 = s_v[sb + 24u];
+              o0.x = __builtin_fmaf(p, v0.x, o0.x); o0.y = __builtin_fmaf(p, v0.y, o0.y); o0.z = __builtin_fmaf(p, v0.z, o0.z); o0.w = __builtin_fmaf(p, v0.w, o0.w);
+              o1.x = __builtin_fmaf(p, v1.x, o1.x); o1.y = __builtin_fmaf(p, v1.y, o1.y); o1.z = __builtin_fmaf(p, v1.z, o1.z); o1.w = __builtin_fmaf(p, v1.w, o1.w);
+              o2.x = __builtin_fmaf(p, v2.x, o2.x); o2.y = __builtin_fmaf(p, v2.y, o2.y); o2.z = __builtin_fmaf(p, v2.z, o2.z); o2.w = __builtin_fmaf(p, v2.w, o2.w);
+              o3.x = __builtin_fmaf(p, v3.x, o3.x); o3.y = __builtin_fmaf(p, v3.y, o3.y); o3.z = __builtin_fmaf(p, v3.z, o3.z); o3.w = __builtin_fmaf(p, v3.w, o3.w);
+            }}
+          }}
+          l_cur = __builtin_fmaf(l_cur, alpha, l_tile);
+          m_cur = m_new;
+        }}
+      }}
+      BAR();
+    }}
+  }}
+
+  if (row < {block_rows}u) {{
+    const u64 ml_idx = ((u64)row * {n_heads_local}u + qh) * {n_splits}u + sp;
+    if (d_grp == 0u) {{
+      part_m[ml_idx] = m_cur;
+      part_l[ml_idx] = l_cur;
+    }}
+    if (l_cur > 0.0f) {{
+      float* op = part_o + ml_idx * 128u + d_grp * 4u;
+      st_f32x4(op + 0u, o0);
+      st_f32x4(op + 32u, o1);
+      st_f32x4(op + 64u, o2);
+      st_f32x4(op + 96u, o3);
+    }}
+  }}
+}}
+"""
+
+
+def dflash2_ring_attn_t8_merge_src(
+    n_kv_local: int = 4,
+    gqa: int = 4,
+    head_dim: int = 128,
+    block_rows: int = 8,
+    n_splits: int = 32,
+    kernel_name: str = "dflash2_ring_attn_t8_merge",
+) -> str:
+    """RDNA3 gfx1100 0-LDS log-sum-exp Split-K merge kernel for `dflash2_ring_attn_t8`."""
+    assert head_dim == 128 and n_splits >= 1
+    n_heads_local = n_kv_local * gqa
+    n_chunks = (n_splits + 31) // 32
+    load_m_l = "\n".join(
+        f"const u32 sp{c} = {c * 32}u + lane;\n"
+        f"const float ms{c} = (sp{c} < {n_splits}u) ? part_m[head_idx * {n_splits}u + sp{c}] : -3.0e38f;\n"
+        f"const float ls{c} = (sp{c} < {n_splits}u) ? part_l[head_idx * {n_splits}u + sp{c}] : 0.0f;"
+        for c in range(n_chunks)
+    )
+    m_max = "ms0"
+    for c in range(1, n_chunks):
+        m_max = f"__builtin_fmaxf({m_max}, ms{c})"
+    w_calc = "\n".join(
+        f"const float w{c} = (ls{c} > 0.0f) ? fast_expf(ms{c} - gm) : 0.0f;"
+        for c in range(n_chunks)
+    )
+    gl_sum = " + ".join(f"w{c} * ls{c}" for c in range(n_chunks))
+    acc_loops = "\n".join(
+        f"#pragma clang loop unroll(disable)\n"
+        f"for (u32 k = 0u; k < {min(32, n_splits - c * 32)}u; k++) {{\n"
+        f"  const float wk = read_lane_f32(w{c}, k);\n"
+        f"  if (wk > 0.0f) {{\n"
+        f"    const f32x4 po = ld_f32x4(part_o + (head_idx * {n_splits}u + {c * 32}u + k) * 128u + lane * 4u);\n"
+        f"    acc.x = __builtin_fmaf(wk, po.x, acc.x);\n"
+        f"    acc.y = __builtin_fmaf(wk, po.y, acc.y);\n"
+        f"    acc.z = __builtin_fmaf(wk, po.z, acc.z);\n"
+        f"    acc.w = __builtin_fmaf(wk, po.w, acc.w);\n"
+        f"  }}\n"
+        f"}}"
+        for c in range(n_chunks)
+    )
+    return RDNA3_PRELUDE + rf"""
+KERNEL({kernel_name}, 32)(
+    float* __restrict__ out,
+    const float* __restrict__ part_o,
+    const float* __restrict__ part_m,
+    const float* __restrict__ part_l
+) {{
+  const u64 head_idx = (u64)wg_id();
+  if (head_idx >= {block_rows * n_heads_local}ull) return;
+  const u32 lane = lane_id();
+  {load_m_l}
+  const float gm = wave_max({m_max});
+  {w_calc}
+  const float gl = wave_sum({gl_sum});
+  f32x4 acc = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  {acc_loops}
+  const float inv_gl = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+  acc *= inv_gl;
+  st_f32x4(out + head_idx * 128ull + lane * 4u, acc);
 }}
 """
 
@@ -1704,12 +1988,16 @@ KERNEL({kernel_name}, 256)(
     for (u32 sub = 0u; sub < 2u; sub++) {{
       const u32 j = wave * 2u + sub;
       const i32 cand = toptok[step * 16u + j];
-      const u16* srow = succ_cb + (u64)cand * 256u + lane * 8u;
-      float acc = 0.0f;
-      #pragma unroll
-      for (u32 e = 0u; e < 8u; e++) {{
-        acc = __builtin_fmaf(bf16_to_f32(ld_u16((const u8*)(srow + e))), vp[lane * 8u + e], acc);
-      }}
+      const u32x4 sv = ld_u32x4((const u8*)(succ_cb + (u64)cand * 256u + lane * 8u));
+      const u32 p0 = lane * 8u;
+      float acc = __builtin_fmaf(bf16_to_f32(sv.x & 0xffffu), vp[p0 + 0u], 0.0f);
+      acc = __builtin_fmaf(bf16_to_f32(sv.x >> 16), vp[p0 + 1u], acc);
+      acc = __builtin_fmaf(bf16_to_f32(sv.y & 0xffffu), vp[p0 + 2u], acc);
+      acc = __builtin_fmaf(bf16_to_f32(sv.y >> 16), vp[p0 + 3u], acc);
+      acc = __builtin_fmaf(bf16_to_f32(sv.z & 0xffffu), vp[p0 + 4u], acc);
+      acc = __builtin_fmaf(bf16_to_f32(sv.z >> 16), vp[p0 + 5u], acc);
+      acc = __builtin_fmaf(bf16_to_f32(sv.w & 0xffffu), vp[p0 + 6u], acc);
+      acc = __builtin_fmaf(bf16_to_f32(sv.w >> 16), vp[p0 + 7u], acc);
       acc = wave_sum(acc);
       if (lane == 0u) sc[j] = unary[step * 16u + j] + acc;
     }}
@@ -1752,14 +2040,28 @@ def dflash2_q4_gemv_t8(
     from tinygrad import Tensor, dtypes
     from tinygrad.renderer import Estimates
     dev, arch = w_qs.device, get_device_arch(w_qs.device)
-    kname = f"dflash2_q4_gemv_t8_k{n_in}_mc{max_cols}"
-    src = dflash2_q4_gemv_t8_src(n_in=n_in, max_cols=max_cols, kernel_name=kname)
+    nb = n_in // 32
+    if n_out >= 3072 and nb >= 16:
+        rows_per_sub, sub_lanes, wg_size = 2, 16, 64
+    elif n_out >= 1024:
+        rows_per_sub, sub_lanes, wg_size = 2, 32, 128
+    elif n_out >= 512:
+        rows_per_sub, sub_lanes, wg_size = 1, 32, 128
+    else:
+        rows_per_sub, sub_lanes, wg_size = 1, (16 if nb >= 16 else 32), 64
+    loop_cols = max(1, min(int(max_cols), int(ncols)))
+    rows_per_wg = (wg_size // 32) * (32 // sub_lanes) * rows_per_sub
+    kname = f"dflash2_q4_gemv_t8_k{n_in}_mc{max_cols}_c{loop_cols}_r{rows_per_sub}_s{sub_lanes}_w{wg_size}"
+    src = dflash2_q4_gemv_t8_src(
+        n_in=n_in, max_cols=max_cols, kernel_name=kname,
+        loop_cols=loop_cols, rows_per_sub=rows_per_sub, sub_lanes=sub_lanes, wg_size=wg_size,
+    )
     y = Tensor.empty(ncols * n_out, dtype=dtypes.float32, device=dev)
-    n_wg = (n_out + 3) // 4
+    n_wg = (n_out + rows_per_wg - 1) // rows_per_wg
     est = Estimates(ops=ncols * n_out * n_in * 2, mem=n_out * (n_in // 2 + (n_in // 32) * 2))
     out = y.custom_kernel(
         w_qs.reshape(-1), w_d.reshape(-1), xq.reshape(-1), xd.reshape(-1), dims.reshape(-1),
-        fxn=make_program_fxn(kname, src, n_wg, 128, est, arch=arch),
+        fxn=make_program_fxn(kname, src, n_wg, wg_size, est, arch=arch),
     )[0]
     return out.reshape(ncols, n_out)
 
@@ -1782,11 +2084,11 @@ def dflash2_dyn_conv(
     kname = f"dflash2_dyn_conv_h{hidden}_g{group}_r{rows}"
     src = dflash2_dyn_conv_src(hidden=hidden, group=group, rows=rows, kernel_name=kname)
     out = Tensor.empty(rows * hidden, dtype=dtypes.float32, device=dev)
-    n_wg = (rows * hidden + 255) // 256
+    n_wg = (rows * hidden + 127) // 128
     est = Estimates(ops=rows * hidden * 6, mem=rows * hidden * 12)
     return out.custom_kernel(
         x.reshape(-1), dyn.reshape(-1), base.reshape(-1), resid.reshape(-1), params.reshape(-1),
-        fxn=make_program_fxn(kname, src, n_wg, 256, est, arch=arch),
+        fxn=make_program_fxn(kname, src, n_wg, 128, est, arch=arch),
     )[0].reshape(rows, hidden)
 
 
@@ -1806,22 +2108,41 @@ def dflash2_ring_attn_t8(
     window: int = 2048,
     block_rows: int = 8,
 ) -> Any:
-    """Launch RDNA3 `dflash2_ring_attn_t8` via TinyGrad `Tensor.custom_kernel` -> [block_rows, n_heads_local, head_dim] f32."""
+    """Launch RDNA3 Split-K `dflash2_ring_attn_t8` + merge -> [block_rows, n_heads_local, head_dim] f32."""
     from tinygrad import Tensor, dtypes
     from tinygrad.renderer import Estimates
     dev, arch = q.device, get_device_arch(q.device)
     n_heads_local = n_kv_local * gqa
-    kname = f"dflash2_ring_attn_t8_kv{n_kv_local}_g{gqa}_w{window}_r{block_rows}"
-    src = dflash2_ring_attn_t8_src(
+    n_splits = max(8, min(32, (128 + n_kv_local - 1) // n_kv_local))
+    row_groups = (block_rows + 7) // 8
+
+    kname1 = f"dflash2_ring_attn_t8_kv{n_kv_local}_g{gqa}_w{window}_r{block_rows}_sp{n_splits}"
+    src1 = dflash2_ring_attn_t8_src(
         n_kv_local=n_kv_local, gqa=gqa, head_dim=head_dim,
-        ring_slots=ring_slots, window=window, block_rows=block_rows, kernel_name=kname,
+        ring_slots=ring_slots, window=window, block_rows=block_rows,
+        kernel_name=kname1, n_splits=n_splits,
     )
-    out = Tensor.empty(block_rows * n_heads_local * head_dim, dtype=dtypes.float32, device=dev)
-    est = Estimates(ops=block_rows * n_heads_local * window * head_dim * 4, mem=n_kv_local * window * head_dim * 8)
-    return out.custom_kernel(
+    part_o = Tensor.empty(block_rows * n_heads_local * n_splits * head_dim, dtype=dtypes.float32, device=dev)
+    part_m = Tensor.empty(block_rows * n_heads_local * n_splits, dtype=dtypes.float32, device=dev)
+    part_l = Tensor.empty(block_rows * n_heads_local * n_splits, dtype=dtypes.float32, device=dev)
+    est1 = Estimates(ops=block_rows * n_heads_local * window * head_dim * 4, mem=n_kv_local * window * head_dim * 8)
+    p_outs = part_o.custom_kernel(
+        part_m, part_l,
         q.reshape(-1), k_ring.reshape(-1), v_ring.reshape(-1),
         k_blk.reshape(-1), v_blk.reshape(-1), tags.reshape(-1), params.reshape(-1),
-        fxn=make_program_fxn(kname, src, (n_kv_local, block_rows), 128, est, arch=arch),
+        fxn=make_program_fxn(kname1, src1, (n_kv_local, n_splits * row_groups), 256, est1, arch=arch),
+    )
+
+    kname2 = f"dflash2_ring_attn_t8_merge_kv{n_kv_local}_g{gqa}_r{block_rows}_sp{n_splits}"
+    src2 = dflash2_ring_attn_t8_merge_src(
+        n_kv_local=n_kv_local, gqa=gqa, head_dim=head_dim,
+        block_rows=block_rows, n_splits=n_splits, kernel_name=kname2,
+    )
+    out = Tensor.empty(block_rows * n_heads_local * head_dim, dtype=dtypes.float32, device=dev)
+    est2 = Estimates(ops=block_rows * n_heads_local * n_splits * head_dim * 2, mem=block_rows * n_heads_local * n_splits * head_dim * 4)
+    return out.custom_kernel(
+        p_outs[0], p_outs[1], p_outs[2],
+        fxn=make_program_fxn(kname2, src2, block_rows * n_heads_local, 32, est2, arch=arch),
     )[0].reshape(block_rows, n_heads_local, head_dim)
 
 
@@ -1860,19 +2181,31 @@ def compile_all_dflash2_kernels(
     clang_path: Optional[str] = None,
     verify_tinygrad_llvm: bool = True,
 ) -> Dict[str, KernelInspection]:
-    """Offline-compile all 4 custom DFlash2 gfx1100 kernels and return ISA/ELF inspections."""
+    """Offline-compile all 4 custom DFlash2 gfx1100 kernels (plus Split-K merge) and return ISA/ELF inspections."""
     sources = {
         "dflash2_q4_gemv_t8": dflash2_q4_gemv_t8_src(),
         "dflash2_dyn_conv": dflash2_dyn_conv_src(),
         "dflash2_ring_attn_t8": dflash2_ring_attn_t8_src(),
         "dflash2_bilinear_walk": dflash2_bilinear_walk_src(),
     }
-    return {
+    res = {
         name: compile_and_inspect_gfx1100(
             src, name, arch=arch, clang=clang_path, verify_tinygrad_llvm=verify_tinygrad_llvm
         )
         for name, src in sources.items()
     }
+    extra_checks = {
+        "dflash2_ring_attn_t8_merge": dflash2_ring_attn_t8_merge_src(),
+        "dflash2_q4_gemv_t8_sl16": dflash2_q4_gemv_t8_src(rows_per_sub=2, sub_lanes=16, wg_size=64, loop_cols=8, kernel_name="dflash2_q4_gemv_t8_sl16"),
+        "dflash2_q4_gemv_t8_r1": dflash2_q4_gemv_t8_src(rows_per_sub=1, sub_lanes=32, wg_size=128, loop_cols=8, kernel_name="dflash2_q4_gemv_t8_r1"),
+    }
+    for ename, esrc in extra_checks.items():
+        eins = compile_and_inspect_gfx1100(
+            esrc, ename, arch=arch, clang=clang_path, verify_tinygrad_llvm=verify_tinygrad_llvm
+        )
+        if eins.scratch_bytes != 0 or eins.uses_flat_scratch or not eins.rodata_kd_at_zero or (verify_tinygrad_llvm and not eins.tinygrad_llvm_ok):
+            raise RuntimeError(f"Offline audit failed for {ename}: {eins}")
+    return res
 
 
 __all__ = [
@@ -1903,6 +2236,7 @@ __all__ = [
     "dflash2_q4_gemv_t8_src",
     "dflash2_dyn_conv_src",
     "dflash2_ring_attn_t8_src",
+    "dflash2_ring_attn_t8_merge_src",
     "dflash2_bilinear_walk_src",
     "compile_all_dflash2_kernels",
 ]

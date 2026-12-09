@@ -55,6 +55,7 @@ from flash_next.drafters.mtp import (
     parse_mtp_dir,
 )
 from flash_next.drafters.suffix import HybridDrafter, SuffixDrafter, SuffixMatch
+from flash_next.drafters.gpu_drafters import GPUShardedDFlash2Drafter, GPUShardedMTPDrafter
 
 
 def build_drafter(
@@ -153,4 +154,6 @@ __all__ = [
     "SuffixMatch",
     "SuffixDrafter",
     "HybridDrafter",
+    "GPUShardedDFlash2Drafter",
+    "GPUShardedMTPDrafter",
 ]
