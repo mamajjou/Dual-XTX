@@ -9,6 +9,7 @@ AllReduce + `@TinyJit` multi-GPU graphs.
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import math
 import os
@@ -473,6 +474,45 @@ def _upload_host_pinned_u16(dev: str, arr: np.ndarray) -> Tuple[Tensor, Buffer, 
 
 
 # ===========================================================================
+
+
+_HP_CTYPES = {
+    np.dtype(np.int32): ctypes.c_int32,
+    np.dtype(np.int64): ctypes.c_int64,
+    np.dtype(np.uint8): ctypes.c_uint8,
+    np.dtype(np.uint16): ctypes.c_uint16,
+    np.dtype(np.float32): ctypes.c_float,
+}
+
+
+class _HostPinnedArray:
+    """Zero-copy KFD host-pinned GPU buffer with direct NumPy CPU view."""
+
+    def __init__(self, device: str, shape: Tuple[int, ...], tg_dtype: Any, np_dtype: Any) -> None:
+        self.device = device
+        self.shape = tuple(int(s) for s in shape)
+        self.np_dtype = np.dtype(np_dtype)
+        self.numel = int(math.prod(self.shape))
+        self.buf = Buffer(device, self.numel, tg_dtype, options=BufferSpec(host=True, nolru=True)).allocate()
+        self.tensor = Tensor(UOp.from_buffer(self.buf).reshape(self.shape))
+        c_t = _HP_CTYPES[self.np_dtype]
+        self.view = np.ctypeslib.as_array((c_t * self.numel).from_address(self.buf.host.addr)).reshape(self.shape)
+
+    def write(self, arr: np.ndarray) -> None:
+        np.copyto(self.view, np.asarray(arr, dtype=self.np_dtype).reshape(self.shape))
+
+    def read_copy(self) -> np.ndarray:
+        return self.view.copy()
+
+    def deallocate(self) -> None:
+        if self.buf is not None:
+            try:
+                self.buf.deallocate()
+            except Exception:
+                pass
+            self.buf = None
+
+
 # 1. GPUShardedDFlash2Drafter (TP=2 on AMD:0 & AMD:1, ~0.17 GiB VRAM/card)
 # ===========================================================================
 
@@ -569,6 +609,10 @@ class GPUShardedDFlash2Drafter(BaseDrafter):
         self._next_slot_idx: int = 0
         self._jit_propose: Dict[int, Any] = {}
         self._jit_ctx8: Dict[int, Any] = {}
+        self._jit_bilinear: Dict[int, Any] = {}
+        self._ctx_io: Dict[int, Dict[str, Any]] = {}
+        self._prop_io: Dict[int, Dict[str, Any]] = {}
+        self._bilin_io: Dict[int, Dict[str, Any]] = {}
 
         # Telemetry
         self._calls: int = 0
@@ -750,16 +794,10 @@ class GPUShardedDFlash2Drafter(BaseDrafter):
         pos_np = np.arange(start_pos, start_pos + 8, dtype=np.int32)
         prm_np = np.array([n_valid, slot.epoch], dtype=np.int32)
 
-        taps_devs = [_upload_f32(dev, flat[:, r * self.fc_in_local : (r + 1) * self.fc_in_local]) for r, dev in enumerate(self.devices)]
-        pos_devs = [_upload_i32(dev, pos_np) for dev in self.devices]
-        prm_devs = [_upload_i32(dev, prm_np) for dev in self.devices]
-
-        def _body(t0, p0, pr0, t1, p1, pr1):
-            t_in = [t0, t1]
-            p_in = [p0, p1]
-            pr_in = [pr0, pr1]
+        def _body_tensors(t_in: List[Tensor], p_in: List[Tensor], pr_in: List[Tensor]) -> Tensor:
             outs_k: List[List[Tensor]] = [[], []]
             outs_v: List[List[Tensor]] = [[], []]
+            fcy_list: List[Tensor] = []
             outs_tag: List[Tensor] = []
             tags_next: List[Tensor] = []
             for r in range(self.tp_size):
@@ -770,6 +808,7 @@ class GPUShardedDFlash2Drafter(BaseDrafter):
                 xq, xd = _call_quant_planar(t_in[r], 8, self.fc_in_local)
                 fcy_part = dflash2_q4_gemv_t8(w["fc"][0], w["fc"][1], xq, xd, cp["d_fc_t8"], n_out=H, n_in=self.fc_in_local, ncols=8)
                 fcy = gtt_allreduce_bf16(fcy_part, mbox_dr, tag_buf, 8, H, call_id=100) if self.tp_size == 2 else fcy_part
+                fcy_list.append(fcy)
                 hctx = _call_rmsnorm(fcy, w["hidden_norm"], 8, H, self.df_cfg.eps)
                 hq, hd = _call_quant_planar(hctx, 8, H)
                 tag_cur = slot.tags[r]
@@ -787,7 +826,7 @@ class GPUShardedDFlash2Drafter(BaseDrafter):
                     outs_v[r].append(vr)
                 outs_tag.append(tag_cur)
                 tags_next.append(tag_buf)
-            flat_r: List[Tensor] = []
+            flat_r: List[Tensor] = list(fcy_list)
             for l in range(self.df_cfg.layers):
                 for r in range(self.tp_size):
                     flat_r.extend([outs_k[r][l], outs_v[r][l]])
@@ -798,20 +837,28 @@ class GPUShardedDFlash2Drafter(BaseDrafter):
 
         if self.use_jit:
             if slot.slot_idx not in self._jit_ctx8:
-                self._jit_ctx8[slot.slot_idx] = TinyJit(_body)
-            self._jit_ctx8[slot.slot_idx](
-                taps_devs[0], pos_devs[0], prm_devs[0],
-                taps_devs[1] if self.tp_size == 2 else taps_devs[0],
-                pos_devs[1] if self.tp_size == 2 else pos_devs[0],
-                prm_devs[1] if self.tp_size == 2 else prm_devs[0],
-            )
+                hp_t = [_HostPinnedArray(dev, (8, self.fc_in_local), dtypes.float32, np.float32) for dev in self.devices]
+                hp_p = [_HostPinnedArray(dev, (8,), dtypes.int32, np.int32) for dev in self.devices]
+                hp_pr = [_HostPinnedArray(dev, (2,), dtypes.int32, np.int32) for dev in self.devices]
+                self._ctx_io[slot.slot_idx] = {"t": hp_t, "p": hp_p, "pr": hp_pr, "_all": hp_t + hp_p + hp_pr}
+                @TinyJit
+                def _ctx_jit():
+                    return _body_tensors([x.tensor for x in hp_t], [x.tensor for x in hp_p], [x.tensor for x in hp_pr])
+                self._jit_ctx8[slot.slot_idx] = _ctx_jit
+            cio = self._ctx_io[slot.slot_idx]
+            for r in range(self.tp_size):
+                cio["t"][r].write(flat[:, r * self.fc_in_local : (r + 1) * self.fc_in_local])
+                cio["p"][r].write(pos_np)
+                cio["pr"][r].write(prm_np)
+            self._jit_ctx8[slot.slot_idx]()
+            for dev in self.devices:
+                Device[dev].synchronize()
         else:
-            _body(
-                taps_devs[0], pos_devs[0], prm_devs[0],
-                taps_devs[1] if self.tp_size == 2 else taps_devs[0],
-                pos_devs[1] if self.tp_size == 2 else pos_devs[0],
-                prm_devs[1] if self.tp_size == 2 else prm_devs[0],
-            )
+            taps_devs = [Tensor(np.ascontiguousarray(flat[:, r * self.fc_in_local : (r + 1) * self.fc_in_local], dtype=np.float32), dtype=dtypes.float32, device=dev) for r, dev in enumerate(self.devices)]
+            pos_devs = [Tensor(pos_np, dtype=dtypes.int32, device=dev) for dev in self.devices]
+            prm_devs = [Tensor(prm_np, dtype=dtypes.int32, device=dev) for dev in self.devices]
+            Tensor.realize(*(taps_devs + pos_devs + prm_devs))
+            _body_tensors(taps_devs, pos_devs, prm_devs)
 
     def _update_context_gpu(self, slot: _GPUDFlash2SeqSlot, taps: np.ndarray, start_pos: int) -> None:
         t0 = time.perf_counter()
@@ -869,20 +916,15 @@ class GPUShardedDFlash2Drafter(BaseDrafter):
         blk_pos_np = np.arange(anchor_pos, anchor_pos + B, dtype=np.int32)
         attn_prm_np = np.array([anchor_pos, slot.epoch], dtype=np.int32)
 
-        tok_devs = [_upload_i32(dev, blk_toks_np) for dev in self.devices]
-        pos_devs = [_upload_i32(dev, blk_pos_np) for dev in self.devices]
-        ap_devs = [_upload_i32(dev, attn_prm_np) for dev in self.devices]
-
-        def _propose_body(tk0, p0, ap0, tk1, p1, ap1):
-            tks = [tk0, tk1]
-            pss = [p0, p1]
-            aps = [ap0, ap1]
+        def _propose_body_tensors(tks: List[Tensor], pss: List[Tensor], aps: List[Tensor], out_tv: Optional[List[_HostPinnedArray]] = None, out_ti: Optional[List[_HostPinnedArray]] = None):
             top_vs: List[Tensor] = []
             top_is: List[Tensor] = []
             hp_r0: Optional[Tensor] = None
             tags_next: List[Tensor] = []
 
+            layer_o: List[List[Tensor]] = [[], []]
             layer_h: List[List[Tensor]] = [[], []]
+            emb_h: List[Tensor] = []
             h_cur: List[Tensor] = []
             tag_bufs: List[Tensor] = []
             for r in range(self.tp_size):
@@ -908,6 +950,7 @@ class GPUShardedDFlash2Drafter(BaseDrafter):
                     ),
                 )[0].reshape(B, H)
                 h = gtt_allreduce_bf16(emb_local, mbox_dr, tag_buf, B, H, call_id=101) if self.tp_size == 2 else emb_local
+                emb_h.append(h)
                 h_cur.append(h)
 
             for l in range(self.df_cfg.layers):
@@ -918,7 +961,6 @@ class GPUShardedDFlash2Drafter(BaseDrafter):
                     mbox_dr = self.gtt_cluster.va_table("drafter_bf16", r)
                     h = h_cur[r]
 
-                    # Attention block
                     xn = _call_rmsnorm(h, lw["in_ln"], B, H, self.df_cfg.eps)
                     xq, xd = _call_quant_planar(xn, B, H)
                     dyn_a = dflash2_q4_gemv_t8(lw["attn_conv_proj"][0], lw["attn_conv_proj"][1], xq, xd, cp["d_conv640_t8"], n_out=4 * self.df_cfg.conv_groups, n_in=H, ncols=B)
@@ -938,9 +980,9 @@ class GPUShardedDFlash2Drafter(BaseDrafter):
                     aq, ad = _call_quant_planar(ao.reshape(B, self.n_heads_local * 128), B, self.n_heads_local * 128)
                     o_part = dflash2_q4_gemv_t8(lw["o_proj"][0], lw["o_proj"][1], aq, ad, cp["d_o_t8"], n_out=H, n_in=self.n_heads_local * 128, ncols=B)
                     o_full = gtt_allreduce_bf16(o_part, mbox_dr, tag_bufs[r], B, H, call_id=102 + 2 * l) if self.tp_size == 2 else o_part
+                    layer_o[r].append(o_full)
                     h = dflash2_dyn_conv(o_full, dyn_a, lw["attn_base_fin"], h, cp["conv_fin"], hidden=H, group=self.df_cfg.conv_group, rows=B)
 
-                    # MLP block
                     xn = _call_rmsnorm(h, lw["pa_ln"], B, H, self.df_cfg.eps)
                     xq, xd = _call_quant_planar(xn, B, H)
                     dyn_m = dflash2_q4_gemv_t8(lw["mlp_conv_proj"][0], lw["mlp_conv_proj"][1], xq, xd, cp["d_conv640_t8"], n_out=4 * self.df_cfg.conv_groups, n_in=H, ncols=B)
@@ -977,12 +1019,17 @@ class GPUShardedDFlash2Drafter(BaseDrafter):
                     hp_r0 = dflash2_q4_gemv_t8(w["sel_proj"][0], w["sel_proj"][1], fq, fd, cp["d_sel_t7"], n_out=self.df_cfg.rank, n_in=H, ncols=nd)
                 tags_next.append(tag_bufs[r])
 
-            flat_out: List[Tensor] = []
+            flat_out: List[Tensor] = list(emb_h)
             for l in range(self.df_cfg.layers):
+                for r in range(self.tp_size):
+                    flat_out.append(layer_o[r][l])
                 for r in range(self.tp_size):
                     flat_out.append(layer_h[r][l])
             for r in range(self.tp_size):
                 flat_out.extend([top_vs[r], top_is[r], tags_next[r]])
+                if out_tv is not None and out_ti is not None:
+                    flat_out.append(out_tv[r].tensor.assign(top_vs[r].reshape(out_tv[r].shape)))
+                    flat_out.append(out_ti[r].tensor.assign(top_is[r].reshape(out_ti[r].shape)))
             assert hp_r0 is not None
             flat_out.append(hp_r0)
             Tensor.realize(*flat_out)
@@ -990,30 +1037,46 @@ class GPUShardedDFlash2Drafter(BaseDrafter):
 
         if self.use_jit:
             if slot.slot_idx not in self._jit_propose:
-                self._jit_propose[slot.slot_idx] = TinyJit(_propose_body)
-            top_vs, top_is, hp_r0 = self._jit_propose[slot.slot_idx](
-                tok_devs[0], pos_devs[0], ap_devs[0],
-                tok_devs[1] if self.tp_size == 2 else tok_devs[0],
-                pos_devs[1] if self.tp_size == 2 else pos_devs[0],
-                ap_devs[1] if self.tp_size == 2 else ap_devs[0],
-            )
+                hp_tk = [_HostPinnedArray(dev, (B,), dtypes.int32, np.int32) for dev in self.devices]
+                hp_ps = [_HostPinnedArray(dev, (B,), dtypes.int32, np.int32) for dev in self.devices]
+                hp_ap = [_HostPinnedArray(dev, (2,), dtypes.int32, np.int32) for dev in self.devices]
+                hp_tv = [_HostPinnedArray(dev, (nd, 16), dtypes.float32, np.float32) for dev in self.devices]
+                hp_ti = [_HostPinnedArray(dev, (nd, 16), dtypes.int32, np.int32) for dev in self.devices]
+                self._prop_io[slot.slot_idx] = {"tk": hp_tk, "ps": hp_ps, "ap": hp_ap, "tv": hp_tv, "ti": hp_ti, "_all": hp_tk + hp_ps + hp_ap + hp_tv + hp_ti}
+                @TinyJit
+                def _prop_jit():
+                    return _propose_body_tensors([x.tensor for x in hp_tk], [x.tensor for x in hp_ps], [x.tensor for x in hp_ap], hp_tv, hp_ti)
+                self._jit_propose[slot.slot_idx] = _prop_jit
+            pio = self._prop_io[slot.slot_idx]
+            for r in range(self.tp_size):
+                pio["tk"][r].write(blk_toks_np)
+                pio["ps"][r].write(blk_pos_np)
+                pio["ap"][r].write(attn_prm_np)
+            _, _, hp_r0 = self._jit_propose[slot.slot_idx]()
+            for dev in self.devices:
+                Device[dev].synchronize()
+            v0 = pio["tv"][0].view
+            i0 = pio["ti"][0].view
+            if self.tp_size == 2:
+                v1 = pio["tv"][1].view
+                i1 = pio["ti"][1].view
         else:
-            top_vs, top_is, hp_r0 = _propose_body(
-                tok_devs[0], pos_devs[0], ap_devs[0],
-                tok_devs[1] if self.tp_size == 2 else tok_devs[0],
-                pos_devs[1] if self.tp_size == 2 else pos_devs[0],
-                ap_devs[1] if self.tp_size == 2 else ap_devs[0],
-            )
+            tok_devs = [Tensor(blk_toks_np, dtype=dtypes.int32, device=dev) for dev in self.devices]
+            pos_devs = [Tensor(blk_pos_np, dtype=dtypes.int32, device=dev) for dev in self.devices]
+            ap_devs = [Tensor(attn_prm_np, dtype=dtypes.int32, device=dev) for dev in self.devices]
+            Tensor.realize(*(tok_devs + pos_devs + ap_devs))
+            top_vs, top_is, hp_r0 = _propose_body_tensors(tok_devs, pos_devs, ap_devs)
+            v0 = top_vs[0].numpy()
+            i0 = top_is[0].numpy()
+            if self.tp_size == 2:
+                v1 = top_vs[1].numpy()
+                i1 = top_is[1].numpy()
 
         err_mask = self.gtt_cluster.read_watchdog_error()
         if err_mask != 0:
             raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} inside GPUShardedDFlash2Drafter.propose")
 
-        v0 = top_vs[0].numpy()
-        i0 = top_is[0].numpy()
         if self.tp_size == 2:
-            v1 = top_vs[1].numpy()
-            i1 = top_is[1].numpy()
             mv = np.concatenate([v0, v1], axis=1)
             mi = np.concatenate([i0, i1], axis=1)
             unary = np.empty((nd, 16), dtype=np.float32)
@@ -1023,23 +1086,50 @@ class GPUShardedDFlash2Drafter(BaseDrafter):
                 unary[row] = mv[row, order]
                 toptok[row] = mi[row, order]
         else:
-            unary, toptok = v0, i0
+            unary, toptok = v0.copy(), i0.copy()
 
         dev0 = self.devices[0]
-        out_tok_t, out_prob_t = dflash2_bilinear_walk(
-            hp_r0,
-            _upload_f32(dev0, unary),
-            _upload_i32(dev0, toptok),
-            self._pred_cb,
-            self._succ_cb,
-            _upload_i32(dev0, np.array([int(anchor_token)], dtype=np.int32)),
-            n_drafts=nd,
-            top_k=16,
-            rank=self.df_cfg.rank,
-        )
-        Tensor.realize(out_tok_t, out_prob_t)
-        draft_toks = [int(t) for t in out_tok_t.numpy()[: self.max_draft_tokens]]
-        draft_probs = [float(p) for p in out_prob_t.numpy()[: self.max_draft_tokens]]
+        anchor_np = np.array([int(anchor_token)], dtype=np.int32)
+        if self.use_jit:
+            if slot.slot_idx not in self._jit_bilinear:
+                hp_u = _HostPinnedArray(dev0, (nd, 16), dtypes.float32, np.float32)
+                hp_tt = _HostPinnedArray(dev0, (nd, 16), dtypes.int32, np.int32)
+                hp_a = _HostPinnedArray(dev0, (1,), dtypes.int32, np.int32)
+                hp_ot = _HostPinnedArray(dev0, (nd,), dtypes.int32, np.int32)
+                hp_op = _HostPinnedArray(dev0, (nd,), dtypes.float32, np.float32)
+                self._bilin_io[slot.slot_idx] = {"u": hp_u, "tt": hp_tt, "a": hp_a, "ot": hp_ot, "op": hp_op, "_all": [hp_u, hp_tt, hp_a, hp_ot, hp_op]}
+                hp_ref = hp_r0
+                @TinyJit
+                def _bilin_jit():
+                    ot, op = dflash2_bilinear_walk(
+                        hp_ref, hp_u.tensor, hp_tt.tensor, self._pred_cb, self._succ_cb, hp_a.tensor,
+                        n_drafts=nd, top_k=16, rank=self.df_cfg.rank,
+                    )
+                    ot_a = hp_ot.tensor.assign(ot.reshape(hp_ot.shape))
+                    op_a = hp_op.tensor.assign(op.reshape(hp_op.shape))
+                    Tensor.realize(ot, op, ot_a, op_a)
+                    return ot_a
+                self._jit_bilinear[slot.slot_idx] = _bilin_jit
+            bio = self._bilin_io[slot.slot_idx]
+            bio["u"].write(unary)
+            bio["tt"].write(toptok)
+            bio["a"].write(anchor_np)
+            self._jit_bilinear[slot.slot_idx]()
+            Device[dev0].synchronize()
+            draft_toks = [int(t) for t in bio["ot"].view[: self.max_draft_tokens]]
+            draft_probs = [float(p) for p in bio["op"].view[: self.max_draft_tokens]]
+        else:
+            unary_t = Tensor(np.ascontiguousarray(unary, dtype=np.float32), dtype=dtypes.float32, device=dev0)
+            toptok_t = Tensor(np.ascontiguousarray(toptok, dtype=np.int32), dtype=dtypes.int32, device=dev0)
+            anchor_t = Tensor(anchor_np, dtype=dtypes.int32, device=dev0)
+            Tensor.realize(unary_t, toptok_t, anchor_t)
+            out_tok_t, out_prob_t = dflash2_bilinear_walk(
+                hp_r0, unary_t, toptok_t, self._pred_cb, self._succ_cb, anchor_t,
+                n_drafts=nd, top_k=16, rank=self.df_cfg.rank,
+            )
+            Tensor.realize(out_tok_t, out_prob_t)
+            draft_toks = [int(t) for t in out_tok_t.numpy()[: self.max_draft_tokens]]
+            draft_probs = [float(p) for p in out_prob_t.numpy()[: self.max_draft_tokens]]
 
         self._calls += 1
         self._tokens_proposed += len(draft_toks)
@@ -1070,6 +1160,12 @@ class GPUShardedDFlash2Drafter(BaseDrafter):
     def close(self) -> None:
         self._jit_propose.clear()
         self._jit_ctx8.clear()
+        self._jit_bilinear.clear()
+        for io_m in (self._ctx_io, self._prop_io, self._bilin_io):
+            for entry in io_m.values():
+                for obj in entry.get("_all", []):
+                    obj.deallocate()
+            io_m.clear()
         for b in self._pinned_bufs:
             try:
                 b.deallocate()
@@ -1608,6 +1704,8 @@ class GPUShardedMTPDrafter(BaseDrafter):
         self._next_slot_idx = 0
         self._jit_step: Dict[int, Any] = {}
         self._jit_kv8: Dict[int, Any] = {}
+        self._step_io: Dict[int, Dict[str, Any]] = {}
+        self._kv_io: Dict[int, Dict[str, Any]] = {}
 
         # Telemetry
         self._calls: int = 0
@@ -1847,7 +1945,7 @@ class GPUShardedMTPDrafter(BaseDrafter):
         )
         kr_upd = kv_outs[0].reshape(self.ring_slots, g.head_dim)
         vr_upd = kv_outs[1].reshape(self.ring_slots, g.head_dim)
-        return R, xq_attn, inj_attn, kr_upd, vr_upd, tag_buf
+        return R, xq_attn, inj_attn, kr_upd, vr_upd, tag_buf, emb
 
     def _kv_only_chunk8(self, slot: _GPUMTPSeqSlot, R_bf16: np.ndarray, toks: np.ndarray, positions: np.ndarray) -> None:
         n_valid = int(len(toks))
@@ -1862,41 +1960,46 @@ class GPUShardedMTPDrafter(BaseDrafter):
             Rp, tp, pp = R_f32, np.asarray(toks, dtype=np.int32), np.asarray(positions, dtype=np.int32)
         nv_np = np.array([n_valid], dtype=np.int32)
 
-        R_devs = [_upload_f32(dev, Rp) for dev in self.devices]
-        t_devs = [_upload_i32(dev, tp) for dev in self.devices]
-        p_devs = [_upload_i32(dev, pp) for dev in self.devices]
-        n_devs = [_upload_i32(dev, nv_np) for dev in self.devices]
-
-        def _body(R0, t0, p0, n0, R1, t1, p1, n1):
-            Rs, ts, ps, ns = [R0, R1], [t0, t1], [p0, p1], [n0, n1]
-            flat: List[Tensor] = []
+        def _body_tensors(Rs: List[Tensor], ts: List[Tensor], ps: List[Tensor], ns: List[Tensor]) -> Tensor:
+            embs: List[Tensor] = []
+            tail: List[Tensor] = []
             k_res = []
             for r in range(self.tp_size):
                 tb = self.gtt_cluster.bump_tag_uop(r)
-                _, _, _, kr, vr, tb = self._front_on_rank(r, slot, Rs[r], ts[r], ps[r], ns[r], tb, 8)
-                flat.extend([kr, vr, tb])
+                _, _, _, kr, vr, tb, emb_r = self._front_on_rank(r, slot, Rs[r], ts[r], ps[r], ns[r], tb, 8)
+                embs.append(emb_r)
+                tail.extend([kr, vr, tb])
                 k_res.append(kr)
-            Tensor.realize(*flat)
+            Tensor.realize(*(embs + tail))
             return k_res[0]
 
         if self.use_jit:
             if slot.slot_idx not in self._jit_kv8:
-                self._jit_kv8[slot.slot_idx] = TinyJit(_body)
-            self._jit_kv8[slot.slot_idx](
-                R_devs[0], t_devs[0], p_devs[0], n_devs[0],
-                R_devs[1] if self.tp_size == 2 else R_devs[0],
-                t_devs[1] if self.tp_size == 2 else t_devs[0],
-                p_devs[1] if self.tp_size == 2 else p_devs[0],
-                n_devs[1] if self.tp_size == 2 else n_devs[0],
-            )
+                hp_R = [_HostPinnedArray(dev, (8, g.hc, g.n_embd), dtypes.float32, np.float32) for dev in self.devices]
+                hp_t = [_HostPinnedArray(dev, (8,), dtypes.int32, np.int32) for dev in self.devices]
+                hp_p = [_HostPinnedArray(dev, (8,), dtypes.int32, np.int32) for dev in self.devices]
+                hp_n = [_HostPinnedArray(dev, (1,), dtypes.int32, np.int32) for dev in self.devices]
+                self._kv_io[slot.slot_idx] = {"R": hp_R, "t": hp_t, "p": hp_p, "n": hp_n, "_all": hp_R + hp_t + hp_p + hp_n}
+                @TinyJit
+                def _kv_jit():
+                    return _body_tensors([x.tensor for x in hp_R], [x.tensor for x in hp_t], [x.tensor for x in hp_p], [x.tensor for x in hp_n])
+                self._jit_kv8[slot.slot_idx] = _kv_jit
+            kio = self._kv_io[slot.slot_idx]
+            for r in range(self.tp_size):
+                kio["R"][r].write(Rp)
+                kio["t"][r].write(tp)
+                kio["p"][r].write(pp)
+                kio["n"][r].write(nv_np)
+            self._jit_kv8[slot.slot_idx]()
+            for dev in self.devices:
+                Device[dev].synchronize()
         else:
-            _body(
-                R_devs[0], t_devs[0], p_devs[0], n_devs[0],
-                R_devs[1] if self.tp_size == 2 else R_devs[0],
-                t_devs[1] if self.tp_size == 2 else t_devs[0],
-                p_devs[1] if self.tp_size == 2 else p_devs[0],
-                n_devs[1] if self.tp_size == 2 else n_devs[0],
-            )
+            R_devs = [Tensor(Rp, dtype=dtypes.float32, device=dev) for dev in self.devices]
+            t_devs = [Tensor(tp, dtype=dtypes.int32, device=dev) for dev in self.devices]
+            p_devs = [Tensor(pp, dtype=dtypes.int32, device=dev) for dev in self.devices]
+            n_devs = [Tensor(nv_np, dtype=dtypes.int32, device=dev) for dev in self.devices]
+            Tensor.realize(*(R_devs + t_devs + p_devs + n_devs))
+            _body_tensors(R_devs, t_devs, p_devs, n_devs)
 
     def _kv_only_batch(self, slot: _GPUMTPSeqSlot, R_bf16: np.ndarray, toks: Sequence[int], start_pos: int) -> None:
         t0 = time.perf_counter()
@@ -1926,17 +2029,12 @@ class GPUShardedMTPDrafter(BaseDrafter):
         pos_np = np.array([int(cell_pos)], dtype=np.int32)
         nv_np = np.array([1], dtype=np.int32)
 
-        R_devs = [_upload_f32(dev, R_in_np) for dev in self.devices]
-        t_devs = [_upload_i32(dev, tok_np) for dev in self.devices]
-        p_devs = [_upload_i32(dev, pos_np) for dev in self.devices]
-        n_devs = [_upload_i32(dev, nv_np) for dev in self.devices]
-
-        def _step_body(R0, t0, p0, n0, R1, t1, p1, n1):
-            Rs, ts, ps, ns = [R0, R1], [t0, t1], [p0, p1], [n0, n1]
+        def _step_body_tensors(Rs: List[Tensor], ts: List[Tensor], ps: List[Tensor], ns: List[Tensor], out_st: Optional[List[_HostPinnedArray]] = None, out_bi: Optional[List[_HostPinnedArray]] = None, out_rn: Optional[_HostPinnedArray] = None):
             R_next_ranks: List[Tensor] = []
             stats_ranks: List[Tensor] = []
             best_ranks: List[Tensor] = []
             tags_next: List[Tensor] = []
+            emb_list: List[Tensor] = []
             kr_list: List[Tensor] = []
             vr_list: List[Tensor] = []
             bo_list: List[Tensor] = []
@@ -1949,7 +2047,8 @@ class GPUShardedMTPDrafter(BaseDrafter):
                 mbox_dr = self.gtt_cluster.va_table("drafter_bf16", r)
                 tb = self.gtt_cluster.bump_tag_uop(r)
 
-                R, xq_attn, inj_attn, kr_upd, vr_upd, tb = self._front_on_rank(r, slot, Rs[r], ts[r], ps[r], ns[r], tb, 1)
+                R, xq_attn, inj_attn, kr_upd, vr_upd, tb, emb_r = self._front_on_rank(r, slot, Rs[r], ts[r], ps[r], ns[r], tb, 1)
+                emb_list.append(emb_r)
                 kr_list.append(kr_upd)
                 vr_list.append(vr_upd)
 
@@ -2032,58 +2131,93 @@ class GPUShardedMTPDrafter(BaseDrafter):
                 best_ranks.append(al_outs[1])
                 tags_next.append(tb)
 
-            flat: List[Tensor] = []
+            flat: List[Tensor] = list(emb_list)
             for r in range(self.tp_size):
                 flat.extend([kr_list[r], vr_list[r], bo_list[r]])
             for r in range(self.tp_size):
                 flat.append(ymoe_list[r])
             for r in range(self.tp_size):
                 flat.extend([R_next_ranks[r], stats_ranks[r], best_ranks[r], tags_next[r]])
+                if out_st is not None and out_bi is not None:
+                    flat.append(out_st[r].tensor.assign(stats_ranks[r].reshape(out_st[r].shape)))
+                    flat.append(out_bi[r].tensor.assign(best_ranks[r].reshape(out_bi[r].shape)))
+            if out_rn is not None:
+                flat.append(out_rn.tensor.assign(R_next_ranks[0].reshape(out_rn.shape)))
             Tensor.realize(*flat)
             return R_next_ranks[0], stats_ranks, best_ranks
 
         if self.use_jit:
             if slot.slot_idx not in self._jit_step:
-                self._jit_step[slot.slot_idx] = TinyJit(_step_body)
-            R_next0, stats_ranks, best_ranks = self._jit_step[slot.slot_idx](
-                R_devs[0], t_devs[0], p_devs[0], n_devs[0],
-                R_devs[1] if self.tp_size == 2 else R_devs[0],
-                t_devs[1] if self.tp_size == 2 else t_devs[0],
-                p_devs[1] if self.tp_size == 2 else p_devs[0],
-                n_devs[1] if self.tp_size == 2 else n_devs[0],
-            )
-        else:
-            R_next0, stats_ranks, best_ranks = _step_body(
-                R_devs[0], t_devs[0], p_devs[0], n_devs[0],
-                R_devs[1] if self.tp_size == 2 else R_devs[0],
-                t_devs[1] if self.tp_size == 2 else t_devs[0],
-                p_devs[1] if self.tp_size == 2 else p_devs[0],
-                n_devs[1] if self.tp_size == 2 else n_devs[0],
-            )
-
-        err_mask = self.gtt_cluster.read_watchdog_error()
-        if err_mask != 0:
-            raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} inside GPUShardedMTPDrafter._full_step_t1")
-
-        s0 = stats_ranks[0].numpy()
-        b0 = int(best_ranks[0].numpy()[0])
-        m0, se0 = float(s0[0]), float(s0[1])
-        if self.tp_size == 2:
-            s1 = stats_ranks[1].numpy()
-            b1 = int(best_ranks[1].numpy()[0])
-            m1, se1 = float(s1[0]), float(s1[1])
-            if m1 > m0 or (m1 == m0 and b1 < b0):
-                best_tok, best_v = b1, m1
+                hp_R = [_HostPinnedArray(dev, (1, hc, H), dtypes.float32, np.float32) for dev in self.devices]
+                hp_t = [_HostPinnedArray(dev, (1,), dtypes.int32, np.int32) for dev in self.devices]
+                hp_p = [_HostPinnedArray(dev, (1,), dtypes.int32, np.int32) for dev in self.devices]
+                hp_n = [_HostPinnedArray(dev, (1,), dtypes.int32, np.int32) for dev in self.devices]
+                hp_st = [_HostPinnedArray(dev, (2,), dtypes.float32, np.float32) for dev in self.devices]
+                hp_bi = [_HostPinnedArray(dev, (1,), dtypes.int32, np.int32) for dev in self.devices]
+                hp_rn = _HostPinnedArray(self.devices[0], (hc, H), dtypes.float32, np.float32)
+                self._step_io[slot.slot_idx] = {"R": hp_R, "t": hp_t, "p": hp_p, "n": hp_n, "st": hp_st, "bi": hp_bi, "rn": hp_rn, "_all": hp_R + hp_t + hp_p + hp_n + hp_st + hp_bi + [hp_rn]}
+                @TinyJit
+                def _st_jit():
+                    return _step_body_tensors([x.tensor for x in hp_R], [x.tensor for x in hp_t], [x.tensor for x in hp_p], [x.tensor for x in hp_n], hp_st, hp_bi, hp_rn)
+                self._jit_step[slot.slot_idx] = _st_jit
+            sio = self._step_io[slot.slot_idx]
+            for r in range(self.tp_size):
+                sio["R"][r].write(R_in_np)
+                sio["t"][r].write(tok_np)
+                sio["p"][r].write(pos_np)
+                sio["n"][r].write(nv_np)
+            self._jit_step[slot.slot_idx]()
+            for dev in self.devices:
+                Device[dev].synchronize()
+            err_mask = self.gtt_cluster.read_watchdog_error()
+            if err_mask != 0:
+                raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} inside GPUShardedMTPDrafter._full_step_t1")
+            s0 = sio["st"][0].view
+            b0 = int(sio["bi"][0].view[0])
+            m0, se0 = float(s0[0]), float(s0[1])
+            if self.tp_size == 2:
+                s1 = sio["st"][1].view
+                b1 = int(sio["bi"][1].view[0])
+                m1, se1 = float(s1[0]), float(s1[1])
+                if m1 > m0 or (m1 == m0 and b1 < b0):
+                    best_tok, best_v = b1, m1
+                else:
+                    best_tok, best_v = b0, m0
+                mg = max(m0, m1)
+                denom = se0 * math.exp(m0 - mg) + se1 * math.exp(m1 - mg)
+                top1_prob = math.exp(best_v - mg) / max(denom, 1e-30)
             else:
                 best_tok, best_v = b0, m0
-            mg = max(m0, m1)
-            denom = se0 * math.exp(m0 - mg) + se1 * math.exp(m1 - mg)
-            top1_prob = math.exp(best_v - mg) / max(denom, 1e-30)
+                top1_prob = 1.0 / max(se0, 1e-30)
+            return sio["rn"].read_copy(), best_tok, float(top1_prob)
         else:
-            best_tok, best_v = b0, m0
-            top1_prob = 1.0 / max(se0, 1e-30)
-
-        return R_next0.numpy().reshape(hc, H), best_tok, float(top1_prob)
+            R_devs = [Tensor(R_in_np, dtype=dtypes.float32, device=dev) for dev in self.devices]
+            t_devs = [Tensor(tok_np, dtype=dtypes.int32, device=dev) for dev in self.devices]
+            p_devs = [Tensor(pos_np, dtype=dtypes.int32, device=dev) for dev in self.devices]
+            n_devs = [Tensor(nv_np, dtype=dtypes.int32, device=dev) for dev in self.devices]
+            Tensor.realize(*(R_devs + t_devs + p_devs + n_devs))
+            R_next0, stats_ranks, best_ranks = _step_body_tensors(R_devs, t_devs, p_devs, n_devs)
+            err_mask = self.gtt_cluster.read_watchdog_error()
+            if err_mask != 0:
+                raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} inside GPUShardedMTPDrafter._full_step_t1")
+            s0 = stats_ranks[0].numpy()
+            b0 = int(best_ranks[0].numpy()[0])
+            m0, se0 = float(s0[0]), float(s0[1])
+            if self.tp_size == 2:
+                s1 = stats_ranks[1].numpy()
+                b1 = int(best_ranks[1].numpy()[0])
+                m1, se1 = float(s1[0]), float(s1[1])
+                if m1 > m0 or (m1 == m0 and b1 < b0):
+                    best_tok, best_v = b1, m1
+                else:
+                    best_tok, best_v = b0, m0
+                mg = max(m0, m1)
+                denom = se0 * math.exp(m0 - mg) + se1 * math.exp(m1 - mg)
+                top1_prob = math.exp(best_v - mg) / max(denom, 1e-30)
+            else:
+                best_tok, best_v = b0, m0
+                top1_prob = 1.0 / max(se0, 1e-30)
+            return R_next0.numpy().reshape(hc, H), best_tok, float(top1_prob)
 
     def on_prefill_taps(
         self,
@@ -2093,7 +2227,7 @@ class GPUShardedMTPDrafter(BaseDrafter):
         start_pos: int,
     ) -> None:
         slot = self._get_or_create_slot(seq_id)
-        R_bf16 = getattr(self.engine, "_last_R_final_bf16", None)
+        R_bf16 = getattr(self.engine, "_last_R_final_bf16_by_seq", {}).get(seq_id, getattr(self.engine, "_last_R_final_bf16", None))
         if R_bf16 is None or len(tokens) == 0:
             return
         R_arr = np.asarray(R_bf16, dtype=np.uint16).reshape(len(tokens), self.geom.hc, self.geom.n_embd)
@@ -2146,7 +2280,7 @@ class GPUShardedMTPDrafter(BaseDrafter):
     def commit(self, seq_id: int, outcome: VerifyOutcome, start_pos: int) -> None:
         self._tokens_accepted += int(outcome.n_drafts_accepted)
         slot = self._get_or_create_slot(seq_id)
-        R_bf16 = getattr(self.engine, "_last_R_final_bf16", None)
+        R_bf16 = getattr(self.engine, "_last_R_final_bf16_by_seq", {}).get(seq_id, getattr(self.engine, "_last_R_final_bf16", None))
         if R_bf16 is None:
             return
         n_rows = 1 + int(outcome.n_drafts_proposed)
@@ -2181,3 +2315,8 @@ class GPUShardedMTPDrafter(BaseDrafter):
     def close(self) -> None:
         self._jit_step.clear()
         self._jit_kv8.clear()
+        for io_m in (self._step_io, self._kv_io):
+            for entry in io_m.values():
+                for obj in entry.get("_all", []):
+                    obj.deallocate()
+            io_m.clear()

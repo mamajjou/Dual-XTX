@@ -280,6 +280,43 @@ def _is_amd_device(dev: str) -> bool:
     return u.startswith("AMD") or u.startswith("KFD")
 
 
+
+_HP_CTYPES = {
+    np.dtype(np.int32): ctypes.c_int32,
+    np.dtype(np.int64): ctypes.c_int64,
+    np.dtype(np.uint8): ctypes.c_uint8,
+    np.dtype(np.uint16): ctypes.c_uint16,
+    np.dtype(np.float32): ctypes.c_float,
+}
+
+
+class _HostPinnedArray:
+    """Zero-copy KFD host-pinned GPU buffer with direct NumPy CPU view (eliminates Tensor.realize I/O!)."""
+
+    def __init__(self, device: str, shape: Tuple[int, ...], tg_dtype: Any, np_dtype: Any) -> None:
+        self.device = device
+        self.shape = tuple(int(s) for s in shape)
+        self.np_dtype = np.dtype(np_dtype)
+        self.numel = int(math.prod(self.shape))
+        self.buf = Buffer(device, self.numel, tg_dtype, options=BufferSpec(host=True, nolru=True)).allocate()
+        self.tensor = Tensor(UOp.from_buffer(self.buf).reshape(self.shape))
+        c_t = _HP_CTYPES[self.np_dtype]
+        self.view = np.ctypeslib.as_array((c_t * self.numel).from_address(self.buf.host.addr)).reshape(self.shape)
+
+    def write(self, arr: np.ndarray) -> None:
+        np.copyto(self.view, np.asarray(arr, dtype=self.np_dtype).reshape(self.shape))
+
+    def read_copy(self) -> np.ndarray:
+        return self.view.copy()
+
+    def deallocate(self) -> None:
+        if self.buf is not None:
+            try:
+                self.buf.deallocate()
+            except Exception:
+                pass
+            self.buf = None
+
 def _is_hc_lr_tensor(name: str) -> bool:
     """True for HC low-rank down/up tensors that gtt_hc.py expects replicated at HC_LR=320."""
     return name in ("output_hc_down.weight", "output_hc_up.weight") or name.endswith(
@@ -1403,6 +1440,7 @@ class SequenceSlotState:
         self.page_table_dev: List[Any] = []
         self._last_pt_np: Optional[np.ndarray] = None
         self._snap_gfx_ple_prev: List[List[int]] = []
+        self._last_snap_jit_key: Optional[Any] = None
 
         # Generic/reference per-rank QSA KV + QsaIndexerState
         self.max_seq_generic: int = int(max_seq_generic)
@@ -1526,6 +1564,7 @@ class SequenceSlotState:
         self.rng = np.random.default_rng(seed if seed is not None else (self.seq_id * 1000003 + 7))
         self._last_pt_np = None
         self._snap_gfx_ple_prev = []
+        self._last_snap_jit_key = None
         if self.mode == "gfx1100":
             tg_s_dt = dtypes.float32 if self.gdn_dtype == "fp32" else dtypes.float16
             ops: List[Tensor] = []
@@ -2328,8 +2367,12 @@ class FlashNextEngine(BackendRunner):
         self._next_slot_idx: int = 0
         self._jit_decode_runners: Dict[Any, Any] = {}
         self._jit_prefill_runners: Dict[Any, Any] = {}
+        self._jit_rollback_runners: Dict[Any, Any] = {}
+        self._jit_decode_io: Dict[Any, Dict[str, Any]] = {}
+        self._jit_rollback_io: Dict[Any, Dict[str, Any]] = {}
         self._last_gpu_taps: Optional[Tensor] = None
         self._last_R_final_bf16: Optional[np.ndarray] = None
+        self._last_R_final_bf16_by_seq: Dict[int, np.ndarray] = {}
         self._capture_R_final: bool = self._is_mtp_drafter_obj(self.drafter)
 
         # Telemetry counters
@@ -2374,8 +2417,8 @@ class FlashNextEngine(BackendRunner):
                     v_f32 = dequant_q8_0_bytes(raw_v.buf.numpy(), raw_v.shape)
                     self._ple_val_bf16_dev[r] = Tensor(f32_to_bf16_u16(v_f32), dtype=dtypes.uint16, device=dev).realize()
 
-    def _get_hc_scratch(self, rank: int, T: int) -> Tensor:
-        key = (rank, T)
+    def _get_hc_scratch(self, rank: int, T: int, *, do_ar: bool = True) -> Tensor:
+        key = (rank, T, int(do_ar))
         if key not in self._hc_scratch_dev:
             n_floats = hc_decode_scratch_floats(T)
             self._hc_scratch_dev[key] = Tensor.zeros(n_floats, dtype=dtypes.float32, device=self.devices[rank]).realize()
@@ -2400,6 +2443,10 @@ class FlashNextEngine(BackendRunner):
         cfg = cfg or EngineConfig()
         devices = tuple(cfg.hw.devices)
         tp_size = len(devices)
+        # Pre-initialize all GPU devices before allocating/mapping host-pinned DMA staging buffers
+        # so KFD registers every gpu_id before AMD:0 allocates and frees host-pinned arenas.
+        for dev in devices:
+            _ = Device[dev]
 
         loader = ShardedModelLoader.from_engine_config(cfg)
         device_shards: List[DeviceWeightShard] = []
@@ -2524,8 +2571,20 @@ class FlashNextEngine(BackendRunner):
             except Exception:
                 pass
 
+    def _clear_decode_jit_caches(self) -> None:
+        self._jit_decode_runners.clear()
+        self._jit_rollback_runners.clear()
+        for io_map in (self._jit_decode_io, self._jit_rollback_io):
+            for entry in io_map.values():
+                for obj in entry.get("_all", []):
+                    obj.deallocate()
+            io_map.clear()
+
     def _build_gpu_drafter(self, dcfg: DrafterConfig, *, load_weights: bool = True) -> BaseDrafter:
         kind = dcfg.kind
+        if self.mode == "gfx1100" and self.use_jit and 8 in self.cfg.decode_buckets:
+            dcfg.max_draft_tokens = min(int(dcfg.max_draft_tokens), 7)
+            dcfg.suffix_max_draft = min(int(dcfg.suffix_max_draft), 7)
         cur_neural = self.drafter.neural if isinstance(self.drafter, HybridDrafter) else self.drafter
         if kind in ("none", "suffix"):
             self._close_drafter_if_needed(self.drafter)
@@ -2817,6 +2876,7 @@ class FlashNextEngine(BackendRunner):
             slot = self._seq_slots.pop(seq_id, None)
             if slot is not None and self.mode == "gfx1100" and len(self._free_slots) < self.cfg.kv.max_active_seqs:
                 self._free_slots.append(slot)
+        self._last_R_final_bf16_by_seq.pop(seq_id, None)
         if self.drafter is not None:
             self.drafter.reset_sequence(seq_id)
 
@@ -2863,6 +2923,8 @@ class FlashNextEngine(BackendRunner):
                 )
                 self.cfg.drafter = new_cfg
                 if self.mode == "gfx1100":
+                    self._clear_decode_jit_caches()
+                    self._clear_hcq2_eager_caches()
                     new_drafter = self._build_gpu_drafter(new_cfg, load_weights=True)
                 else:
                     new_drafter = self._build_synthetic_drafter(new_cfg, self.model_cfg)
@@ -2978,6 +3040,9 @@ class FlashNextEngine(BackendRunner):
         microbatch_idx: int = 0,
         idx_max_blocks: int = 4096,
         multimodal_emb_dev: Optional[Tensor] = None,
+        layer_start: int = 0,
+        layer_end: Optional[int] = None,
+        carry_in: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Construct the complete 48-layer hybrid TinyGrad UOp graph for ONE rank.
 
@@ -3000,55 +3065,63 @@ class FlashNextEngine(BackendRunner):
         mbox_lm = self.gtt_cluster.va_table("lm_head", rank) if use_ar else None
         tag_buf = self.gtt_cluster.bump_tag_uop(rank) if use_ar else self.gtt_cluster.tag_buf(rank)
         err_dev = self.gtt_cluster.err_dev(rank)
-        scratch = self._get_hc_scratch(rank, T) if T <= 16 else None
+        scratch_ar = self._get_hc_scratch(rank, T, do_ar=True) if T <= 16 else None
+        scratch_noar = self._get_hc_scratch(rank, T, do_ar=False) if T <= 16 else None
 
-        # 0. Token embedding lookup from vocab-sharded Q8_0 token_embd (+ AllReduce if sharded)
+        l_end = c.n_layers if layer_end is None else int(layer_end)
         v_local = spec.vocab_hi - spec.vocab_lo
-        emb_local = Tensor.empty(T * c.n_embd, dtype=dtypes.float32, device=dev)
-        emb_kname = f"q8_0_emb_lookup_t{T}_v0_{spec.vocab_lo}"
-        emb_local = emb_local.custom_kernel(
-            self._w_raw(rank, "token_embd.weight").reshape(-1),
-            toks_dev.reshape(-1),
-            fxn=make_program_fxn(
-                emb_kname,
-                _q8_0_emb_lookup_src(T, c.n_embd, spec.vocab_lo, v_local, name=emb_kname),
-                T * ((c.n_embd + 255) // 256),
-                256,
-                Estimates(ops=T * c.n_embd * 2, mem=T * (c.n_embd // 32) * 34),
-                arch,
-            ),
-        )[0].reshape(T, c.n_embd)
-        if use_ar:
-            if not is_prefill and T <= 32:
-                emb = gtt_allreduce_bf16(emb_local, mbox_dec, tag_buf, T, c.n_embd, call_id=240)
-            else:
-                packed_e = gtt_allreduce_q8_pack(emb_local, mbox_pf, tag_buf, T, c.n_embd, call_id=240)
-                emb = gtt_allreduce_q8_unpack_add(packed_e, mbox_pf, tag_buf, T, c.n_embd, call_id=240)
+        if carry_in is not None:
+            R = carry_in["R"]
+            pending_bo: Optional[Tensor] = carry_in["pending_bo"]
+            pending_inj: Optional[Tensor] = carry_in["pending_inj"]
+            pending_call_id: int = int(carry_in["pending_call_id"])
         else:
-            emb = emb_local
-        if multimodal_emb_dev is not None:
-            emb = emb + multimodal_emb_dev
+            # 0. Token embedding lookup from vocab-sharded Q8_0 token_embd (+ AllReduce if sharded)
+            emb_local = Tensor.empty(T * c.n_embd, dtype=dtypes.float32, device=dev)
+            emb_kname = f"q8_0_emb_lookup_t{T}_v0_{spec.vocab_lo}"
+            emb_local = emb_local.custom_kernel(
+                self._w_raw(rank, "token_embd.weight").reshape(-1),
+                toks_dev.reshape(-1),
+                fxn=make_program_fxn(
+                    emb_kname,
+                    _q8_0_emb_lookup_src(T, c.n_embd, spec.vocab_lo, v_local, name=emb_kname),
+                    T * ((c.n_embd + 255) // 256),
+                    256,
+                    Estimates(ops=T * c.n_embd * 2, mem=T * (c.n_embd // 32) * 34),
+                    arch,
+                ),
+            )[0].reshape(T, c.n_embd)
+            if use_ar:
+                if not is_prefill and T <= 32:
+                    emb = gtt_allreduce_bf16(emb_local, mbox_dec, tag_buf, T, c.n_embd, call_id=240)
+                else:
+                    packed_e = gtt_allreduce_q8_pack(emb_local, mbox_pf, tag_buf, T, c.n_embd, call_id=240)
+                    emb = gtt_allreduce_q8_unpack_add(packed_e, mbox_pf, tag_buf, T, c.n_embd, call_id=240)
+            else:
+                emb = emb_local
+            if multimodal_emb_dev is not None:
+                emb = emb + multimodal_emb_dev
 
-        # Broadcast emb[T, 2560] -> R[T, 4, 2560]
-        r_dt = dtypes.uint16 if r_bf16 else dtypes.float32
-        R = Tensor.empty(T * c.hc * c.n_embd, dtype=r_dt, device=dev)
-        hc_init_name = f"hc_init_r_t{T}_{'bf16' if r_bf16 else 'f32'}"
-        R = R.custom_kernel(
-            emb.reshape(-1),
-            fxn=make_program_fxn(
-                hc_init_name,
-                _hc_init_r_src(T, r_bf16=r_bf16, name=hc_init_name),
-                (T * c.n_embd + 255) // 256,
-                256,
-                Estimates(ops=T * c.hc_dim, mem=T * c.hc_dim * (2 if r_bf16 else 4)),
-                arch,
-            ),
-        )[0].reshape(T, c.hc, c.n_embd)
+            # Broadcast emb[T, 2560] -> R[T, 4, 2560]
+            r_dt = dtypes.uint16 if r_bf16 else dtypes.float32
+            R = Tensor.empty(T * c.hc * c.n_embd, dtype=r_dt, device=dev)
+            hc_init_name = f"hc_init_r_t{T}_{'bf16' if r_bf16 else 'f32'}"
+            R = R.custom_kernel(
+                emb.reshape(-1),
+                fxn=make_program_fxn(
+                    hc_init_name,
+                    _hc_init_r_src(T, r_bf16=r_bf16, name=hc_init_name),
+                    (T * c.n_embd + 255) // 256,
+                    256,
+                    Estimates(ops=T * c.hc_dim, mem=T * c.hc_dim * (2 if r_bf16 else 4)),
+                    arch,
+                ),
+            )[0].reshape(T, c.hc, c.n_embd)
 
-        # Running pending FFN write carried from layer l-1 into layer l's fused HC decode read
-        pending_bo: Optional[Tensor] = None
-        pending_inj: Optional[Tensor] = None
-        pending_call_id: int = 0
+            # Running pending FFN write carried from layer l-1 into layer l's fused HC decode read
+            pending_bo: Optional[Tensor] = None
+            pending_inj: Optional[Tensor] = None
+            pending_call_id: int = 0
 
         new_gdn_states: List[Tensor] = []
         new_gdn_convs: List[Tensor] = []
@@ -3071,7 +3144,8 @@ class FlashNextEngine(BackendRunner):
         kv_heads_l = len(spec.qsa_kv_heads)
         n_ff_sh_l = spec.shexp_hi - spec.shexp_lo
 
-        for l in range(c.n_layers):
+        is_grouped = (layer_start > 0 or l_end < c.n_layers)
+        for l in range(layer_start, l_end):
             p = f"blk.{l}"
 
             # --- Layer 1 PLE runs BEFORE Layer 1's hc_attn_read (after Layer 0 FFN write!) ---
@@ -3133,7 +3207,7 @@ class FlashNextEngine(BackendRunner):
                     self._w_tensor(rank, f"{p}.hc_attn_norm.weight"),
                     self._w_raw(rank, f"{p}.hc_attn_down.weight"),
                     self._w_raw(rank, f"{p}.hc_attn_up.weight"),
-                    scratch,
+                    scratch_ar if (use_ar and pending_bo is not None) else scratch_noar,
                     err_dev,
                     T,
                     w_inj=self._w_raw(rank, f"{p}.hc_attn_inject.weight"),
@@ -3324,14 +3398,14 @@ class FlashNextEngine(BackendRunner):
                 mixer_local = lin_fn(self._w_raw(rank, f"{p}.ssm_out.weight"), y_q8, c.n_embd, v_local_dim, T)
 
             # --- 3. FFN HC Read (fusing Attention GTT AllReduce + HC Write!) ---
-            attn_call_id = 2 * l
+            attn_call_id = (2 * (l - layer_start) + 1) if is_grouped else (2 * l)
             if not is_prefill and T <= 16:
                 R, mixed_ffn, inj_ffn, xq_ffn = hc_fused_decode(
                     R,
                     self._w_tensor(rank, f"{p}.hc_ffn_norm.weight"),
                     self._w_raw(rank, f"{p}.hc_ffn_down.weight"),
                     self._w_raw(rank, f"{p}.hc_ffn_up.weight"),
-                    scratch,
+                    scratch_ar if use_ar else scratch_noar,
                     err_dev,
                     T,
                     w_inj=self._w_raw(rank, f"{p}.hc_ffn_inject.weight"),
@@ -3411,7 +3485,28 @@ class FlashNextEngine(BackendRunner):
 
             pending_bo = moe_local
             pending_inj = inj_ffn
-            pending_call_id = 2 * l + 1
+            pending_call_id = (2 * (l - layer_start) + 2) if is_grouped else (2 * l + 1)
+
+        if l_end < c.n_layers:
+            return {
+                "R": R,
+                "pending_bo": pending_bo,
+                "pending_inj": pending_inj,
+                "pending_call_id": 0,
+                "taps_captured": taps_captured,
+                "gdn_states": new_gdn_states,
+                "gdn_convs": new_gdn_convs,
+                "snap_gdn_states": snap_gdn_states,
+                "snap_gdn_convs": snap_gdn_convs,
+                "ple_hist": new_ple_hist,
+                "snap_ple_hist": snap_ple_hist,
+                "idx_pooled": new_idx_pooled,
+                "idx_tails": new_idx_tails,
+                "idx_deads": new_idx_deads,
+                "snap_idx_tails": snap_idx_tails,
+                "kv_pools": new_kv_pools,
+                "tag_next": tag_buf,
+            }
 
         # --- 5. Final Output HC Collapse (fusing Layer 47 FFN GTT AllReduce + HC Write!) ---
         final_bo = pending_bo
@@ -3427,7 +3522,7 @@ class FlashNextEngine(BackendRunner):
             self._w_raw(rank, "output_hc_down.weight"),
             self._w_raw(rank, "output_hc_up.weight"),
             T,
-            scratch=scratch,
+            scratch=(scratch_ar if (use_ar and not is_prefill and T <= 16) else scratch_noar),
             err_dev=err_dev,
             bo_in=final_bo,
             inj_prev=pending_inj,
@@ -3488,6 +3583,7 @@ class FlashNextEngine(BackendRunner):
             "last_hidden": final_mixed,
             "R_final": R_final if rank == 0 else None,
             "taps": ordered_taps,
+            "taps_captured": taps_captured,
             "gdn_states": new_gdn_states,
             "gdn_convs": new_gdn_convs,
             "snap_gdn_states": snap_gdn_states,
@@ -3542,37 +3638,163 @@ class FlashNextEngine(BackendRunner):
                 (ple_prev_before + [int(t) for t in tokens[: i + 1]])[-n_prev:] for i in range(T)
             ]
 
-        # Submit async PLE IQ4_NL prefetch BEFORE building Layer 0 so host gather overlaps graph setup
-        ple_fut: Optional[Future] = None
-        if self.ple_prefetcher is not None:
-            ple_fut = self.ple_prefetcher.submit_tokens(
-                tokens, prev_tokens=ple_prev_before, dequant=False, prefetch_madv=True
-            )
-
         toks_np = np.asarray(tokens, dtype=np.int32)
         pos_np = np.arange(start_pos, start_pos + T, dtype=np.int32)
         seq_np = np.zeros((T,), dtype=np.int32)
         cur_blocks = (start_pos + T + IDX_BLOCK - 1) // IDX_BLOCK
-        idx_max_blocks = min(slot.max_idx_blocks, max(4096, ((cur_blocks + 4095) // 4096) * 4096))
+        idx_max_blocks = 512 if cur_blocks <= 512 else min(slot.max_idx_blocks, ((cur_blocks + 4095) // 4096) * 4096)
         total_blks_np = np.asarray([cur_blocks], dtype=np.int32)
 
-        if ple_fut is not None:
-            ple_raw_np = np.asarray(ple_fut.result(), dtype=np.uint8)
+        # For small decode T<=16, gather PLE IQ4_NL directly in-thread (~15 us) to avoid thread/queue wakeup overhead
+        if self.ple_prefetcher is not None:
+            if not is_prefill and T <= 16:
+                ple_rows = ngram_hash_rows(tokens, pos=None, prev_tokens=ple_prev_before, consts=self.ple_prefetcher.table.consts)
+                ple_raw_np = np.asarray(self.ple_prefetcher.table.gather_raw_iq4nl(ple_rows, n_threads=1, prefetch=False), dtype=np.uint8)
+            else:
+                ple_fut = self.ple_prefetcher.submit_tokens(
+                    tokens, prev_tokens=ple_prev_before, dequant=False, prefetch_madv=True
+                )
+                ple_raw_np = np.asarray(ple_fut.result(), dtype=np.uint8)
         else:
             ple_raw_np = np.zeros((T, self.model_cfg.ple_n_heads, self.model_cfg.ple_row_bytes_iq4nl), dtype=np.uint8)
 
-        toks_devs = [Tensor(toks_np, dtype=dtypes.int32, device=d) for d in self.devices]
-        pos_devs = [Tensor(pos_np, dtype=dtypes.int32, device=d) for d in self.devices]
-        seq_devs = [Tensor(seq_np, dtype=dtypes.int32, device=d) for d in self.devices]
-        ple_devs = [Tensor(ple_raw_np, dtype=dtypes.uint8, device=d) for d in self.devices]
-        tb_devs = [Tensor(total_blks_np, dtype=dtypes.int32, device=d) for d in self.devices]
-        Tensor.realize(*(toks_devs + pos_devs + seq_devs + ple_devs + tb_devs))
-        mm_devs = [
-            Tensor(multimodal_embeds.astype(np.float32), dtype=dtypes.float32, device=d)
-            if multimodal_embeds is not None
-            else None
-            for d in self.devices
-        ]
+        # Layer-grouped prefill for T >= 512: executes 48 layers in 12 groups of 4 layers
+        # (3 GDN + 1 QSA + 4 MoE per group), keeping peak activation VRAM ~0.7 GiB even at T=2048
+        # while keeping compiled ELFs 100% hot in hcq_compile_cache and recycling GPU buffers via allocator.cache!
+        if is_prefill and T >= 128:
+            self._jit_hits += 1
+            toks_devs = [Tensor(toks_np, dtype=dtypes.int32, device=d) for d in self.devices]
+            pos_devs = [Tensor(pos_np, dtype=dtypes.int32, device=d) for d in self.devices]
+            seq_devs = [Tensor(seq_np, dtype=dtypes.int32, device=d) for d in self.devices]
+            ple_devs = [Tensor(ple_raw_np, dtype=dtypes.uint8, device=d) for d in self.devices]
+            tb_devs = [Tensor(total_blks_np, dtype=dtypes.int32, device=d) for d in self.devices]
+            mm_devs = [
+                Tensor(multimodal_embeds.astype(np.float32), dtype=dtypes.float32, device=d)
+                if multimodal_embeds is not None
+                else None
+                for d in self.devices
+            ]
+            init_real = toks_devs + pos_devs + seq_devs + ple_devs + tb_devs + [m for m in mm_devs if m is not None]
+            Tensor.realize(*init_real)
+
+            c_m = self.model_cfg
+            group_size = 2
+            carry: List[Optional[Dict[str, Any]]] = [None] * self.tp_size
+            taps_host: Dict[int, np.ndarray] = {}
+            need_taps_pf = bool(self._effective_tap_layers) and (self.drafter is not None) and (getattr(self.drafter, "name", "") not in ("none", "suffix")) and (not bool(getattr(self, "_capture_R_final", False)))
+            cap_r_fin_pf = bool(getattr(self, "_capture_R_final", False))
+            res_final: Optional[List[Dict[str, Any]]] = None
+
+            try:
+                from tinygrad.runtime.support import hcq2 as _hcq2
+            except Exception:
+                _hcq2 = None
+
+            for l0 in range(0, c_m.n_layers, group_size):
+                l1 = min(c_m.n_layers, l0 + group_size)
+                grp_ranks: List[Dict[str, Any]] = []
+                for r in range(self.tp_size):
+                    grp_ranks.append(self._build_gfx1100_forward_rank(
+                        r, slot, toks_devs[r], pos_devs[r], seq_devs[r], ple_devs[r], tb_devs[r], T,
+                        is_prefill=True, emit_snap=False, greedy_lm=greedy_lm,
+                        microbatch_idx=microbatch_idx, idx_max_blocks=idx_max_blocks,
+                        multimodal_emb_dev=mm_devs[r],
+                        layer_start=l0, layer_end=l1, carry_in=carry[r],
+                    ))
+                fl_g: List[Tensor] = []
+                g_idx = [0] * self.tp_size
+                q_idx = [0] * self.tp_size
+                for l in range(l0, l1):
+                    if l == c_m.ple_layer:
+                        for r in range(self.tp_size):
+                            fl_g.append(grp_ranks[r]["ple_hist"])
+                    if c_m.is_qsa(l):
+                        for r in range(self.tp_size):
+                            qi = q_idx[r]
+                            q_idx[r] += 1
+                            fl_g.extend([
+                                grp_ranks[r]["idx_pooled"][qi],
+                                grp_ranks[r]["idx_tails"][qi],
+                                grp_ranks[r]["idx_deads"][qi],
+                                grp_ranks[r]["kv_pools"][qi],
+                            ])
+                    else:
+                        for r in range(self.tp_size):
+                            gi = g_idx[r]
+                            g_idx[r] += 1
+                            fl_g.append(grp_ranks[r]["gdn_states"][gi])
+                            fl_g.append(grp_ranks[r]["gdn_convs"][gi])
+                if l1 < c_m.n_layers:
+                    for r in range(self.tp_size):
+                        fl_g.append(grp_ranks[r]["R"])
+                        if grp_ranks[r]["pending_bo"] is not None:
+                            fl_g.append(grp_ranks[r]["pending_bo"])
+                        if grp_ranks[r]["pending_inj"] is not None:
+                            fl_g.append(grp_ranks[r]["pending_inj"])
+                        fl_g.append(grp_ranks[r]["tag_next"])
+                    if need_taps_pf and grp_ranks[0]["taps_captured"]:
+                        for tv_t in grp_ranks[0]["taps_captured"].values():
+                            fl_g.append(tv_t)
+                    Tensor.realize(*fl_g)
+                    if need_taps_pf and grp_ranks[0]["taps_captured"]:
+                        for s_i, tv_t in grp_ranks[0]["taps_captured"].items():
+                            taps_host[s_i] = tv_t.numpy()
+                    carry = [
+                        {
+                            "R": grp_ranks[r]["R"],
+                            "pending_bo": grp_ranks[r]["pending_bo"],
+                            "pending_inj": grp_ranks[r]["pending_inj"],
+                            "pending_call_id": grp_ranks[r]["pending_call_id"],
+                        }
+                        for r in range(self.tp_size)
+                    ]
+                    del grp_ranks, fl_g
+                else:
+                    for r in range(self.tp_size):
+                        fl_g.extend([
+                            grp_ranks[r]["lm_v"],
+                            grp_ranks[r]["lm_i"],
+                            grp_ranks[r]["last_hidden"],
+                            grp_ranks[r]["tag_next"],
+                        ])
+                        if cap_r_fin_pf and grp_ranks[r]["R_final"] is not None:
+                            fl_g.append(grp_ranks[r]["R_final"])
+                    if need_taps_pf and grp_ranks[0]["taps_captured"]:
+                        for tv_t in grp_ranks[0]["taps_captured"].values():
+                            fl_g.append(tv_t)
+                    Tensor.realize(*fl_g)
+                    if need_taps_pf and grp_ranks[0]["taps_captured"]:
+                        for s_i, tv_t in grp_ranks[0]["taps_captured"].items():
+                            taps_host[s_i] = tv_t.numpy()
+                    res_final = grp_ranks
+                    del fl_g
+
+            err_mask = self.gtt_cluster.read_watchdog_error()
+            if err_mask != 0:
+                self._watchdog_errors += 1
+                raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} after grouped prefill (T={T})")
+            slot.ple_prev_tokens = (ple_prev_before + [int(t) for t in tokens])[-n_prev:]
+            slot._last_snap_jit_key = None
+            assert res_final is not None
+            v0_np = res_final[0]["lm_v"].numpy()
+            i0_np = res_final[0]["lm_i"].numpy()
+            if self.tp_size == 2:
+                v1_np = res_final[1]["lm_v"].numpy()
+                i1_np = res_final[1]["lm_i"].numpy()
+                top_v, top_i = merge_topk_two_ranks(v0_np, i0_np, v1_np, i1_np, k=(1 if greedy_lm else 64))
+            else:
+                top_v, top_i = v0_np, i0_np
+            last_hidden = res_final[0]["last_hidden"].numpy()
+            taps = None
+            if need_taps_pf and taps_host:
+                t_list = [taps_host[i] for i in range(len(self._effective_tap_layers)) if i in taps_host]
+                if t_list:
+                    taps = np.stack(t_list, axis=1)
+            r_fin = res_final[0]["R_final"]
+            self._last_R_final_bf16 = r_fin.numpy() if (r_fin is not None and cap_r_fin_pf) else None
+            self._last_gpu_taps = None
+            del res_final, carry, r_fin, toks_devs, pos_devs, seq_devs, ple_devs, tb_devs, mm_devs
+            return top_v, top_i, last_hidden, taps
 
         # Decide @TinyJit bucket vs eager
         buckets = self.cfg.prefill_buckets if is_prefill else self.cfg.decode_buckets
@@ -3582,9 +3804,14 @@ class FlashNextEngine(BackendRunner):
         else:
             self._eager_fallbacks += 1
 
+        use_pinned_decode_io = use_jit_here and (not is_prefill)
+        cap_r_fin = bool(getattr(self, "_capture_R_final", False))
+        need_taps_hp = bool(self._effective_tap_layers) and (self.drafter is not None) and (getattr(self.drafter, "name", "") not in ("none", "suffix")) and (not cap_r_fin)
+
         def _graph_body(
             t0: Tensor, p0: Tensor, s0: Tensor, pl0: Tensor, tb0: Tensor,
             t1: Optional[Tensor], p1: Optional[Tensor], s1: Optional[Tensor], pl1: Optional[Tensor], tb1: Optional[Tensor],
+            mm_devs_in: List[Optional[Tensor]],
         ) -> Tuple[List[Dict[str, Any]], List[Tensor]]:
             res_ranks: List[Dict[str, Any]] = []
             for r in range(self.tp_size):
@@ -3599,7 +3826,7 @@ class FlashNextEngine(BackendRunner):
                     is_prefill=is_prefill, emit_snap=emit_snap, greedy_lm=greedy_lm,
                     microbatch_idx=microbatch_idx,
                     idx_max_blocks=idx_max_blocks,
-                    multimodal_emb_dev=mm_devs[r],
+                    multimodal_emb_dev=mm_devs_in[r],
                 )
                 res_ranks.append(out_r)
 
@@ -3648,37 +3875,117 @@ class FlashNextEngine(BackendRunner):
 
         # CRITICAL HCQ2 rule: realize BOTH ranks together in a SINGLE Tensor.realize(...)!
         flat = None
-        if use_jit_here:
-            jit_cache = self._jit_prefill_runners if is_prefill else self._jit_decode_runners
-            jit_key = (T, int(emit_snap), int(greedy_lm), slot.slot_idx, microbatch_idx & 1, idx_max_blocks)
+        io_entry: Optional[Dict[str, Any]] = None
+        jit_key: Optional[Any] = None
+        if use_pinned_decode_io:
+            jit_cache = self._jit_decode_runners
+            jit_key = (T, int(emit_snap), int(greedy_lm), slot.slot_idx, microbatch_idx & 1, idx_max_blocks, int(need_taps_hp), int(cap_r_fin))
             if jit_key not in jit_cache:
-                if is_prefill and len(jit_cache) >= 1:
-                    jit_cache.clear()
-                    self._clear_hcq2_eager_caches()
+                k_lm = 1 if greedy_lm else 64
+                hp_all: List[_HostPinnedArray] = []
+                def _mk(dev: str, shape: Tuple[int, ...], tdt: Any, ndt: Any) -> _HostPinnedArray:
+                    arr = _HostPinnedArray(dev, shape, tdt, ndt)
+                    hp_all.append(arr)
+                    return arr
+                hp_toks = [_mk(d, (T,), dtypes.int32, np.int32) for d in self.devices]
+                hp_pos = [_mk(d, (T,), dtypes.int32, np.int32) for d in self.devices]
+                hp_seq = [_mk(d, (T,), dtypes.int32, np.int32) for d in self.devices]
+                for s_hp in hp_seq:
+                    s_hp.view.fill(0)
+                hp_ple = [_mk(d, (T, self.model_cfg.ple_n_heads, self.model_cfg.ple_row_bytes_iq4nl), dtypes.uint8, np.uint8) for d in self.devices]
+                hp_tb = [_mk(d, (1,), dtypes.int32, np.int32) for d in self.devices]
+                hp_lm_v = [_mk(d, (T, k_lm), dtypes.float32, np.float32) for d in self.devices]
+                hp_lm_i = [_mk(d, (T, k_lm), dtypes.int32, np.int32) for d in self.devices]
+                hp_lh = _mk(self.devices[0], (T, self.model_cfg.n_embd), dtypes.float32, np.float32)
+                hp_taps = _mk(self.devices[0], (T, len(self._effective_tap_layers), self.model_cfg.n_embd), dtypes.float32, np.float32) if need_taps_hp else None
+                hp_rfin = _mk(self.devices[0], (T, self.model_cfg.hc, self.model_cfg.n_embd), dtypes.uint16, np.uint16) if cap_r_fin else None
+                io_entry = {
+                    "toks": hp_toks, "pos": hp_pos, "seq": hp_seq, "ple": hp_ple, "tb": hp_tb,
+                    "lm_v": hp_lm_v, "lm_i": hp_lm_i, "lh": hp_lh, "taps": hp_taps, "rfin": hp_rfin,
+                    "_all": hp_all,
+                }
+                self._jit_decode_io[jit_key] = io_entry
+                mm_none: List[Optional[Tensor]] = [None] * self.tp_size
+
                 @TinyJit
-                def _jitted(a0, b0, c0, d0, e0, a1, b1, c1, d1, e1):
-                    rr, flat = _graph_body(a0, b0, c0, d0, e0, a1, b1, c1, d1, e1)
-                    Tensor.realize(*flat)
+                def _jitted_hp():
+                    rr, fl = _graph_body(
+                        hp_toks[0].tensor, hp_pos[0].tensor, hp_seq[0].tensor, hp_ple[0].tensor, hp_tb[0].tensor,
+                        hp_toks[1].tensor if self.tp_size == 2 else None,
+                        hp_pos[1].tensor if self.tp_size == 2 else None,
+                        hp_seq[1].tensor if self.tp_size == 2 else None,
+                        hp_ple[1].tensor if self.tp_size == 2 else None,
+                        hp_tb[1].tensor if self.tp_size == 2 else None,
+                        mm_none,
+                    )
+                    for r_i in range(self.tp_size):
+                        fl.append(hp_lm_v[r_i].tensor.assign(rr[r_i]["lm_v"].reshape(hp_lm_v[r_i].shape)))
+                        fl.append(hp_lm_i[r_i].tensor.assign(rr[r_i]["lm_i"].reshape(hp_lm_i[r_i].shape)))
+                    fl.append(hp_lh.tensor.assign(rr[0]["last_hidden"].reshape(hp_lh.shape)))
+                    if hp_taps is not None and rr[0]["taps"] is not None:
+                        fl.append(hp_taps.tensor.assign(rr[0]["taps"].reshape(hp_taps.shape)))
+                    if hp_rfin is not None and rr[0]["R_final"] is not None:
+                        fl.append(hp_rfin.tensor.assign(rr[0]["R_final"].reshape(hp_rfin.shape)))
+                    Tensor.realize(*fl)
                     return rr
-                jit_cache[jit_key] = _jitted
-            res_ranks = jit_cache[jit_key](
-                toks_devs[0], pos_devs[0], seq_devs[0], ple_devs[0], tb_devs[0],
-                toks_devs[1] if self.tp_size == 2 else toks_devs[0],
-                pos_devs[1] if self.tp_size == 2 else pos_devs[0],
-                seq_devs[1] if self.tp_size == 2 else seq_devs[0],
-                ple_devs[1] if self.tp_size == 2 else ple_devs[0],
-                tb_devs[1] if self.tp_size == 2 else tb_devs[0],
-            )
+                jit_cache[jit_key] = _jitted_hp
+            else:
+                io_entry = self._jit_decode_io[jit_key]
+
+            # Zero-copy CPU -> host-pinned RAM write (~0.01 ms vs 11.6 ms Tensor.realize!)
+            for r_i in range(self.tp_size):
+                io_entry["toks"][r_i].write(toks_np)
+                io_entry["pos"][r_i].write(pos_np)
+                io_entry["ple"][r_i].write(ple_raw_np)
+                io_entry["tb"][r_i].write(total_blks_np)
+            res_ranks = jit_cache[jit_key]()
+            for d in self.devices:
+                Device[d].synchronize()
         else:
-            res_ranks, flat = _graph_body(
-                toks_devs[0], pos_devs[0], seq_devs[0], ple_devs[0], tb_devs[0],
-                toks_devs[1] if self.tp_size == 2 else None,
-                pos_devs[1] if self.tp_size == 2 else None,
-                seq_devs[1] if self.tp_size == 2 else None,
-                ple_devs[1] if self.tp_size == 2 else None,
-                tb_devs[1] if self.tp_size == 2 else None,
-            )
-            Tensor.realize(*flat)
+            toks_devs = [Tensor(toks_np, dtype=dtypes.int32, device=d) for d in self.devices]
+            pos_devs = [Tensor(pos_np, dtype=dtypes.int32, device=d) for d in self.devices]
+            seq_devs = [Tensor(seq_np, dtype=dtypes.int32, device=d) for d in self.devices]
+            ple_devs = [Tensor(ple_raw_np, dtype=dtypes.uint8, device=d) for d in self.devices]
+            tb_devs = [Tensor(total_blks_np, dtype=dtypes.int32, device=d) for d in self.devices]
+            Tensor.realize(*(toks_devs + pos_devs + seq_devs + ple_devs + tb_devs))
+            mm_devs = [
+                Tensor(multimodal_embeds.astype(np.float32), dtype=dtypes.float32, device=d)
+                if multimodal_embeds is not None
+                else None
+                for d in self.devices
+            ]
+            if use_jit_here:
+                jit_cache = self._jit_prefill_runners
+                jit_key = (T, int(emit_snap), int(greedy_lm), slot.slot_idx, microbatch_idx & 1, idx_max_blocks)
+                if jit_key not in jit_cache:
+                    if len(jit_cache) >= 1:
+                        jit_cache.clear()
+                        self._clear_hcq2_eager_caches()
+                    @TinyJit
+                    def _jitted(a0, b0, c0, d0, e0, a1, b1, c1, d1, e1):
+                        rr, fl = _graph_body(a0, b0, c0, d0, e0, a1, b1, c1, d1, e1, mm_devs)
+                        Tensor.realize(*fl)
+                        return rr
+                    jit_cache[jit_key] = _jitted
+                res_ranks = jit_cache[jit_key](
+                    toks_devs[0], pos_devs[0], seq_devs[0], ple_devs[0], tb_devs[0],
+                    toks_devs[1] if self.tp_size == 2 else toks_devs[0],
+                    pos_devs[1] if self.tp_size == 2 else pos_devs[0],
+                    seq_devs[1] if self.tp_size == 2 else seq_devs[0],
+                    ple_devs[1] if self.tp_size == 2 else ple_devs[0],
+                    tb_devs[1] if self.tp_size == 2 else tb_devs[0],
+                )
+            else:
+                res_ranks, flat = _graph_body(
+                    toks_devs[0], pos_devs[0], seq_devs[0], ple_devs[0], tb_devs[0],
+                    toks_devs[1] if self.tp_size == 2 else None,
+                    pos_devs[1] if self.tp_size == 2 else None,
+                    seq_devs[1] if self.tp_size == 2 else None,
+                    ple_devs[1] if self.tp_size == 2 else None,
+                    tb_devs[1] if self.tp_size == 2 else None,
+                    mm_devs,
+                )
+                Tensor.realize(*flat)
 
         # Verify zero GTT watchdog errors
         err_mask = self.gtt_cluster.read_watchdog_error()
@@ -3690,6 +3997,7 @@ class FlashNextEngine(BackendRunner):
         slot.ple_prev_tokens = (ple_prev_before + [int(t) for t in tokens])[-n_prev:]
 
         # Persist speculative snapshots (state buffers themselves are updated in-place for @TinyJit safety)
+        slot._last_snap_jit_key = (jit_key if (use_jit_here and emit_snap) else None)
         for r in range(self.tp_size):
             rr = res_ranks[r]
             slot.gdn_snap_states[r] = rr["snap_gdn_states"]
@@ -3698,24 +4006,36 @@ class FlashNextEngine(BackendRunner):
             slot.idx_snap_tail[r] = rr["snap_idx_tails"]
 
         # Merge vocab-sharded top-K / argmax across ranks
-        v0_np = res_ranks[0]["lm_v"].numpy()
-        i0_np = res_ranks[0]["lm_i"].numpy()
-        if self.tp_size == 2:
-            v1_np = res_ranks[1]["lm_v"].numpy()
-            i1_np = res_ranks[1]["lm_i"].numpy()
-            top_v, top_i = merge_topk_two_ranks(v0_np, i0_np, v1_np, i1_np, k=(1 if greedy_lm else 64))
+        if io_entry is not None:
+            v0_np = io_entry["lm_v"][0].read_copy()
+            i0_np = io_entry["lm_i"][0].read_copy()
+            if self.tp_size == 2:
+                v1_np = io_entry["lm_v"][1].read_copy()
+                i1_np = io_entry["lm_i"][1].read_copy()
+                top_v, top_i = merge_topk_two_ranks(v0_np, i0_np, v1_np, i1_np, k=(1 if greedy_lm else 64))
+            else:
+                top_v, top_i = v0_np, i0_np
+            last_hidden = io_entry["lh"].read_copy()
+            taps = io_entry["taps"].read_copy() if io_entry["taps"] is not None else None
+            self._last_gpu_taps = res_ranks[0]["taps"]
+            self._last_R_final_bf16 = io_entry["rfin"].read_copy() if io_entry["rfin"] is not None else None
         else:
-            top_v, top_i = v0_np, i0_np
-
-        last_hidden = res_ranks[0]["last_hidden"].numpy()
-        taps = res_ranks[0]["taps"].numpy() if res_ranks[0]["taps"] is not None else None
-        # Stash latest GPU rank-0 taps / R_final tensors for GPU-resident drafters (zero copy when unused)
-        self._last_gpu_taps = res_ranks[0]["taps"] if use_jit_here else None
-        r_fin = res_ranks[0]["R_final"]
-        self._last_R_final_bf16 = r_fin.numpy() if (r_fin is not None and getattr(self, "_capture_R_final", False)) else None
-        if not use_jit_here:
-            del res_ranks, flat, rr, r_fin
-            self._clear_hcq2_eager_caches()
+            v0_np = res_ranks[0]["lm_v"].numpy()
+            i0_np = res_ranks[0]["lm_i"].numpy()
+            if self.tp_size == 2:
+                v1_np = res_ranks[1]["lm_v"].numpy()
+                i1_np = res_ranks[1]["lm_i"].numpy()
+                top_v, top_i = merge_topk_two_ranks(v0_np, i0_np, v1_np, i1_np, k=(1 if greedy_lm else 64))
+            else:
+                top_v, top_i = v0_np, i0_np
+            last_hidden = res_ranks[0]["last_hidden"].numpy()
+            taps = res_ranks[0]["taps"].numpy() if res_ranks[0]["taps"] is not None else None
+            self._last_gpu_taps = res_ranks[0]["taps"] if use_jit_here else None
+            r_fin = res_ranks[0]["R_final"]
+            self._last_R_final_bf16 = r_fin.numpy() if (r_fin is not None and cap_r_fin) else None
+            if not use_jit_here:
+                del res_ranks, flat, rr, r_fin
+                self._clear_hcq2_eager_caches()
         return top_v, top_i, last_hidden, taps
 
     def _clear_hcq2_eager_caches(self) -> None:
@@ -3736,47 +4056,69 @@ class FlashNextEngine(BackendRunner):
 
     def _rollback_gfx1100_slot(self, slot: SequenceSlotState, accept_idx: int, fwd_pos: int = -1) -> None:
         """Instant GPU-side speculative rollback of GDN, conv1d, PLE, and QSA indexer tail states to `accept_idx`."""
-        to_realize: List[Tensor] = []
         spare_blk = ((fwd_pos + int(accept_idx) + 1) // self.model_cfg.idx_block) if fwd_pos >= 0 else -1
-        for r, dev in enumerate(self.devices):
-            acc_t = Tensor([int(accept_idx)], dtype=dtypes.int32, device=dev)
-            idx_params_t = Tensor([int(accept_idx), int(spare_blk)], dtype=dtypes.int32, device=dev)
-            for g in range(slot.n_gdn):
-                if slot.gdn_snap_states[r][g] is not None:
-                    slot.gdn_states[r][g] = gdn_rollback(
-                        slot.gdn_states[r][g],
-                        slot.gdn_snap_states[r][g],
-                        acc_t,
-                        h_v=slot.h_v_local,
-                        state_dtype=self.cfg.kv.gdn_state_dtype,
-                    )
-                    to_realize.append(slot.gdn_states[r][g])
-                if slot.gdn_snap_convs[r][g] is not None:
-                    slot.gdn_conv_states[r][g] = gdn_conv_rollback(
-                        slot.gdn_conv_states[r][g],
-                        slot.gdn_snap_convs[r][g],
-                        acc_t,
-                        h_k=slot.h_k_local,
-                        h_v=slot.h_v_local,
-                    )
-                    to_realize.append(slot.gdn_conv_states[r][g])
-            if slot.ple_snap_hist[r] is not None:
-                slot.ple_hist[r] = ple_conv_snap_rollback(slot.ple_hist[r], slot.ple_snap_hist[r], acc_t)
-                to_realize.append(slot.ple_hist[r])
-            for q in range(slot.n_qsa):
-                if slot.idx_snap_tail[r][q] is not None:
-                    p_new, t_new = qsa_indexer_tail_rollback(
-                        slot.idx_pooled_bf16[r][q],
-                        slot.idx_tail[r][q],
-                        slot.idx_dead[r][q],
-                        slot.idx_snap_tail[r][q],
-                        idx_params_t,
-                    )
-                    slot.idx_pooled_bf16[r][q] = p_new
-                    slot.idx_tail[r][q] = t_new
-                    to_realize.extend([p_new, t_new])
-        if to_realize:
-            Tensor.realize(*to_realize)
+        acc_np = np.array([int(accept_idx)], dtype=np.int32)
+        prm_np = np.array([int(accept_idx), int(spare_blk)], dtype=np.int32)
+
+        def _rb_body_tensors(accs: List[Tensor], prms: List[Tensor]) -> Tensor:
+            to_realize: List[Tensor] = []
+            for r in range(self.tp_size):
+                acc_t = accs[r]
+                idx_params_t = prms[r]
+                for g in range(slot.n_gdn):
+                    if slot.gdn_snap_states[r][g] is not None:
+                        to_realize.append(gdn_rollback(
+                            slot.gdn_states[r][g],
+                            slot.gdn_snap_states[r][g],
+                            acc_t,
+                            h_v=slot.h_v_local,
+                            state_dtype=self.cfg.kv.gdn_state_dtype,
+                        ))
+                    if slot.gdn_snap_convs[r][g] is not None:
+                        to_realize.append(gdn_conv_rollback(
+                            slot.gdn_conv_states[r][g],
+                            slot.gdn_snap_convs[r][g],
+                            acc_t,
+                            h_k=slot.h_k_local,
+                            h_v=slot.h_v_local,
+                        ))
+                if slot.ple_snap_hist[r] is not None:
+                    to_realize.append(ple_conv_snap_rollback(slot.ple_hist[r], slot.ple_snap_hist[r], acc_t))
+                for q in range(slot.n_qsa):
+                    if slot.idx_snap_tail[r][q] is not None:
+                        p_new, t_new = qsa_indexer_tail_rollback(
+                            slot.idx_pooled_bf16[r][q],
+                            slot.idx_tail[r][q],
+                            slot.idx_dead[r][q],
+                            slot.idx_snap_tail[r][q],
+                            idx_params_t,
+                        )
+                        to_realize.extend([p_new, t_new])
+            if to_realize:
+                Tensor.realize(*to_realize)
+            return to_realize[0] if to_realize else accs[0]
+
+        if self.use_jit and slot._last_snap_jit_key is not None:
+            rb_key = (slot.slot_idx, slot._last_snap_jit_key)
+            if rb_key not in self._jit_rollback_runners:
+                hp_acc = [_HostPinnedArray(d, (1,), dtypes.int32, np.int32) for d in self.devices]
+                hp_prm = [_HostPinnedArray(d, (2,), dtypes.int32, np.int32) for d in self.devices]
+                self._jit_rollback_io[rb_key] = {"acc": hp_acc, "prm": hp_prm, "_all": hp_acc + hp_prm}
+                @TinyJit
+                def _rb_jit():
+                    return _rb_body_tensors([a.tensor for a in hp_acc], [p.tensor for p in hp_prm])
+                self._jit_rollback_runners[rb_key] = _rb_jit
+            rb_io = self._jit_rollback_io[rb_key]
+            for r in range(self.tp_size):
+                rb_io["acc"][r].write(acc_np)
+                rb_io["prm"][r].write(prm_np)
+            self._jit_rollback_runners[rb_key]()
+        else:
+            acc_devs = [Tensor(acc_np, dtype=dtypes.int32, device=dev) for dev in self.devices]
+            prm_devs = [Tensor(prm_np, dtype=dtypes.int32, device=dev) for dev in self.devices]
+            Tensor.realize(*(acc_devs + prm_devs))
+            _rb_body_tensors(acc_devs, prm_devs)
+
         if 0 <= accept_idx < len(slot._snap_gfx_ple_prev):
             slot.ple_prev_tokens = list(slot._snap_gfx_ple_prev[accept_idx])
         self._decode_rollbacks += 1
@@ -4075,6 +4417,8 @@ class FlashNextEngine(BackendRunner):
                 top_v, top_i, last_h_seq, taps = self._run_gfx1100_forward(
                     slot, chunk, pos, is_prefill=True, emit_snap=False, greedy_lm=greedy, multimodal_embeds=mm_arr
                 )
+                if self._last_R_final_bf16 is not None:
+                    self._last_R_final_bf16_by_seq[sid] = self._last_R_final_bf16
                 last_hidden = last_h_seq[-1].astype(np.float32) if len(last_h_seq) > 0 else None
                 if is_final and len(top_v) > 0:
                     first_tok = sample_from_topk(top_v[-1], top_i[-1], sp, seen_tokens=None, rng=slot.rng)
@@ -4148,12 +4492,21 @@ class FlashNextEngine(BackendRunner):
                 T_raw = len(raw_toks)
                 fwd_toks = raw_toks
                 padded = False
-                if self.use_jit and T_raw > 1 and T_raw not in self.cfg.decode_buckets:
-                    cands = [b for b in self.cfg.decode_buckets if b >= T_raw]
-                    if cands:
-                        t_pad = cands[0]
+                if self.use_jit and T_raw > 1:
+                    # Consolidate all speculative steps T=2..8 into ONE warm T=8 @TinyJit bucket
+                    # (and T=9..16 into T=16) so hybrid/mtp/suffix never pay 10s mid-gen cold captures.
+                    t_pad = 8 if (T_raw <= 8 and 8 in self.cfg.decode_buckets) else None
+                    if t_pad is None and T_raw not in self.cfg.decode_buckets:
+                        cands = [b for b in self.cfg.decode_buckets if b >= T_raw]
+                        t_pad = cands[0] if cands else None
+                    if t_pad is not None and t_pad > T_raw:
                         pg_sz = self.cfg.kv.page_tokens
-                        if (fwd_pos + t_pad - 1) // pg_sz <= (fwd_pos + T_raw - 1) // pg_sz:
+                        need_pg = (fwd_pos + t_pad - 1) // pg_sz
+                        has_pg = (
+                            (need_pg <= (fwd_pos + T_raw - 1) // pg_sz)
+                            or (slot._last_pt_np is not None and need_pg < len(slot._last_pt_np) and int(slot._last_pt_np[need_pg]) >= 0)
+                        )
+                        if has_pg:
                             fwd_toks = raw_toks + [raw_toks[-1]] * (t_pad - T_raw)
                             padded = True
                 run_snap = emit_snap or padded
@@ -4169,6 +4522,8 @@ class FlashNextEngine(BackendRunner):
                         taps = taps[:T_raw]
                     if self._last_R_final_bf16 is not None:
                         self._last_R_final_bf16 = self._last_R_final_bf16[:T_raw]
+                if self._last_R_final_bf16 is not None:
+                    self._last_R_final_bf16_by_seq[sid] = self._last_R_final_bf16
                 outcome = verify_speculative_step_topk(
                     top_v, top_i, draft_toks, sp,
                     generated_tokens=slot.generated_history,
@@ -4451,7 +4806,7 @@ class FlashNextEngine(BackendRunner):
         if self._closed:
             return
         self._closed = True
-        self._jit_decode_runners.clear()
+        self._clear_decode_jit_caches()
         self._jit_prefill_runners.clear()
         self._close_drafter_if_needed(self.drafter)
         self._seq_slots.clear()

@@ -436,7 +436,10 @@ class ContinuousBatchScheduler:
 
     def _admit_sequence_unlocked(self, state: SequenceState) -> None:
         state.admitted_at = time.perf_counter()
-        match = self.radix_cache.match_prefix(state.prompt_tokens)
+        # Leave at least 1 suffix token so prefill_chunk always evaluates final prompt token at pos=N-1
+        # (prevents duplicating prompt_tokens[-1] at pos=N and guarantees drafter on_prefill_taps).
+        match_query = state.prompt_tokens[:-1] if len(state.prompt_tokens) > 1 else []
+        match = self.radix_cache.match_prefix(match_query)
 
         # Ensure at least 1 suffix token remains when prompt is non-empty so runner produces initial logits
         # unless checkpoint matches exact prompt (handled gracefully by feeding last token if possible,
@@ -622,8 +625,11 @@ class ContinuousBatchScheduler:
                 self._total_drafts_proposed += len(draft_toks)
 
             step_toks = [anchor] + draft_toks
-            # Ensure KV pages exist for anchor + proposed draft tokens
-            pages = self.kv_pool.ensure_capacity_for_tokens(st.seq_id, pos + len(step_toks))
+            # Ensure KV pages exist for anchor + proposed draft tokens (including T<=8 / T<=16 JIT pad bucket)
+            t_need = len(step_toks)
+            if t_need > 1:
+                t_need = 8 if t_need <= 8 else (16 if t_need <= 16 else t_need)
+            pages = self.kv_pool.ensure_capacity_for_tokens(st.seq_id, pos + t_need)
             if pages:
                 pages_to_pin.append(pages[-1])
                 if len(pages) >= 2:
