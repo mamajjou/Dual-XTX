@@ -252,6 +252,10 @@ class ContinuousBatchScheduler:
         self._prefill_aging_weight = max(1, prefill_aging_weight)
 
         self._lock = threading.RLock()
+        self._ingress_lock = threading.Lock()
+        self._wake_event = threading.Event()
+        self._pending_submits: Deque[SequenceState] = deque()
+        self._pending_cancels: Set[str] = set()
         self._wakeup = threading.Condition(self._lock)
         self._stats_snapshot: Optional[Dict[str, Any]] = None
         self._next_seq_id = 1
@@ -319,8 +323,8 @@ class ContinuousBatchScheduler:
         on_token: Optional[Callable[[int], None]] = None,
         on_done: Optional[Callable[[TokenEvent], None]] = None,
     ) -> RequestHandle:
-        """Enqueue a generation request for fair continuous batching."""
-        with self._lock:
+        """Enqueue a generation request without blocking behind an in-flight GPU step."""
+        with self._ingress_lock:
             rid = req_id or f"req-{self._next_req_num}"
             self._next_req_num += 1
             sid = self._next_seq_id
@@ -339,6 +343,53 @@ class ContinuousBatchScheduler:
                 on_done=on_done,
             )
             self._all_reqs[rid] = state
+            self._pending_submits.append(state)
+            self._wake_event.set()
+        if self._lock.acquire(blocking=False):
+            try:
+                self._drain_ingress_unlocked()
+                self._wakeup.notify_all()
+            finally:
+                self._lock.release()
+        return RequestHandle(state, self)
+
+    def _cancel_state_unlocked(self, req_id: str) -> bool:
+        state = self._all_reqs.get(req_id)
+        if state is None or state.status in ("done", "cancelled", "error"):
+            return False
+
+        prev_status = state.status
+        state.status = "cancelled"
+        state.finish_reason = "cancel"
+        state.finished_at = time.perf_counter()
+
+        if prev_status == "queued":
+            q = self._channel_queues.get(state.channel_id)
+            if q is not None:
+                try:
+                    q.remove(state)
+                except ValueError:
+                    pass
+        else:
+            self._active_prefill.pop(state.seq_id, None)
+            self._active_decode.pop(state.seq_id, None)
+            self._release_seq_resources_unlocked(state.seq_id)
+
+        self._cancelled += 1
+        self._emit_done_event(state)
+        self._wakeup.notify_all()
+        return True
+
+    def _drain_ingress_unlocked(self) -> None:
+        with self._ingress_lock:
+            submits = list(self._pending_submits)
+            self._pending_submits.clear()
+            cancels = list(self._pending_cancels)
+            self._pending_cancels.clear()
+            self._wake_event.clear()
+        for state in submits:
+            if state.status in ("done", "cancelled", "error"):
+                continue
             ch = state.channel_id
             if ch not in self._channel_queues:
                 self._channel_queues[ch] = deque()
@@ -346,37 +397,23 @@ class ContinuousBatchScheduler:
             elif not self._channel_queues[ch]:
                 self._channel_rr.append(ch)
             self._channel_queues[ch].append(state)
-            self._wakeup.notify_all()
-            return RequestHandle(state, self)
+        for rid in cancels:
+            self._cancel_state_unlocked(rid)
 
     def cancel(self, req_id: str) -> bool:
-        """Cancel a queued or active request, freeing KV pages and runner state cleanly."""
-        with self._lock:
+        """Cancel a queued or active request without blocking behind an in-flight GPU step."""
+        with self._ingress_lock:
             state = self._all_reqs.get(req_id)
             if state is None or state.status in ("done", "cancelled", "error"):
                 return False
-
-            prev_status = state.status
-            state.status = "cancelled"
-            state.finish_reason = "cancel"
-            state.finished_at = time.perf_counter()
-
-            if prev_status == "queued":
-                q = self._channel_queues.get(state.channel_id)
-                if q is not None:
-                    try:
-                        q.remove(state)
-                    except ValueError:
-                        pass
-            else:
-                self._active_prefill.pop(state.seq_id, None)
-                self._active_decode.pop(state.seq_id, None)
-                self._release_seq_resources_unlocked(state.seq_id)
-
-            self._cancelled += 1
-            self._emit_done_event(state)
-            self._wakeup.notify_all()
-            return True
+            self._pending_cancels.add(req_id)
+            self._wake_event.set()
+        if self._lock.acquire(blocking=False):
+            try:
+                self._drain_ingress_unlocked()
+            finally:
+                self._lock.release()
+        return True
 
     def _release_seq_resources_unlocked(self, seq_id: int) -> None:
         self.kv_pool.free_sequence(seq_id)
@@ -739,6 +776,7 @@ class ContinuousBatchScheduler:
         t0 = time.perf_counter()
         report = StepReport()
         with self._lock:
+            self._drain_ingress_unlocked()
             report.admitted_req_ids = self._admit_waiting_unlocked()
 
             # Interleave active decode FIRST so interactive streams never starve during long prefill
@@ -762,6 +800,9 @@ class ContinuousBatchScheduler:
         return report
 
     def has_pending_work(self) -> bool:
+        with self._ingress_lock:
+            if self._pending_submits or self._pending_cancels:
+                return True
         with self._lock:
             return bool(self._active_decode or self._active_prefill or self._channel_rr)
 
@@ -791,8 +832,12 @@ class ContinuousBatchScheduler:
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stop_event.set()
-        with self._lock:
-            self._wakeup.notify_all()
+        self._wake_event.set()
+        if self._lock.acquire(timeout=0.5):
+            try:
+                self._wakeup.notify_all()
+            finally:
+                self._lock.release()
         t = self._worker_thread
         if t is not None and t.is_alive():
             t.join(timeout=timeout)
@@ -800,10 +845,12 @@ class ContinuousBatchScheduler:
     def _fail_active_sequences_on_error(self, exc: Exception) -> None:
         err_msg = f"{type(exc).__name__}: {exc}"
         with self._lock:
+            self._drain_ingress_unlocked()
             failed_states = list(self._active_prefill.values()) + list(self._active_decode.values())
             for st in failed_states:
                 st.status = "error"
                 st.finish_reason = "error"
+                st.error = err_msg
                 st.finished_at = time.perf_counter()
                 self._active_prefill.pop(st.seq_id, None)
                 self._active_decode.pop(st.seq_id, None)
@@ -811,27 +858,20 @@ class ContinuousBatchScheduler:
                     self._release_seq_resources_unlocked(st.seq_id)
                 except Exception:
                     pass
-                h = self._handles.get(st.req_id)
-                if h is not None:
-                    h._push(
-                        TokenEvent(
-                            kind="error",
-                            finish_reason="error",
-                            prompt_tokens=st.prompt_len,
-                            cached_tokens=st.cached_prefix_tokens,
-                            completion_tokens=len(st.generated_tokens),
-                            prompt_ms=st.prompt_ms,
-                            decode_ms=st.decode_ms,
-                            drafts_proposed=st.drafts_proposed,
-                            drafts_accepted=st.drafts_accepted,
-                            error=err_msg,
-                        )
-                    )
+                self._emit_done_event(st)
+            self._stats_snapshot = self._build_stats_unlocked()
             self._wakeup.notify_all()
-        # Reclaim cached GPU slabs after an error (e.g. transient OOM) so subsequent requests recover
+        # Synchronize all GPUs before reclaiming cached GPU slabs so subsequent requests recover cleanly
         try:
-            gc.collect()
             devs = getattr(self.runner, "devices", None)
+            if devs:
+                from tinygrad import Device
+                for d in devs:
+                    try:
+                        Device[d].synchronize()
+                    except Exception:
+                        pass
+            gc.collect()
             if devs:
                 from tinygrad import Device
                 for d in devs:
@@ -843,11 +883,12 @@ class ContinuousBatchScheduler:
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
-            with self._lock:
-                while not self._stop_event.is_set() and not self.has_pending_work():
-                    self._wakeup.wait(timeout=0.05)
+            if not self.has_pending_work():
+                self._wake_event.wait(timeout=0.05)
                 if self._stop_event.is_set():
                     break
+                if not self.has_pending_work():
+                    continue
             try:
                 self.step()
             except Exception as exc:

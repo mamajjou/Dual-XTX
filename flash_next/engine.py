@@ -2601,6 +2601,11 @@ class FlashNextEngine(BackendRunner):
                     neural = cur_neural
                     neural.max_draft_tokens = min(int(dcfg.max_draft_tokens), neural.df_cfg.n_drafts)
                 else:
+                    for d in self.devices:
+                        try:
+                            Device[d].synchronize()
+                        except Exception:
+                            pass
                     self._close_drafter_if_needed(self.drafter)
                     gc.collect()
                     for d in self.devices:
@@ -2622,6 +2627,11 @@ class FlashNextEngine(BackendRunner):
                     neural.max_draft_tokens = max(1, int(dcfg.max_draft_tokens))
                     neural.spec_min_p = float(dcfg.spec_min_p)
                 else:
+                    for d in self.devices:
+                        try:
+                            Device[d].synchronize()
+                        except Exception:
+                            pass
                     self._close_drafter_if_needed(self.drafter)
                     gc.collect()
                     for d in self.devices:
@@ -2914,6 +2924,8 @@ class FlashNextEngine(BackendRunner):
             slot = self._seq_slots.pop(seq_id, None)
             if slot is not None and self.mode == "gfx1100" and len(self._free_slots) < self.cfg.kv.max_active_seqs:
                 self._free_slots.append(slot)
+                # Keep lowest slot_idx at top of stack so solo requests always reuse slot 0's cached decode JITs
+                self._free_slots.sort(key=lambda s: s.slot_idx, reverse=True)
         if self._batched_decode is not None:
             self._batched_decode.release_arena_slot(seq_id)
         self._last_R_final_bf16_by_seq.pop(seq_id, None)
@@ -3690,7 +3702,7 @@ class FlashNextEngine(BackendRunner):
         pos_np = np.arange(start_pos, start_pos + T, dtype=np.int32)
         seq_np = np.zeros((T,), dtype=np.int32)
         cur_blocks = (start_pos + T + IDX_BLOCK - 1) // IDX_BLOCK
-        idx_max_blocks = min(slot.max_idx_blocks, max(4096, ((cur_blocks + 4095) // 4096) * 4096))
+        idx_max_blocks = min(slot.max_idx_blocks, max(8192, ((cur_blocks + 4095) // 4096) * 4096))
         total_blks_np = np.asarray([cur_blocks], dtype=np.int32)
 
         # For small decode T<=16, gather PLE IQ4_NL directly in-thread (~15 us) to avoid thread/queue wakeup overhead
@@ -3929,10 +3941,14 @@ class FlashNextEngine(BackendRunner):
             jit_cache = self._jit_decode_runners
             jit_key = (T, int(emit_snap), int(greedy_lm), slot.slot_idx, microbatch_idx & 1, idx_max_blocks, int(need_taps_hp), int(cap_r_fin))
             if jit_key not in jit_cache:
+                # Synchronize BOTH GPUs before evicting any JIT buffers or calling free_cache()
+                for d in self.devices:
+                    Device[d].synchronize()
                 stale_dk = [
                     k for k in list(jit_cache.keys())
                     if k[0] == T and k[1] == int(emit_snap) and k[2] == int(greedy_lm)
-                    and k[3] == slot.slot_idx and k[4] == (microbatch_idx & 1) and k != jit_key
+                    and k[4] == (microbatch_idx & 1) and k != jit_key
+                    and (k[3] == slot.slot_idx or len(jit_cache) >= 4)
                 ]
                 for sk in stale_dk:
                     jit_cache.pop(sk, None)

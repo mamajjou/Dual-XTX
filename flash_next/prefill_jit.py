@@ -375,7 +375,7 @@ class PrefillJitExecutor:
         def _body(*args: Tensor) -> None:
             # args: per rank (r_work, emb_w, toks[, mbox_pf, tag_buf][, mm_emb])
             stride = (5 if use_ar else 3) + (1 if has_mm else 0)
-            outs: List[Tensor] = []
+            per_rank_outs: List[List[Tensor]] = []
             for r in range(tp):
                 off = r * stride
                 r_work, emb_w, toks = args[off : off + 3]
@@ -420,9 +420,11 @@ class PrefillJitExecutor:
                         arches[r],
                     ),
                 )[0]
-                outs.append(r_upd)
+                r_outs = [r_upd]
                 if tb is not None:
-                    outs.append(tb)
+                    r_outs.append(tb)
+                per_rank_outs.append(r_outs)
+            outs = [t for group in zip(*per_rank_outs) for t in group] if len(per_rank_outs) > 1 else per_rank_outs[0]
             Tensor.realize(*outs)
 
         self._prologue_jits[key] = TinyJit(_body)
@@ -540,15 +542,20 @@ class PrefillJitExecutor:
             moe_sum = moe_local
         return hc_write_prefill(r_mid, moe_sum, inj_ffn, T, r_bf16=r_bf16)
 
-    def _get_gdn_jit(self, T: int, use_gu_had: bool, use_d_had: bool, sample_pack: _LayerWeightPack) -> Any:
-        key = (T, int(use_gu_had), int(use_d_had))
-        if key in self._gdn_jits:
-            return self._gdn_jits[key]
+    def _sync_and_free_cache(self) -> None:
+        for d in self.engine.devices:
+            Device[d].synchronize()
         gc.collect()
         for d in self.engine.devices:
             alloc = getattr(Device[d], "allocator", None)
             if alloc is not None and hasattr(alloc, "free_cache"):
                 alloc.free_cache()
+
+    def _get_gdn_jit(self, T: int, use_gu_had: bool, use_d_had: bool, sample_pack: _LayerWeightPack) -> Any:
+        key = (T, int(use_gu_had), int(use_d_had))
+        if key in self._gdn_jits:
+            return self._gdn_jits[key]
+        self._sync_and_free_cache()
 
         eng = self.engine
         c = eng.model_cfg
@@ -561,7 +568,7 @@ class PrefillJitExecutor:
             # Per rank: 5 (if tp==2) or 3 (if tp==1) dynamic + 23 weights
             dyn_n = 5 if use_ar else 3
             stride = dyn_n + 23
-            outs: List[Tensor] = []
+            per_rank_outs: List[List[Tensor]] = []
             for r in range(tp):
                 spec = eng.specs[r]
                 h_k_l = len(spec.gdn_k_heads)
@@ -619,9 +626,11 @@ class PrefillJitExecutor:
                     ws[19], ws[20], ws[21], ws[22],
                     mbox_pf, tb, use_gu_had=use_gu_had, use_d_had=use_d_had,
                 )
-                outs.extend([r_end, st_new, conv_upd])
+                r_outs = [r_end, st_new, conv_upd]
                 if tb is not None:
-                    outs.append(tb)
+                    r_outs.append(tb)
+                per_rank_outs.append(r_outs)
+            outs = [t for group in zip(*per_rank_outs) for t in group] if len(per_rank_outs) > 1 else per_rank_outs[0]
             Tensor.realize(*outs)
 
         self._gdn_jits[key] = TinyJit(_body)
@@ -647,14 +656,12 @@ class PrefillJitExecutor:
             k for k in list(self._qsa_jits.keys())
             if k[0] == T and k[1] == codec and k[5] == int(use_gu_had) and k[6] == int(use_d_had) and k != key
         ]
+        for d in self.engine.devices:
+            Device[d].synchronize()
         if stale_keys:
             for sk in stale_keys:
                 self._qsa_jits.pop(sk, None)
-        gc.collect()
-        for d in self.engine.devices:
-            alloc = getattr(Device[d], "allocator", None)
-            if alloc is not None and hasattr(alloc, "free_cache"):
-                alloc.free_cache()
+        self._sync_and_free_cache()
 
         eng = self.engine
         c = eng.model_cfg
@@ -667,7 +674,7 @@ class PrefillJitExecutor:
             # Per rank: 11 (if tp==2) or 9 (if tp==1) dynamic + 24 weights
             dyn_n = 11 if use_ar else 9
             stride = dyn_n + 24
-            outs: List[Tensor] = []
+            per_rank_outs: List[List[Tensor]] = []
             for r in range(tp):
                 spec = eng.specs[r]
                 q_heads_l = len(spec.qsa_q_heads)
@@ -759,9 +766,11 @@ class PrefillJitExecutor:
                     ws[20], ws[21], ws[22], ws[23],
                     mbox_pf, tb, use_gu_had=use_gu_had, use_d_had=use_d_had,
                 )
-                outs.extend([r_end, kv_upd, idx_p_new, idx_t_new, idx_d_new])
+                r_outs = [r_end, kv_upd, idx_p_new, idx_t_new, idx_d_new]
                 if tb is not None:
-                    outs.append(tb)
+                    r_outs.append(tb)
+                per_rank_outs.append(r_outs)
+            outs = [t for group in zip(*per_rank_outs) for t in group] if len(per_rank_outs) > 1 else per_rank_outs[0]
             Tensor.realize(*outs)
 
         self._qsa_jits[key] = TinyJit(_body)
@@ -971,7 +980,7 @@ class PrefillJitExecutor:
         toks_np = np.asarray(tokens, dtype=np.int32)
         pos_np = np.arange(start_pos, start_pos + T, dtype=np.int32)
         cur_blocks = (start_pos + T + IDX_BLOCK - 1) // IDX_BLOCK
-        idx_max_blocks = min(slot.max_idx_blocks, max(4096, ((cur_blocks + 4095) // 4096) * 4096))
+        idx_max_blocks = min(slot.max_idx_blocks, max(8192, ((cur_blocks + 4095) // 4096) * 4096))
         eff_max_blocks = min(slot.max_idx_blocks, idx_max_blocks)
         total_blks_np = np.asarray([cur_blocks], dtype=np.int32)
 

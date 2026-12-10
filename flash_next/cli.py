@@ -388,6 +388,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     engine = _make_engine(args)
     serving = engine.create_serving_engine(model_id=args.model_id)
+    if engine.mode == "gfx1100" and engine.use_jit and not getattr(args, "no_warmup", False):
+        t_w0 = time.perf_counter()
+        print("[flash-next] warming gfx1100 JIT graphs (T=1,8,128,1024 + drafter)...", flush=True)
+        from flash_next.scheduler import SamplingParams as _WarmSP
+        for _wlen, _wout in ((9, 6), (128, 2), (1024, 2)):
+            serving.scheduler.submit(
+                [151644, 872, 198] + [14990] * max(1, _wlen - 3),
+                _WarmSP(temperature=0.6, top_p=0.95, top_k=20, max_tokens=_wout),
+            )
+            serving.scheduler.run_until_idle()
+        if hasattr(serving.scheduler.radix_cache, "clear"):
+            serving.scheduler.radix_cache.clear()
+        print(f"[flash-next] JIT warmup complete in {time.perf_counter() - t_w0:.1f}s", flush=True)
     serving.scheduler.start()
     httpd = FlashNextHTTPServer((args.host, args.port), serving, verbose=args.verbose)
     bound_host, bound_port = httpd.server_address
@@ -659,6 +672,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--spec-k", type=int, default=7)
     p_serve.add_argument("--spec-min-p", type=float, default=0.65)
     p_serve.add_argument("--no-jit", action="store_true")
+    p_serve.add_argument("--no-warmup", action="store_true", help="Skip startup JIT warmup on gfx1100")
     p_serve.add_argument("--mock", action="store_true", help="Run CPU-only scaled mock engine (zero GPU touch)")
     p_serve.add_argument("--print-router-toml", action="store_true")
     p_serve.add_argument("--verbose", action="store_true")

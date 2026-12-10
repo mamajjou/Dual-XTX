@@ -1104,6 +1104,14 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
 
         cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
         created = int(time.time())
+        req_t0 = time.perf_counter()
+        first_tok_t: Optional[float] = None
+        print(
+            f"[req] START id={cid} path=/v1/chat/completions stream={stream} "
+            f"prompt={len(prompt_tokens)}t msgs={len(messages)} tools={len(tools) if tools else 0} "
+            f"imgs={len(mm_embeds) if mm_embeds else 0} max_toks={sampling.max_tokens} temp={sampling.temperature}",
+            file=sys.stderr, flush=True,
+        )
         parser = ReasoningAndToolStreamParser(
             thinking_enabled=enable_thinking,
             prompt_opened_think=enable_thinking,
@@ -1126,6 +1134,8 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
                 is_tool_result=is_tool_res,
             ):
                 if ev.kind == "token" and ev.token_id is not None:
+                    if first_tok_t is None:
+                        first_tok_t = time.perf_counter()
                     piece = tdec.push(ev.token_id)
                     if piece:
                         for pe in parser.feed(piece):
@@ -1157,6 +1167,8 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
                     tool_calls.append(pe.tool_call)
 
             if done_ev is not None and done_ev.kind == "error":
+                dt_ms = (time.perf_counter() - req_t0) * 1000.0
+                print(f"[req] ERROR id={cid} dt={dt_ms:.0f}ms err={done_ev.error}", file=sys.stderr, flush=True)
                 self._send_json(500, {"error": {"message": done_ev.error or "Backend inference error", "type": "server_error"}})
                 return
             done_ev = done_ev or TokenEvent(kind="done", finish_reason="stop", prompt_tokens=len(prompt_tokens))
@@ -1196,6 +1208,13 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
                 },
                 "timings": build_timings(done_ev),
             }
+            dt_ms = (time.perf_counter() - req_t0) * 1000.0
+            ttft_ms = ((first_tok_t - req_t0) * 1000.0) if first_tok_t is not None else dt_ms
+            print(
+                f"[req] DONE id={cid} stream=False prompt={done_ev.prompt_tokens}t cached={done_ev.cached_tokens}t "
+                f"out={done_ev.completion_tokens}t ttft={ttft_ms:.0f}ms total={dt_ms:.0f}ms finish={finish_reason}",
+                file=sys.stderr, flush=True,
+            )
             self._send_json(200, resp)
             return
 
@@ -1259,6 +1278,8 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
             is_tool_result=is_tool_res,
         ):
             if ev.kind == "token" and ev.token_id is not None:
+                if first_tok_t is None:
+                    first_tok_t = time.perf_counter()
                 piece = tdec.push(ev.token_id)
                 if piece:
                     for pe in parser.feed(piece):
@@ -1275,6 +1296,8 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
             _emit_parsed(pe)
 
         if done_ev is not None and done_ev.kind == "error":
+            dt_ms = (time.perf_counter() - req_t0) * 1000.0
+            print(f"[req] ERROR id={cid} stream=True dt={dt_ms:.0f}ms err={done_ev.error}", file=sys.stderr, flush=True)
             if not sse_started:
                 self._send_json(500, {"error": {"message": done_ev.error or "Backend inference error", "type": "server_error"}})
                 return
@@ -1297,6 +1320,13 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
         final_chunk["timings"] = build_timings(done_ev)
         self._write_sse_openai(final_chunk)
         self._write_sse_openai("[DONE]")
+        dt_ms = (time.perf_counter() - req_t0) * 1000.0
+        ttft_ms = ((first_tok_t - req_t0) * 1000.0) if first_tok_t is not None else dt_ms
+        print(
+            f"[req] DONE id={cid} stream=True prompt={done_ev.prompt_tokens}t cached={done_ev.cached_tokens}t "
+            f"out={done_ev.completion_tokens}t ttft={ttft_ms:.0f}ms total={dt_ms:.0f}ms finish={finish_reason}",
+            file=sys.stderr, flush=True,
+        )
 
     # -- Anthropic /v1/messages -----------------------------------------
     def _handle_anthropic_messages(self, req: Dict[str, Any]) -> None:
