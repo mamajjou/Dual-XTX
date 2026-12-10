@@ -185,7 +185,7 @@ class KVPoolConfig:
     indexer_dtype: Literal["bf16", "fp32"] = "bf16"
     gdn_state_dtype: Literal["fp32", "fp16"] = "fp32"
     max_active_seqs: int = 16
-    checkpoint_stride_tokens: int = 16384
+    checkpoint_stride_tokens: int = 4096
     checkpoint_ram_gib: float = 4.0                 # ~38 FP32 or ~76 FP16 GDN+PLE checkpoints
 
 

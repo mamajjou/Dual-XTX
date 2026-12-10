@@ -3690,7 +3690,7 @@ class FlashNextEngine(BackendRunner):
         pos_np = np.arange(start_pos, start_pos + T, dtype=np.int32)
         seq_np = np.zeros((T,), dtype=np.int32)
         cur_blocks = (start_pos + T + IDX_BLOCK - 1) // IDX_BLOCK
-        idx_max_blocks = 512 if cur_blocks <= 512 else min(slot.max_idx_blocks, ((cur_blocks + 4095) // 4096) * 4096)
+        idx_max_blocks = min(slot.max_idx_blocks, max(4096, ((cur_blocks + 4095) // 4096) * 4096))
         total_blks_np = np.asarray([cur_blocks], dtype=np.int32)
 
         # For small decode T<=16, gather PLE IQ4_NL directly in-thread (~15 us) to avoid thread/queue wakeup overhead

@@ -971,7 +971,7 @@ class PrefillJitExecutor:
         toks_np = np.asarray(tokens, dtype=np.int32)
         pos_np = np.arange(start_pos, start_pos + T, dtype=np.int32)
         cur_blocks = (start_pos + T + IDX_BLOCK - 1) // IDX_BLOCK
-        idx_max_blocks = 512 if cur_blocks <= 512 else min(slot.max_idx_blocks, ((cur_blocks + 4095) // 4096) * 4096)
+        idx_max_blocks = min(slot.max_idx_blocks, max(4096, ((cur_blocks + 4095) // 4096) * 4096))
         eff_max_blocks = min(slot.max_idx_blocks, idx_max_blocks)
         total_blks_np = np.asarray([cur_blocks], dtype=np.int32)
 
