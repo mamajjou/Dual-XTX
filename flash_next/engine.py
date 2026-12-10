@@ -4465,7 +4465,7 @@ class FlashNextEngine(BackendRunner):
                 self._batched_decode._synced_epoch.pop(int(sid), None)
 
             if self.mode == "gfx1100":
-                pf_exec = self._get_or_create_prefill_jit() if (self.use_jit and len(chunk) >= 64) else None
+                pf_exec = self._get_or_create_prefill_jit() if (self.use_jit and len(chunk) >= 1) else None
                 if pf_exec is not None and pf_exec._gfx1100_ready:
                     top_v, top_i, last_h_seq, taps = pf_exec.run_prefill_forward(
                         slot, chunk, pos, greedy_lm=greedy, multimodal_embeds=mm_arr,

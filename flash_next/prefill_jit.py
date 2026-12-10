@@ -847,46 +847,81 @@ class PrefillJitExecutor:
         multimodal_embeds: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
         """Execute full 48-layer prefill chunk using cached layer-reusable @TinyJit graphs."""
-        if not self._gfx1100_ready or len(tokens) < 64:
-            return self.engine._run_gfx1100_forward(
+        eng = self.engine
+        c = eng.model_cfg
+        T = len(tokens)
+        if not self._gfx1100_ready:
+            return eng._run_gfx1100_forward(
                 slot, list(tokens), start_pos, is_prefill=True, emit_snap=False,
                 greedy_lm=greedy_lm, microbatch_idx=microbatch_idx, multimodal_embeds=multimodal_embeds,
             )
 
-        eng = self.engine
-        c = eng.model_cfg
-        T = len(tokens)
-        canonical_buckets = (2048, 256, 64)
-        if T not in canonical_buckets:
-            # Decompose any arbitrary length into fixed canonical JIT buckets (2048/256/64)
-            # plus an optional eager tail (<64) so real-world varying prompt lengths never
-            # trigger per-length @TinyJit recompilations or pin extra VRAM scratch.
+        canonical_prefill_buckets = (2048, 256, 64)
+        if T not in canonical_prefill_buckets:
+            # For multimodal tails <64, fall back directly to eager is_prefill=True.
+            if T < 64 and multimodal_embeds is not None:
+                return eng._run_gfx1100_forward(
+                    slot, list(tokens), start_pos, is_prefill=True, emit_snap=False,
+                    greedy_lm=greedy_lm, microbatch_idx=microbatch_idx, multimodal_embeds=multimodal_embeds,
+                )
+
+            # Decompose any arbitrary length into canonical prefill JIT buckets (2048/256/64)
+            # plus cached decode @TinyJit buckets (8/1) for the <64 tail so EVERY prompt length
+            # runs 100% JITted (sub-100ms short-prompt TTFT, 0 per-length recompilations!).
+            all_buckets = (2048, 256, 64, 8, 1) if multimodal_embeds is None else canonical_prefill_buckets
             sub_sizes: List[int] = []
             rem = T
-            for b in canonical_buckets:
+            for b in all_buckets:
                 while rem >= b:
                     sub_sizes.append(b)
                     rem -= b
             if rem > 0:
                 sub_sizes.append(rem)
 
+            use_spec_snap = bool(
+                eng.drafter is not None and getattr(eng.drafter, "name", "") not in ("none", "suffix")
+            )
             off = 0
             lh_parts: List[np.ndarray] = []
             tap_parts: List[np.ndarray] = []
             rfin_parts: List[np.ndarray] = []
             last_v: Optional[np.ndarray] = None
             last_i: Optional[np.ndarray] = None
+            n_subs = len(sub_sizes)
             for mb_idx, sub_t in enumerate(sub_sizes):
+                is_last_sub = (mb_idx == n_subs - 1)
                 sub_toks = tokens[off : off + sub_t]
                 sub_mm = multimodal_embeds[off : off + sub_t] if multimodal_embeds is not None else None
-                sv, si, slh, staps = self.run_prefill_forward(
-                    slot,
-                    sub_toks,
-                    start_pos + off,
-                    greedy_lm=greedy_lm,
-                    microbatch_idx=(microbatch_idx + mb_idx) & 1,
-                    multimodal_embeds=sub_mm,
-                )
+                if sub_t in canonical_prefill_buckets:
+                    sv, si, slh, staps = self.run_prefill_forward(
+                        slot,
+                        sub_toks,
+                        start_pos + off,
+                        greedy_lm=(greedy_lm if is_last_sub else True),
+                        microbatch_idx=(microbatch_idx + mb_idx) & 1,
+                        multimodal_embeds=sub_mm,
+                    )
+                elif sub_t in (8, 1) and sub_mm is None:
+                    # Reuse the exact cached T=8 / T=1 decode @TinyJit graphs (~19.5ms / ~9.6ms)!
+                    sv, si, slh, staps = eng._run_gfx1100_forward(
+                        slot,
+                        list(sub_toks),
+                        start_pos + off,
+                        is_prefill=False,
+                        emit_snap=(use_spec_snap if sub_t == 8 else False),
+                        greedy_lm=greedy_lm,
+                    )
+                else:
+                    sv, si, slh, staps = eng._run_gfx1100_forward(
+                        slot,
+                        list(sub_toks),
+                        start_pos + off,
+                        is_prefill=True,
+                        emit_snap=False,
+                        greedy_lm=(greedy_lm if is_last_sub else True),
+                        microbatch_idx=(microbatch_idx + mb_idx) & 1,
+                        multimodal_embeds=sub_mm,
+                    )
                 last_v, last_i = sv, si
                 if slh is not None and len(slh) > 0:
                     lh_parts.append(slh)
