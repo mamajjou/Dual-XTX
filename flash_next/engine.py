@@ -3110,6 +3110,7 @@ class FlashNextEngine(BackendRunner):
         layer_start: int = 0,
         layer_end: Optional[int] = None,
         carry_in: Optional[Dict[str, Any]] = None,
+        slot_bufs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Construct the complete 48-layer hybrid TinyGrad UOp graph for ONE rank.
 
@@ -3190,11 +3191,19 @@ class FlashNextEngine(BackendRunner):
             pending_inj: Optional[Tensor] = None
             pending_call_id: int = 0
 
+        s_ple_hist = slot_bufs["ple_hist"] if slot_bufs is not None else slot.ple_hist[rank]
+        s_page_table = slot_bufs["page_table_dev"] if slot_bufs is not None else slot.page_table_dev[rank]
+        s_idx_pooled = slot_bufs["idx_pooled"] if slot_bufs is not None else slot.idx_pooled_bf16[rank]
+        s_idx_tail = slot_bufs["idx_tail"] if slot_bufs is not None else slot.idx_tail[rank]
+        s_idx_dead = slot_bufs["idx_dead"] if slot_bufs is not None else slot.idx_dead[rank]
+        s_gdn_states = slot_bufs["gdn_states"] if slot_bufs is not None else slot.gdn_states[rank]
+        s_gdn_convs = slot_bufs["gdn_conv_states"] if slot_bufs is not None else slot.gdn_conv_states[rank]
+
         new_gdn_states: List[Tensor] = []
         new_gdn_convs: List[Tensor] = []
         snap_gdn_states: List[Optional[Tensor]] = []
         snap_gdn_convs: List[Optional[Tensor]] = []
-        new_ple_hist: Tensor = slot.ple_hist[rank]
+        new_ple_hist: Tensor = s_ple_hist
         snap_ple_hist: Optional[Tensor] = None
         new_idx_pooled: List[Tensor] = []
         new_idx_tails: List[Tensor] = []
@@ -3238,7 +3247,7 @@ class FlashNextEngine(BackendRunner):
                     proj_v = q8_wmma_prefill(self._w_raw(rank, f"{p}.ple_value.weight"), ple_q8, c.n_embd, c.n_embd, T)
                     R_ple, new_ple_hist, snap_ple_hist = ple_iq4nl_dequant_and_forward(
                         R_f32.reshape(T, c.hc_dim),
-                        slot.ple_hist[rank],
+                        s_ple_hist,
                         self._w_tensor(rank, f"{p}.ple_norm_key.weight"),
                         self._w_tensor(rank, f"{p}.ple_norm_query.weight"),
                         self._w_tensor(rank, f"{p}.ple_norm_conv.weight"),
@@ -3249,11 +3258,11 @@ class FlashNextEngine(BackendRunner):
                         is_prefill=True,
                         emit_snap=False,
                     )
-                    new_ple_hist = slot.ple_hist[rank].assign(new_ple_hist)
+                    new_ple_hist = s_ple_hist.assign(new_ple_hist)
                 else:
                     R_ple, new_ple_hist, snap_ple_hist = ple_iq4nl_dequant_and_forward(
                         R_f32.reshape(T, c.hc_dim),
-                        slot.ple_hist[rank],
+                        s_ple_hist,
                         self._w_tensor(rank, f"{p}.ple_norm_key.weight"),
                         self._w_tensor(rank, f"{p}.ple_norm_query.weight"),
                         self._w_tensor(rank, f"{p}.ple_norm_conv.weight"),
@@ -3350,7 +3359,7 @@ class FlashNextEngine(BackendRunner):
                         self._w_tensor(rank, f"{p}.attn_q_norm.weight"),
                         self._w_tensor(rank, f"{p}.attn_k_norm.weight"),
                         self._cos_tab_dev[rank], self._sin_tab_dev[rank],
-                        slot.page_table_dev[rank], seq_ids_dev, pos_dev,
+                        s_page_table, seq_ids_dev, pos_dev,
                         n_head=q_heads_l, n_head_kv=kv_heads_l, max_pages=slot.max_pages, eps=c.rms_eps,
                     )
                 else:
@@ -3359,16 +3368,16 @@ class FlashNextEngine(BackendRunner):
                         self._w_tensor(rank, f"{p}.attn_q_norm.weight"),
                         self._w_tensor(rank, f"{p}.attn_k_norm.weight"),
                         self._cos_tab_dev[rank], self._sin_tab_dev[rank],
-                        slot.page_table_dev[rank], seq_ids_dev, pos_dev,
+                        s_page_table, seq_ids_dev, pos_dev,
                         n_head=q_heads_l, n_head_kv=kv_heads_l, max_pages=slot.max_pages, eps=c.rms_eps,
                     )
                 new_kv_pools.append(kv_upd)
 
                 if emit_snap and T > 1:
                     idx_p_new, idx_t_new, idx_d_new, idx_t_snap = qsa_indexer_append_bf16(
-                        slot.idx_pooled_bf16[rank][q_ord],
-                        slot.idx_tail[rank][q_ord],
-                        slot.idx_dead[rank][q_ord],
+                        s_idx_pooled[q_ord],
+                        s_idx_tail[q_ord],
+                        s_idx_dead[q_ord],
                         idx_raw,
                         self._w_tensor(rank, f"{p}.indexer.k_norm.weight"),
                         self._cos_tab_dev[rank], self._sin_tab_dev[rank], pos_dev,
@@ -3378,9 +3387,9 @@ class FlashNextEngine(BackendRunner):
                     snap_idx_tails.append(idx_t_snap)
                 else:
                     idx_p_new, idx_t_new, idx_d_new = qsa_indexer_append_bf16(
-                        slot.idx_pooled_bf16[rank][q_ord],
-                        slot.idx_tail[rank][q_ord],
-                        slot.idx_dead[rank][q_ord],
+                        s_idx_pooled[q_ord],
+                        s_idx_tail[q_ord],
+                        s_idx_dead[q_ord],
                         idx_raw,
                         self._w_tensor(rank, f"{p}.indexer.k_norm.weight"),
                         self._cos_tab_dev[rank], self._sin_tab_dev[rank], pos_dev,
@@ -3404,13 +3413,13 @@ class FlashNextEngine(BackendRunner):
                 )
                 if is_prefill:
                     attn_ctx = qsa_paged_prefill_wmma(
-                        q_rot, gate_t, kv_upd, slot.page_table_dev[rank], seq_ids_dev,
+                        q_rot, gate_t, kv_upd, s_page_table, seq_ids_dev,
                         sel_ids, sel_cnt, codec=codec, n_head=q_heads_l, n_head_kv=kv_heads_l,
                         max_pages=slot.max_pages, max_sel=c.idx_top_k,
                     )
                 else:
                     attn_ctx = qsa_paged_decode_splitk(
-                        q_rot, gate_t, kv_upd, slot.page_table_dev[rank], seq_ids_dev,
+                        q_rot, gate_t, kv_upd, s_page_table, seq_ids_dev,
                         sel_ids, sel_cnt, codec=codec, n_head=q_heads_l, n_head_kv=kv_heads_l,
                         max_pages=slot.max_pages, max_sel=c.idx_top_k,
                     )
@@ -3425,7 +3434,7 @@ class FlashNextEngine(BackendRunner):
 
                 if is_prefill:
                     q_g, k_g, v_g, gate_g, beta_g, conv_new = gdn_pre_prefill(
-                        qkv, slot.gdn_conv_states[rank][g_ord],
+                        qkv, s_gdn_convs[g_ord],
                         self._w_tensor(rank, f"{p}.ssm_conv1d.weight"),
                         alpha_raw, beta_raw,
                         self._w_tensor(rank, f"{p}.ssm_dt.bias"),
@@ -3433,16 +3442,16 @@ class FlashNextEngine(BackendRunner):
                         h_k=h_k_l, h_v=h_v_l, eps=c.rms_eps,
                     )
                     y_gdn, st_new = gdn_chunk64_wy_prefill(
-                        slot.gdn_states[rank][g_ord], q_g, k_g, v_g, gate_g, beta_g,
+                        s_gdn_states[g_ord], q_g, k_g, v_g, gate_g, beta_g,
                         z_raw.reshape(T, h_v_l, c.ssm_state_size),
                         self._w_tensor(rank, f"{p}.ssm_norm.weight"),
                         h_k=h_k_l, h_v=h_v_l, eps=c.rms_eps, state_dtype=self.cfg.kv.gdn_state_dtype,
                     )
-                    conv_new = slot.gdn_conv_states[rank][g_ord].assign(conv_new)
+                    conv_new = s_gdn_convs[g_ord].assign(conv_new)
                     snap_conv_l, snap_st_l = None, None
                 else:
                     q_g, k_g, v_g, gate_g, beta_g, conv_new, snap_conv_l = gdn_pre_decode(
-                        qkv, slot.gdn_conv_states[rank][g_ord],
+                        qkv, s_gdn_convs[g_ord],
                         self._w_tensor(rank, f"{p}.ssm_conv1d.weight"),
                         alpha_raw, beta_raw,
                         self._w_tensor(rank, f"{p}.ssm_dt.bias"),
@@ -3450,7 +3459,7 @@ class FlashNextEngine(BackendRunner):
                         h_k=h_k_l, h_v=h_v_l, eps=c.rms_eps, emit_snap=emit_snap,
                     )
                     y_gdn, st_new, snap_st_l = gdn_step_snap(
-                        slot.gdn_states[rank][g_ord], q_g, k_g, v_g, gate_g, beta_g,
+                        s_gdn_states[g_ord], q_g, k_g, v_g, gate_g, beta_g,
                         z_raw.reshape(T, h_v_l, c.ssm_state_size),
                         self._w_tensor(rank, f"{p}.ssm_norm.weight"),
                         h_k=h_k_l, h_v=h_v_l, eps=c.rms_eps,
@@ -3880,10 +3889,49 @@ class FlashNextEngine(BackendRunner):
         cap_r_fin = bool(getattr(self, "_capture_R_final", False))
         need_taps_hp = bool(self._effective_tap_layers) and (self.drafter is not None) and (getattr(self.drafter, "name", "") not in ("none", "suffix")) and (not cap_r_fin)
 
+        def _pack_slot_args(sl: SequenceSlotState) -> List[Tensor]:
+            args_out: List[Tensor] = []
+            for r_i in range(self.tp_size):
+                items = (
+                    [sl.ple_hist[r_i], sl.page_table_dev[r_i]]
+                    + list(sl.idx_pooled_bf16[r_i])
+                    + list(sl.idx_tail[r_i])
+                    + list(sl.idx_dead[r_i])
+                    + list(sl.gdn_states[r_i])
+                    + list(sl.gdn_conv_states[r_i])
+                )
+                for t_it in items:
+                    t_it.uop.base.buffer.ensure_allocated()
+                args_out.extend(items)
+            return args_out
+
+        def _unpack_slot_args(s_args: Tuple[Tensor, ...]) -> List[Dict[str, Any]]:
+            nq = self.model_cfg.n_qsa_layers
+            ng = self.model_cfg.n_gdn_layers
+            per_r = 2 + 3 * nq + 2 * ng
+            out_bufs: List[Dict[str, Any]] = []
+            for r_i in range(self.tp_size):
+                off = r_i * per_r
+                ple_h = s_args[off]
+                pt_d = s_args[off + 1]
+                cur = off + 2
+                idx_p = list(s_args[cur : cur + nq]); cur += nq
+                idx_t = list(s_args[cur : cur + nq]); cur += nq
+                idx_d = list(s_args[cur : cur + nq]); cur += nq
+                gdn_s = list(s_args[cur : cur + ng]); cur += ng
+                gdn_c = list(s_args[cur : cur + ng])
+                out_bufs.append({
+                    "ple_hist": ple_h, "page_table_dev": pt_d,
+                    "idx_pooled": idx_p, "idx_tail": idx_t, "idx_dead": idx_d,
+                    "gdn_states": gdn_s, "gdn_conv_states": gdn_c,
+                })
+            return out_bufs
+
         def _graph_body(
             t0: Tensor, p0: Tensor, s0: Tensor, pl0: Tensor, tb0: Tensor,
             t1: Optional[Tensor], p1: Optional[Tensor], s1: Optional[Tensor], pl1: Optional[Tensor], tb1: Optional[Tensor],
             mm_devs_in: List[Optional[Tensor]],
+            slot_bufs_per_rank: Optional[List[Dict[str, Any]]] = None,
         ) -> Tuple[List[Dict[str, Any]], List[Tensor]]:
             res_ranks: List[Dict[str, Any]] = []
             for r in range(self.tp_size):
@@ -3899,6 +3947,7 @@ class FlashNextEngine(BackendRunner):
                     microbatch_idx=microbatch_idx,
                     idx_max_blocks=idx_max_blocks,
                     multimodal_emb_dev=mm_devs_in[r],
+                    slot_bufs=(slot_bufs_per_rank[r] if slot_bufs_per_rank is not None else None),
                 )
                 res_ranks.append(out_r)
 
@@ -3951,20 +4000,27 @@ class FlashNextEngine(BackendRunner):
         jit_key: Optional[Any] = None
         if use_pinned_decode_io:
             jit_cache = self._jit_decode_runners
-            jit_key = (T, int(emit_snap), int(greedy_lm), slot.slot_idx, microbatch_idx & 1, idx_max_blocks, int(need_taps_hp), int(cap_r_fin))
+            # Slot-independent key: ALL concurrent slots share the exact same 48L decode JIT!
+            jit_key = (T, int(emit_snap), int(greedy_lm), microbatch_idx & 1, idx_max_blocks, int(need_taps_hp), int(cap_r_fin))
             if jit_key not in jit_cache:
                 # Synchronize BOTH GPUs before evicting any JIT buffers or calling free_cache()
                 for d in self.devices:
                     Device[d].synchronize()
-                # Keep strictly ONE cached 48L decode JIT per (T, emit_snap, greedy_lm, mb) across all slots/buckets
-                # so concurrent multi-slot traffic never duplicates ~600-800 MiB/card decode graphs into OOM.
                 stale_dk = [
                     k for k in list(jit_cache.keys())
                     if k[0] == T and k[1] == int(emit_snap) and k[2] == int(greedy_lm)
-                    and k[4] == (microbatch_idx & 1) and k != jit_key
+                    and k[3] == (microbatch_idx & 1) and k != jit_key
                 ]
                 for sk in stale_dk:
                     jit_cache.pop(sk, None)
+                    self._jit_rollback_runners.pop(sk, None)
+                    old_rb_io = self._jit_rollback_io.pop(sk, None)
+                    if old_rb_io is not None:
+                        for arr in old_rb_io.get("_all", ()):
+                            try:
+                                arr.deallocate()
+                            except Exception:
+                                pass
                     old_io = self._jit_decode_io.pop(sk, None)
                     if old_io is not None:
                         for arr in old_io.get("_all", ()):
@@ -3972,6 +4028,8 @@ class FlashNextEngine(BackendRunner):
                                 arr.deallocate()
                             except Exception:
                                 pass
+                if stale_dk:
+                    self._clear_hcq2_eager_caches()
                 gc.collect()
                 for d in self.devices:
                     alloc = getattr(Device[d], "allocator", None)
@@ -4004,7 +4062,8 @@ class FlashNextEngine(BackendRunner):
                 mm_none: List[Optional[Tensor]] = [None] * self.tp_size
 
                 @TinyJit
-                def _jitted_hp():
+                def _jitted_hp(*s_args: Tensor):
+                    s_bufs = _unpack_slot_args(s_args)
                     rr, fl = _graph_body(
                         hp_toks[0].tensor, hp_pos[0].tensor, hp_seq[0].tensor, hp_ple[0].tensor, hp_tb[0].tensor,
                         hp_toks[1].tensor if self.tp_size == 2 else None,
@@ -4013,6 +4072,7 @@ class FlashNextEngine(BackendRunner):
                         hp_ple[1].tensor if self.tp_size == 2 else None,
                         hp_tb[1].tensor if self.tp_size == 2 else None,
                         mm_none,
+                        slot_bufs_per_rank=s_bufs,
                     )
                     for r_i in range(self.tp_size):
                         fl.append(hp_lm_v[r_i].tensor.assign(rr[r_i]["lm_v"].reshape(hp_lm_v[r_i].shape)))
@@ -4034,7 +4094,8 @@ class FlashNextEngine(BackendRunner):
                 io_entry["pos"][r_i].write(pos_np)
                 io_entry["ple"][r_i].write(ple_raw_np)
                 io_entry["tb"][r_i].write(total_blks_np)
-            res_ranks = jit_cache[jit_key]()
+            slot_args = _pack_slot_args(slot)
+            res_ranks = jit_cache[jit_key](*slot_args)
             for d in self.devices:
                 Device[d].synchronize()
         else:
@@ -4156,15 +4217,57 @@ class FlashNextEngine(BackendRunner):
         acc_np = np.array([int(accept_idx)], dtype=np.int32)
         prm_np = np.array([int(accept_idx), int(spare_blk)], dtype=np.int32)
 
-        def _rb_body_tensors(accs: List[Tensor], prms: List[Tensor]) -> Tensor:
+        def _pack_rb_args(sl: SequenceSlotState) -> List[Tensor]:
+            args_out: List[Tensor] = []
+            for r_i in range(self.tp_size):
+                items = (
+                    [sl.ple_hist[r_i]]
+                    + list(sl.idx_pooled_bf16[r_i])
+                    + list(sl.idx_tail[r_i])
+                    + list(sl.idx_dead[r_i])
+                    + list(sl.gdn_states[r_i])
+                    + list(sl.gdn_conv_states[r_i])
+                )
+                for t_it in items:
+                    t_it.uop.base.buffer.ensure_allocated()
+                args_out.extend(items)
+            return args_out
+
+        def _unpack_rb_args(s_args: Tuple[Tensor, ...]) -> List[Dict[str, Any]]:
+            nq = slot.n_qsa
+            ng = slot.n_gdn
+            per_r = 1 + 3 * nq + 2 * ng
+            out_bufs: List[Dict[str, Any]] = []
+            for r_i in range(self.tp_size):
+                off = r_i * per_r
+                ple_h = s_args[off]
+                cur = off + 1
+                idx_p = list(s_args[cur : cur + nq]); cur += nq
+                idx_t = list(s_args[cur : cur + nq]); cur += nq
+                idx_d = list(s_args[cur : cur + nq]); cur += nq
+                gdn_s = list(s_args[cur : cur + ng]); cur += ng
+                gdn_c = list(s_args[cur : cur + ng])
+                out_bufs.append({
+                    "ple_hist": ple_h, "idx_pooled": idx_p, "idx_tail": idx_t, "idx_dead": idx_d,
+                    "gdn_states": gdn_s, "gdn_conv_states": gdn_c,
+                })
+            return out_bufs
+
+        def _rb_body_tensors(accs: List[Tensor], prms: List[Tensor], rb_bufs: Optional[List[Dict[str, Any]]] = None) -> Tensor:
             to_realize: List[Tensor] = []
             for r in range(self.tp_size):
                 acc_t = accs[r]
                 idx_params_t = prms[r]
+                g_st = rb_bufs[r]["gdn_states"] if rb_bufs is not None else slot.gdn_states[r]
+                g_cv = rb_bufs[r]["gdn_conv_states"] if rb_bufs is not None else slot.gdn_conv_states[r]
+                p_hi = rb_bufs[r]["ple_hist"] if rb_bufs is not None else slot.ple_hist[r]
+                i_po = rb_bufs[r]["idx_pooled"] if rb_bufs is not None else slot.idx_pooled_bf16[r]
+                i_ta = rb_bufs[r]["idx_tail"] if rb_bufs is not None else slot.idx_tail[r]
+                i_de = rb_bufs[r]["idx_dead"] if rb_bufs is not None else slot.idx_dead[r]
                 for g in range(slot.n_gdn):
                     if slot.gdn_snap_states[r][g] is not None:
                         to_realize.append(gdn_rollback(
-                            slot.gdn_states[r][g],
+                            g_st[g],
                             slot.gdn_snap_states[r][g],
                             acc_t,
                             h_v=slot.h_v_local,
@@ -4172,20 +4275,20 @@ class FlashNextEngine(BackendRunner):
                         ))
                     if slot.gdn_snap_convs[r][g] is not None:
                         to_realize.append(gdn_conv_rollback(
-                            slot.gdn_conv_states[r][g],
+                            g_cv[g],
                             slot.gdn_snap_convs[r][g],
                             acc_t,
                             h_k=slot.h_k_local,
                             h_v=slot.h_v_local,
                         ))
                 if slot.ple_snap_hist[r] is not None:
-                    to_realize.append(ple_conv_snap_rollback(slot.ple_hist[r], slot.ple_snap_hist[r], acc_t))
+                    to_realize.append(ple_conv_snap_rollback(p_hi, slot.ple_snap_hist[r], acc_t))
                 for q in range(slot.n_qsa):
                     if slot.idx_snap_tail[r][q] is not None:
                         p_new, t_new = qsa_indexer_tail_rollback(
-                            slot.idx_pooled_bf16[r][q],
-                            slot.idx_tail[r][q],
-                            slot.idx_dead[r][q],
+                            i_po[q],
+                            i_ta[q],
+                            i_de[q],
                             slot.idx_snap_tail[r][q],
                             idx_params_t,
                         )
@@ -4195,20 +4298,20 @@ class FlashNextEngine(BackendRunner):
             return to_realize[0] if to_realize else accs[0]
 
         if self.use_jit and slot._last_snap_jit_key is not None:
-            rb_key = (slot.slot_idx, slot._last_snap_jit_key)
+            rb_key = slot._last_snap_jit_key
             if rb_key not in self._jit_rollback_runners:
                 hp_acc = [_HostPinnedArray(d, (1,), dtypes.int32, np.int32) for d in self.devices]
                 hp_prm = [_HostPinnedArray(d, (2,), dtypes.int32, np.int32) for d in self.devices]
                 self._jit_rollback_io[rb_key] = {"acc": hp_acc, "prm": hp_prm, "_all": hp_acc + hp_prm}
                 @TinyJit
-                def _rb_jit():
-                    return _rb_body_tensors([a.tensor for a in hp_acc], [p.tensor for p in hp_prm])
+                def _rb_jit(*s_args: Tensor):
+                    return _rb_body_tensors([a.tensor for a in hp_acc], [p.tensor for p in hp_prm], _unpack_rb_args(s_args))
                 self._jit_rollback_runners[rb_key] = _rb_jit
             rb_io = self._jit_rollback_io[rb_key]
             for r in range(self.tp_size):
                 rb_io["acc"][r].write(acc_np)
                 rb_io["prm"][r].write(prm_np)
-            self._jit_rollback_runners[rb_key]()
+            self._jit_rollback_runners[rb_key](*_pack_rb_args(slot))
         else:
             acc_devs = [Tensor(acc_np, dtype=dtypes.int32, device=dev) for dev in self.devices]
             prm_devs = [Tensor(prm_np, dtype=dtypes.int32, device=dev) for dev in self.devices]
