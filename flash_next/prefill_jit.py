@@ -146,9 +146,10 @@ class _PinOrDeviceBuffer:
 class PrefillJitExecutor:
     """Reusable-layer @TinyJit prefill executor eliminating 48-layer schedule overhead."""
 
-    def __init__(self, engine: FlashNextEngine, *, use_pinned_io: bool = True) -> None:
+    def __init__(self, engine: FlashNextEngine, *, use_pinned_io: bool = True, max_chunk_t: int = 2048) -> None:
         self.engine = engine
         self.use_pinned_io = bool(use_pinned_io)
+        self.max_chunk_t = int(max_chunk_t)
         self._gfx1100_ready = (
             engine.mode == "gfx1100"
             and engine.device_shards is not None
@@ -543,6 +544,11 @@ class PrefillJitExecutor:
         key = (T, int(use_gu_had), int(use_d_had))
         if key in self._gdn_jits:
             return self._gdn_jits[key]
+        gc.collect()
+        for d in self.engine.devices:
+            alloc = getattr(Device[d], "allocator", None)
+            if alloc is not None and hasattr(alloc, "free_cache"):
+                alloc.free_cache()
 
         eng = self.engine
         c = eng.model_cfg
@@ -635,6 +641,20 @@ class PrefillJitExecutor:
         key = (T, codec, eff_max_blocks, max_pages, slot_max_idx_blocks, int(use_gu_had), int(use_d_had))
         if key in self._qsa_jits:
             return self._qsa_jits[key]
+        # Evict stale eff_max_blocks bucket for same (T, codec, hadamard) so long sessions
+        # never accumulate multiple ~400-800 MiB QSA prefill JIT graphs in VRAM.
+        stale_keys = [
+            k for k in list(self._qsa_jits.keys())
+            if k[0] == T and k[1] == codec and k[5] == int(use_gu_had) and k[6] == int(use_d_had) and k != key
+        ]
+        if stale_keys:
+            for sk in stale_keys:
+                self._qsa_jits.pop(sk, None)
+        gc.collect()
+        for d in self.engine.devices:
+            alloc = getattr(Device[d], "allocator", None)
+            if alloc is not None and hasattr(alloc, "free_cache"):
+                alloc.free_cache()
 
         eng = self.engine
         c = eng.model_cfg
@@ -856,10 +876,10 @@ class PrefillJitExecutor:
                 greedy_lm=greedy_lm, microbatch_idx=microbatch_idx, multimodal_embeds=multimodal_embeds,
             )
 
-        canonical_prefill_buckets = (2048, 256, 64)
+        canonical_prefill_buckets = (1024, 128) if self.max_chunk_t <= 1024 else (2048, 256, 64)
         if T not in canonical_prefill_buckets:
             # For multimodal tails <64, fall back directly to eager is_prefill=True.
-            if T < 64 and multimodal_embeds is not None:
+            if T < canonical_prefill_buckets[-1] and multimodal_embeds is not None:
                 return eng._run_gfx1100_forward(
                     slot, list(tokens), start_pos, is_prefill=True, emit_snap=False,
                     greedy_lm=greedy_lm, microbatch_idx=microbatch_idx, multimodal_embeds=multimodal_embeds,
@@ -868,7 +888,7 @@ class PrefillJitExecutor:
             # Decompose any arbitrary length into canonical prefill JIT buckets (2048/256/64)
             # plus cached decode @TinyJit buckets (8/1) for the <64 tail so EVERY prompt length
             # runs 100% JITted (sub-100ms short-prompt TTFT, 0 per-length recompilations!).
-            all_buckets = (2048, 256, 64, 8, 1) if multimodal_embeds is None else canonical_prefill_buckets
+            all_buckets = (canonical_prefill_buckets + (8, 1)) if multimodal_embeds is None else canonical_prefill_buckets
             sub_sizes: List[int] = []
             rem = T
             for b in all_buckets:
@@ -897,7 +917,7 @@ class PrefillJitExecutor:
                         slot,
                         sub_toks,
                         start_pos + off,
-                        greedy_lm=(greedy_lm if is_last_sub else True),
+                        greedy_lm=(False if self.max_chunk_t <= 1024 else (greedy_lm if is_last_sub else True)),
                         microbatch_idx=(microbatch_idx + mb_idx) & 1,
                         multimodal_embeds=sub_mm,
                     )

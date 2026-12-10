@@ -28,7 +28,9 @@ import os
 from pathlib import Path
 import re
 import threading
+import sys
 import time
+import traceback
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Protocol, Sequence, Set, Tuple, Union
 import urllib.parse
 import uuid
@@ -987,7 +989,9 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
         path, query = self._clean_path()
         eng = self.server.engine
         if path in ("/", "/health"):
-            self._send_json(200, eng.health())
+            h = eng.health()
+            alive = h.get("scheduler", {}).get("worker_alive", True)
+            self._send_json(200 if alive else 503, h)
             return
         if path in ("/v1/models", "/models"):
             self._send_json(
@@ -1025,13 +1029,23 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
         req = self._read_json_body()
         if req is None:
             return
-        if path == "/v1/chat/completions":
-            self._handle_openai_chat(req)
-            return
-        if path == "/v1/messages":
-            self._handle_anthropic_messages(req)
-            return
-        self._send_json(404, {"error": {"message": f"Unknown endpoint {path}", "type": "not_found"}})
+        try:
+            if path == "/v1/chat/completions":
+                self._handle_openai_chat(req)
+                return
+            if path == "/v1/messages":
+                self._handle_anthropic_messages(req)
+                return
+            self._send_json(404, {"error": {"message": f"Unknown endpoint {path}", "type": "not_found"}})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:
+            print(f"[flash-next-http] ERROR handling POST {path}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            traceback.print_exc(file=sys.stderr)
+            try:
+                self._send_json(500, {"error": {"message": f"{type(exc).__name__}: {exc}", "type": "server_error"}})
+            except Exception:
+                pass
 
     # -- OpenAI /v1/chat/completions -----------------------------------
     def _sampling_from_req(self, req: Dict[str, Any], default_max_tokens: int = 4096) -> SamplingParams:
@@ -1042,15 +1056,26 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
             stops = tuple(str(s) for s in stop_raw)
         else:
             stops = ()
-        max_toks = req.get("max_completion_tokens", req.get("max_tokens", default_max_tokens))
+        def _f(key: str, default: float) -> float:
+            v = req.get(key)
+            return float(default if v is None else v)
+
+        def _i(key: str, default: int) -> int:
+            v = req.get(key)
+            return int(default if v is None else v)
+
+        raw_max = req.get("max_completion_tokens")
+        if raw_max is None:
+            raw_max = req.get("max_tokens")
+        max_toks = default_max_tokens if raw_max is None else int(raw_max)
         return SamplingParams(
-            temperature=float(req.get("temperature", 1.0)),
-            top_p=float(req.get("top_p", 0.95)),
-            top_k=int(req.get("top_k", 20)),
-            min_p=float(req.get("min_p", 0.0)),
-            presence_penalty=float(req.get("presence_penalty", 0.0)),
-            repetition_penalty=float(req.get("repetition_penalty", 1.0)),
-            max_tokens=max(1, int(max_toks or default_max_tokens)),
+            temperature=_f("temperature", 1.0),
+            top_p=_f("top_p", 0.95),
+            top_k=_i("top_k", 20),
+            min_p=_f("min_p", 0.0),
+            presence_penalty=_f("presence_penalty", 0.0),
+            repetition_penalty=_f("repetition_penalty", 1.0),
+            max_tokens=max(1, max_toks),
             stop=stops,
             seed=int(req["seed"]) if req.get("seed") is not None else None,
         )
@@ -1131,6 +1156,9 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
                 elif pe.kind == "tool_call" and pe.tool_call is not None:
                     tool_calls.append(pe.tool_call)
 
+            if done_ev is not None and done_ev.kind == "error":
+                self._send_json(500, {"error": {"message": done_ev.error or "Backend inference error", "type": "server_error"}})
+                return
             done_ev = done_ev or TokenEvent(kind="done", finish_reason="stop", prompt_tokens=len(prompt_tokens))
             raw_finish = done_ev.finish_reason or "stop"
             finish_reason = "tool_calls" if (tool_calls and raw_finish == "stop") else (
@@ -1171,8 +1199,8 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
             self._send_json(200, resp)
             return
 
-        # Streaming SSE OpenAI response
-        self._start_sse()
+        # Streaming SSE OpenAI response (start SSE lazily so prefill errors return HTTP 500 JSON)
+        sse_started = False
         opened = False
         tool_idx = 0
 
@@ -1186,7 +1214,10 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
             }
 
         def _ensure_opened() -> None:
-            nonlocal opened
+            nonlocal opened, sse_started
+            if not sse_started:
+                self._start_sse()
+                sse_started = True
             if not opened:
                 opened = True
                 self._write_sse_openai(_chunk({"role": "assistant", "content": ""}))
@@ -1243,6 +1274,13 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
         for pe in parser.flush():
             _emit_parsed(pe)
 
+        if done_ev is not None and done_ev.kind == "error":
+            if not sse_started:
+                self._send_json(500, {"error": {"message": done_ev.error or "Backend inference error", "type": "server_error"}})
+                return
+            self._write_sse_openai({"error": {"message": done_ev.error or "Backend inference error", "type": "server_error"}})
+            self._write_sse_openai("[DONE]")
+            return
         _ensure_opened()
         done_ev = done_ev or TokenEvent(kind="done", finish_reason="stop", prompt_tokens=len(prompt_tokens))
         raw_finish = done_ev.finish_reason or "stop"

@@ -497,7 +497,7 @@ void k_gdn_st_cpu(float * restrict out, float * restrict st, const float * restr
 
                 st = exe.stats()
                 self.assertEqual(st["n_gdn_jits"], 1)
-                self.assertEqual(st["n_qsa_jits"], 2)  # 512 and 8192 buckets
+                self.assertEqual(st["n_qsa_jits"], 1)  # 512 evicted when 8192 bucket captured
                 self.assertEqual(st["n_epilogue_jits"], 1)
                 self.assertEqual(st["prefill_jit_calls"], 3)
                 for j in exe._gdn_jits.values():

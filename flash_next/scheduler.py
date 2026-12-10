@@ -18,7 +18,10 @@ from collections import deque
 from dataclasses import dataclass, field
 import queue
 import threading
+import gc
+import sys
 import time
+import traceback
 from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Protocol, Sequence, Set, Tuple
 import numpy as np
 
@@ -792,6 +795,50 @@ class ContinuousBatchScheduler:
         if t is not None and t.is_alive():
             t.join(timeout=timeout)
 
+    def _fail_active_sequences_on_error(self, exc: Exception) -> None:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        with self._lock:
+            failed_states = list(self._active_prefill.values()) + list(self._active_decode.values())
+            for st in failed_states:
+                st.status = "error"
+                st.finish_reason = "error"
+                st.finished_at = time.perf_counter()
+                self._active_prefill.pop(st.seq_id, None)
+                self._active_decode.pop(st.seq_id, None)
+                try:
+                    self._release_seq_resources_unlocked(st.seq_id)
+                except Exception:
+                    pass
+                h = self._handles.get(st.req_id)
+                if h is not None:
+                    h._push(
+                        TokenEvent(
+                            kind="error",
+                            finish_reason="error",
+                            prompt_tokens=st.prompt_len,
+                            cached_tokens=st.cached_prefix_tokens,
+                            completion_tokens=len(st.generated_tokens),
+                            prompt_ms=st.prompt_ms,
+                            decode_ms=st.decode_ms,
+                            drafts_proposed=st.drafts_proposed,
+                            drafts_accepted=st.drafts_accepted,
+                            error=err_msg,
+                        )
+                    )
+            self._wakeup.notify_all()
+        # Reclaim cached GPU slabs after an error (e.g. transient OOM) so subsequent requests recover
+        try:
+            gc.collect()
+            devs = getattr(self.runner, "devices", None)
+            if devs:
+                from tinygrad import Device
+                for d in devs:
+                    alloc = getattr(Device[d], "allocator", None)
+                    if alloc is not None and hasattr(alloc, "free_cache"):
+                        alloc.free_cache()
+        except Exception:
+            pass
+
     def _loop(self) -> None:
         while not self._stop_event.is_set():
             with self._lock:
@@ -799,7 +846,12 @@ class ContinuousBatchScheduler:
                     self._wakeup.wait(timeout=0.05)
                 if self._stop_event.is_set():
                     break
-            self.step()
+            try:
+                self.step()
+            except Exception as exc:
+                print(f"[flash-next-scheduler] ERROR in step(): {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                traceback.print_exc(file=sys.stderr)
+                self._fail_active_sequences_on_error(exc)
 
     # ------------------------------------------------------------------
     # Telemetry
@@ -829,6 +881,7 @@ class ContinuousBatchScheduler:
             )
             return {
                 "steps": self._steps,
+                "worker_alive": bool(self._worker_thread is None or self._worker_thread.is_alive()),
                 "active_decode_seqs": len(self._active_decode),
                 "active_prefill_seqs": len(self._active_prefill),
                 "queued_seqs": queued_total,

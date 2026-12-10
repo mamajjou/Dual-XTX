@@ -2878,7 +2878,7 @@ class FlashNextEngine(BackendRunner):
             return None
         if self._prefill_jit is None:
             from flash_next.prefill_jit import PrefillJitExecutor
-            self._prefill_jit = PrefillJitExecutor(self)
+            self._prefill_jit = PrefillJitExecutor(self, max_chunk_t=1024)
         return self._prefill_jit
 
     def _get_or_create_batched_decode(self) -> Optional[Any]:
@@ -3929,6 +3929,25 @@ class FlashNextEngine(BackendRunner):
             jit_cache = self._jit_decode_runners
             jit_key = (T, int(emit_snap), int(greedy_lm), slot.slot_idx, microbatch_idx & 1, idx_max_blocks, int(need_taps_hp), int(cap_r_fin))
             if jit_key not in jit_cache:
+                stale_dk = [
+                    k for k in list(jit_cache.keys())
+                    if k[0] == T and k[1] == int(emit_snap) and k[2] == int(greedy_lm)
+                    and k[3] == slot.slot_idx and k[4] == (microbatch_idx & 1) and k != jit_key
+                ]
+                for sk in stale_dk:
+                    jit_cache.pop(sk, None)
+                    old_io = self._jit_decode_io.pop(sk, None)
+                    if old_io is not None:
+                        for arr in old_io.get("_all", ()):
+                            try:
+                                arr.deallocate()
+                            except Exception:
+                                pass
+                gc.collect()
+                for d in self.devices:
+                    alloc = getattr(Device[d], "allocator", None)
+                    if alloc is not None and hasattr(alloc, "free_cache"):
+                        alloc.free_cache()
                 k_lm = 1 if greedy_lm else 64
                 hp_all: List[_HostPinnedArray] = []
                 def _mk(dev: str, shape: Tuple[int, ...], tdt: Any, ndt: Any) -> _HostPinnedArray:
@@ -4468,7 +4487,7 @@ class FlashNextEngine(BackendRunner):
                 pf_exec = self._get_or_create_prefill_jit() if (self.use_jit and len(chunk) >= 1) else None
                 if pf_exec is not None and pf_exec._gfx1100_ready:
                     top_v, top_i, last_h_seq, taps = pf_exec.run_prefill_forward(
-                        slot, chunk, pos, greedy_lm=greedy, multimodal_embeds=mm_arr,
+                        slot, chunk, pos, greedy_lm=False, multimodal_embeds=mm_arr,
                     )
                 else:
                     top_v, top_i, last_h_seq, taps = self._run_gfx1100_forward(
@@ -4590,7 +4609,7 @@ class FlashNextEngine(BackendRunner):
                 run_snap = emit_snap or padded
                 top_v, top_i, h_seq, taps = self._run_gfx1100_forward(
                     slot, fwd_toks, fwd_pos,
-                    is_prefill=False, emit_snap=run_snap, greedy_lm=greedy,
+                    is_prefill=False, emit_snap=run_snap, greedy_lm=(False if self.use_jit else greedy),
                 )
                 if padded:
                     top_v = top_v[:T_raw]
