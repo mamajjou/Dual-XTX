@@ -1444,6 +1444,7 @@ def dflash2_q4_gemv_t8_src(
     rows_per_sub: int = 2,
     sub_lanes: int = 32,
     wg_size: int = 128,
+    row_offset: int = 0,
 ) -> str:
     """RDNA3 gfx1100 Q4_0 T<=8 GEMV/GEMM kernel using Wave32 v_dot4_i32_iu8 (sudot4).
 
@@ -1496,10 +1497,12 @@ def dflash2_q4_gemv_t8_src(
         lines.append("}")
         return "\n".join(lines)
 
+    q_row_off_u = f" + {row_offset * (n_in // 2)}ull" if row_offset else ""
+    d_row_off_u = f" + {row_offset * nb}ull" if row_offset else ""
     w_ptrs = "\n".join(
         f"const u32 r{r} = ((i32)(row0 + {r}u) < n_out) ? (row0 + {r}u) : row0;\n"
-        f"const u8* wrow_q{r} = w_qs + (u64)r{r} * {n_in // 2}u;\n"
-        f"const u16* wrow_d{r} = w_d + (u64)r{r} * {nb}u;"
+        f"const u8* wrow_q{r} = w_qs{q_row_off_u} + (u64)r{r} * {n_in // 2}u;\n"
+        f"const u16* wrow_d{r} = w_d{d_row_off_u} + (u64)r{r} * {nb}u;"
         for r in range(rows_per_sub)
     )
     acc_decls = "\n".join(
@@ -1892,6 +1895,8 @@ def dflash2_ring_attn_t8_merge_src(
     block_rows: int = 8,
     n_splits: int = 32,
     kernel_name: str = "dflash2_ring_attn_t8_merge",
+    *,
+    quant_planar: bool = False,
 ) -> str:
     """RDNA3 gfx1100 0-LDS log-sum-exp Split-K merge kernel for `dflash2_ring_attn_t8`."""
     assert head_dim == 128 and n_splits >= 1
@@ -1925,14 +1930,35 @@ def dflash2_ring_attn_t8_merge_src(
         f"}}"
         for c in range(n_chunks)
     )
+    q_params = ",\n    i8* __restrict__ aq,\n    float* __restrict__ ad" if quant_planar else ""
+    q_lds = "  __attribute__((shared)) float sh[128];\n" if quant_planar else ""
+    q_epilogue = """
+  sh[lane * 4u + 0u] = acc.x;
+  sh[lane * 4u + 1u] = acc.y;
+  sh[lane * 4u + 2u] = acc.z;
+  sh[lane * 4u + 3u] = acc.w;
+  BAR();
+  #pragma unroll
+  for (u32 b = 0u; b < 4u; b++) {
+    const float xv = sh[b * 32u + lane];
+    const float amax = wave_max(__builtin_fabsf(xv));
+    const float d = amax * (1.0f / 127.0f);
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    float qf = fast_rintf(xv * inv);
+    if (qf > 127.0f) qf = 127.0f;
+    if (qf < -127.0f) qf = -127.0f;
+    const u32 gblk = (u32)head_idx * 4u + b;
+    aq[(u64)gblk * 32ull + lane] = (i8)(i32)qf;
+    if (lane == 0u) ad[gblk] = d;
+  }""" if quant_planar else ""
     return RDNA3_PRELUDE + rf"""
 KERNEL({kernel_name}, 32)(
-    float* __restrict__ out,
+    float* __restrict__ out{q_params},
     const float* __restrict__ part_o,
     const float* __restrict__ part_m,
     const float* __restrict__ part_l
 ) {{
-  const u64 head_idx = (u64)wg_id();
+{q_lds}  const u64 head_idx = (u64)wg_id();
   if (head_idx >= {block_rows * n_heads_local}ull) return;
   const u32 lane = lane_id();
   {load_m_l}
@@ -1943,7 +1969,7 @@ KERNEL({kernel_name}, 32)(
   {acc_loops}
   const float inv_gl = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
   acc *= inv_gl;
-  st_f32x4(out + head_idx * 128ull + lane * 4u, acc);
+  st_f32x4(out + head_idx * 128ull + lane * 4u, acc);{q_epilogue}
 }}
 """
 
@@ -1980,7 +2006,8 @@ KERNEL({kernel_name}, 256)(
 
   for (u32 step = 0u; step < {n_drafts}u; step++) {{
     const i32 prev = s_prev;
-    const float pred_v = bf16_to_f32(ld_u16((const u8*)(pred_cb + (u64)prev * 256u + th)));
+    const u32 pv_pair = ld_u32((const u8*)(pred_cb + (u64)prev * 256u + (th & ~1u)));
+    const float pred_v = bf16_to_f32((th & 1u) ? (pv_pair >> 16) : (pv_pair & 0xffffu));
     vp[th] = pred_v * hp[(u64)step * 256u + th];
     BAR();
 
@@ -2035,6 +2062,7 @@ def dflash2_q4_gemv_t8(
     n_in: int = 2560,
     ncols: int = 8,
     max_cols: int = 8,
+    row_offset: int = 0,
 ) -> Any:
     """Launch RDNA3 `dflash2_q4_gemv_t8` via TinyGrad `Tensor.custom_kernel` -> [ncols, n_out] f32."""
     from tinygrad import Tensor, dtypes
@@ -2051,10 +2079,12 @@ def dflash2_q4_gemv_t8(
         rows_per_sub, sub_lanes, wg_size = 1, (16 if nb >= 16 else 32), 64
     loop_cols = max(1, min(int(max_cols), int(ncols)))
     rows_per_wg = (wg_size // 32) * (32 // sub_lanes) * rows_per_sub
-    kname = f"dflash2_q4_gemv_t8_k{n_in}_mc{max_cols}_c{loop_cols}_r{rows_per_sub}_s{sub_lanes}_w{wg_size}"
+    ro_suf = f"_ro{row_offset}" if row_offset else ""
+    kname = f"dflash2_q4_gemv_t8_k{n_in}_mc{max_cols}_c{loop_cols}_r{rows_per_sub}_s{sub_lanes}_w{wg_size}{ro_suf}"
     src = dflash2_q4_gemv_t8_src(
         n_in=n_in, max_cols=max_cols, kernel_name=kname,
         loop_cols=loop_cols, rows_per_sub=rows_per_sub, sub_lanes=sub_lanes, wg_size=wg_size,
+        row_offset=row_offset,
     )
     y = Tensor.empty(ncols * n_out, dtype=dtypes.float32, device=dev)
     n_wg = (n_out + rows_per_wg - 1) // rows_per_wg
@@ -2107,6 +2137,7 @@ def dflash2_ring_attn_t8(
     ring_slots: int = DFLASH2_RING_SLOTS,
     window: int = 2048,
     block_rows: int = 8,
+    return_q8_planar: bool = False,
 ) -> Any:
     """Launch RDNA3 Split-K `dflash2_ring_attn_t8` + merge -> [block_rows, n_heads_local, head_dim] f32."""
     from tinygrad import Tensor, dtypes
@@ -2133,13 +2164,24 @@ def dflash2_ring_attn_t8(
         fxn=make_program_fxn(kname1, src1, (n_kv_local, n_splits * row_groups), 256, est1, arch=arch),
     )
 
-    kname2 = f"dflash2_ring_attn_t8_merge_kv{n_kv_local}_g{gqa}_r{block_rows}_sp{n_splits}"
+    q_suf = "_q8p" if return_q8_planar else ""
+    kname2 = f"dflash2_ring_attn_t8_merge_kv{n_kv_local}_g{gqa}_r{block_rows}_sp{n_splits}{q_suf}"
     src2 = dflash2_ring_attn_t8_merge_src(
         n_kv_local=n_kv_local, gqa=gqa, head_dim=head_dim,
-        block_rows=block_rows, n_splits=n_splits, kernel_name=kname2,
+        block_rows=block_rows, n_splits=n_splits, kernel_name=kname2, quant_planar=return_q8_planar,
     )
     out = Tensor.empty(block_rows * n_heads_local * head_dim, dtype=dtypes.float32, device=dev)
     est2 = Estimates(ops=block_rows * n_heads_local * n_splits * head_dim * 2, mem=block_rows * n_heads_local * n_splits * head_dim * 4)
+    if return_q8_planar:
+        dim_l = n_heads_local * head_dim
+        nb_l = dim_l // 32
+        aq = Tensor.empty(block_rows * dim_l, dtype=dtypes.int8, device=dev)
+        ad = Tensor.empty(block_rows * nb_l, dtype=dtypes.float32, device=dev)
+        m_outs = out.custom_kernel(
+            aq, ad, p_outs[0], p_outs[1], p_outs[2],
+            fxn=make_program_fxn(kname2, src2, block_rows * n_heads_local, 32, est2, arch=arch),
+        )
+        return m_outs[0].reshape(block_rows, n_heads_local, head_dim), m_outs[1].reshape(block_rows, dim_l), m_outs[2].reshape(block_rows, nb_l)
     return out.custom_kernel(
         p_outs[0], p_outs[1], p_outs[2],
         fxn=make_program_fxn(kname2, src2, block_rows * n_heads_local, 32, est2, arch=arch),
@@ -2196,8 +2238,10 @@ def compile_all_dflash2_kernels(
     }
     extra_checks = {
         "dflash2_ring_attn_t8_merge": dflash2_ring_attn_t8_merge_src(),
+        "dflash2_ring_attn_t8_merge_q8p": dflash2_ring_attn_t8_merge_src(kernel_name="dflash2_ring_attn_t8_merge_q8p", quant_planar=True),
         "dflash2_q4_gemv_t8_sl16": dflash2_q4_gemv_t8_src(rows_per_sub=2, sub_lanes=16, wg_size=64, loop_cols=8, kernel_name="dflash2_q4_gemv_t8_sl16"),
         "dflash2_q4_gemv_t8_r1": dflash2_q4_gemv_t8_src(rows_per_sub=1, sub_lanes=32, wg_size=128, loop_cols=8, kernel_name="dflash2_q4_gemv_t8_r1"),
+        "dflash2_q4_gemv_t8_ro2048": dflash2_q4_gemv_t8_src(rows_per_sub=2, sub_lanes=32, wg_size=128, loop_cols=8, row_offset=2048, kernel_name="dflash2_q4_gemv_t8_ro2048"),
     }
     for ename, esrc in extra_checks.items():
         eins = compile_and_inspect_gfx1100(

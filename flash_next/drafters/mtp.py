@@ -1479,6 +1479,7 @@ def mtp_window_qsa_attn_src(
     kernel_name: str = "mtp_window_qsa_attn",
     *,
     n_splits: int = 48,
+    has_active_flag: bool = False,
 ) -> str:
     """RDNA3 gfx1100 Split-K online-softmax QSA attention over `--mtp-window 8192` ring KV.
 
@@ -1492,6 +1493,8 @@ def mtp_window_qsa_attn_src(
     assert head_dim == 256 and n_splits >= 1
     ring_slots = mtp_window + 64
     scale = 1.0 / math.sqrt(head_dim)
+    act_sig = ",\n    const i32* __restrict__ active_buf" if has_active_flag else ""
+    act_chk = "  if (active_buf[0] == 0) return;\n" if has_active_flag else ""
     return RDNA3_PRELUDE + rf"""
 KERNEL({kernel_name}, 384)(
     float* __restrict__ part_o,
@@ -1500,9 +1503,9 @@ KERNEL({kernel_name}, 384)(
     const float* __restrict__ q,
     const u16* __restrict__ k_ring,
     const u16* __restrict__ v_ring,
-    const i32* __restrict__ params
+    const i32* __restrict__ params{act_sig}
 ) {{
-  const i32 cur_pos = params[0];
+{act_chk}  const i32 cur_pos = params[0];
   const u32 sp = wg_id();
   const u32 hg = wg_id_y();
   const u32 th = tid();
@@ -1627,6 +1630,9 @@ def mtp_window_qsa_attn_merge_src(
     head_dim: int = 256,
     n_splits: int = 48,
     kernel_name: str = "mtp_window_qsa_attn_merge",
+    *,
+    has_active_flag: bool = False,
+    quant_q8_1: bool = False,
 ) -> str:
     """RDNA3 gfx1100 0-LDS Split-K merge + fused sigmoid gate for `mtp_window_qsa_attn` (96 WGs)."""
     assert head_dim == 256 and n_splits >= 1
@@ -1655,15 +1661,19 @@ def mtp_window_qsa_attn_merge_src(
         f"}}"
         for c in range(n_chunks)
     )
+    q8_param = ",\n    u8* __restrict__ out_q8" if quant_q8_1 else ""
+    act_sig = ",\n    const i32* __restrict__ active_buf" if has_active_flag else ""
+    act_chk = "  if (active_buf[0] == 0) return;\n" if has_active_flag else ""
+    q8_store = f"  q8_1_store_lane(res, out_q8 + ((u64)h * {head_dim // 32}ull + wg_id_y()) * 36ull, lane);\n" if quant_q8_1 else ""
     return RDNA3_PRELUDE + rf"""
 KERNEL({kernel_name}, 32)(
-    float* __restrict__ out,
+    float* __restrict__ out{q8_param},
     const float* __restrict__ part_o,
     const float* __restrict__ part_m,
     const float* __restrict__ part_l,
-    const float* __restrict__ q_gate
+    const float* __restrict__ q_gate{act_sig}
 ) {{
-  const u32 h = wg_id();
+{act_chk}  const u32 h = wg_id();
   const u32 d = wg_id_y() * 32u + lane_id();
   if (h >= {n_head_local}u || d >= 256u) return;
   const u32 lane = lane_id();
@@ -1675,8 +1685,9 @@ KERNEL({kernel_name}, 32)(
   {acc_loops}
   const float inv_gl = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
   const u64 out_idx = (u64)h * 256u + d;
-  out[out_idx] = (acc * inv_gl) * fast_sigmoid(q_gate[out_idx]);
-}}
+  const float res = (acc * inv_gl) * fast_sigmoid(q_gate[out_idx]);
+  out[out_idx] = res;
+{q8_store}}}
 """
 
 
@@ -1749,6 +1760,8 @@ def mtp_window_qsa_attn(
     n_head_local: int = 12,
     head_dim: int = 256,
     mtp_window: int = 8192,
+    active: Optional[Any] = None,
+    return_q8_1: bool = False,
 ) -> Any:
     """Launch RDNA3 Split-K `mtp_window_qsa_attn` + merge -> [n_head_local, head_dim] f32."""
     from tinygrad import Tensor, dtypes
@@ -1756,30 +1769,44 @@ def mtp_window_qsa_attn(
     dev, arch = q.device, get_device_arch(q.device)
     n_splits = 48 if mtp_window >= 256 else max(8, mtp_window)
     head_groups = (n_head_local + 11) // 12
+    has_act = active is not None
+    act_suf = "_act" if has_act else ""
 
-    kname1 = f"mtp_window_qsa_attn_h{n_head_local}_w{mtp_window}_sp{n_splits}"
+    kname1 = f"mtp_window_qsa_attn_h{n_head_local}_w{mtp_window}_sp{n_splits}{act_suf}"
     src1 = mtp_window_qsa_attn_src(
         n_head_local=n_head_local, head_dim=head_dim, mtp_window=mtp_window,
-        kernel_name=kname1, n_splits=n_splits,
+        kernel_name=kname1, n_splits=n_splits, has_active_flag=has_act,
     )
     part_o = Tensor.empty(n_head_local * n_splits * head_dim, dtype=dtypes.float32, device=dev)
     part_m = Tensor.empty(n_head_local * n_splits, dtype=dtypes.float32, device=dev)
     part_l = Tensor.empty(n_head_local * n_splits, dtype=dtypes.float32, device=dev)
     est1 = Estimates(ops=n_head_local * mtp_window * head_dim * 4, mem=mtp_window * head_dim * 4)
+    k1_inputs = [q.reshape(-1), k_ring.reshape(-1), v_ring.reshape(-1), params.reshape(-1)]
+    if active is not None:
+        k1_inputs.append(active.reshape(-1))
     p_outs = part_o.custom_kernel(
-        part_m, part_l,
-        q.reshape(-1), k_ring.reshape(-1), v_ring.reshape(-1), params.reshape(-1),
+        part_m, part_l, *k1_inputs,
         fxn=make_program_fxn(kname1, src1, (n_splits, head_groups), 384, est1, arch=arch),
     )
 
-    kname2 = f"mtp_window_qsa_attn_merge_h{n_head_local}_sp{n_splits}"
+    q8_suf = "_q8" if return_q8_1 else ""
+    kname2 = f"mtp_window_qsa_attn_merge_h{n_head_local}_sp{n_splits}{act_suf}{q8_suf}"
     src2 = mtp_window_qsa_attn_merge_src(
         n_head_local=n_head_local, head_dim=head_dim, n_splits=n_splits, kernel_name=kname2,
+        has_active_flag=has_act, quant_q8_1=return_q8_1,
     )
     out = Tensor.empty(n_head_local * head_dim, dtype=dtypes.float32, device=dev)
     est2 = Estimates(ops=n_head_local * n_splits * head_dim * 2, mem=n_head_local * n_splits * head_dim * 4)
+    act_tail = [active.reshape(-1)] if active is not None else []
+    if return_q8_1:
+        out_q8 = Tensor.empty(1 * (n_head_local * (head_dim // 32)) * 36, dtype=dtypes.uint8, device=dev)
+        m_outs = out.custom_kernel(
+            out_q8, p_outs[0], p_outs[1], p_outs[2], q_gate.reshape(-1), *act_tail,
+            fxn=make_program_fxn(kname2, src2, (n_head_local, head_dim // 32), 32, est2, arch=arch),
+        )
+        return m_outs[0].reshape(n_head_local, head_dim), m_outs[1].reshape(1, (n_head_local * (head_dim // 32)) * 36)
     return out.custom_kernel(
-        p_outs[0], p_outs[1], p_outs[2], q_gate.reshape(-1),
+        p_outs[0], p_outs[1], p_outs[2], q_gate.reshape(-1), *act_tail,
         fxn=make_program_fxn(kname2, src2, (n_head_local, head_dim // 32), 32, est2, arch=arch),
     )[0].reshape(n_head_local, head_dim)
 
@@ -1804,6 +1831,10 @@ def compile_all_mtp_kernels(
     }
     extra_checks = {
         "mtp_window_qsa_attn_merge": mtp_window_qsa_attn_merge_src(),
+        "mtp_window_qsa_attn_act": mtp_window_qsa_attn_src(kernel_name="mtp_window_qsa_attn_act", has_active_flag=True),
+        "mtp_window_qsa_attn_merge_act_q8": mtp_window_qsa_attn_merge_src(
+            kernel_name="mtp_window_qsa_attn_merge_act_q8", has_active_flag=True, quant_q8_1=True
+        ),
         "mtp_s2_q2_moe_gemv_down640": mtp_s2_q2_moe_gemv_src(n_in=640, n_out=2560, kernel_name="mtp_s2_q2_moe_gemv_down640"),
     }
     for ename, esrc in extra_checks.items():
