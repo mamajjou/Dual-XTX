@@ -16,6 +16,8 @@ import json
 import math
 import os
 import pathlib
+import signal
+import threading
 import sys
 import time
 if os.environ.get("DEV", "").upper() != "CPU":
@@ -396,12 +398,25 @@ def cmd_serve(args: argparse.Namespace) -> int:
         f"jit={engine.use_jit})",
         flush=True,
     )
+    stop_requested = threading.Event()
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        if not stop_requested.is_set():
+            stop_requested.set()
+            print(f"[flash-next] signal {signum} received; shutting down cleanly...", flush=True)
+            threading.Thread(target=httpd.shutdown, name="flash-next-shutdown", daemon=True).start()
+
+    prev_term = signal.signal(signal.SIGTERM, _on_signal)
+    prev_int = signal.signal(signal.SIGINT, _on_signal)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        httpd.shutdown()
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+        if not stop_requested.is_set():
+            httpd.shutdown()
         serving.scheduler.stop()
         httpd.server_close()
         engine.close()

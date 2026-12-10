@@ -856,18 +856,54 @@ class PrefillJitExecutor:
         eng = self.engine
         c = eng.model_cfg
         T = len(tokens)
-        if eng.cfg.hw.prefill_microbatches == 2 and T == 4096:
-            half = 2048
-            mm0 = multimodal_embeds[:half] if multimodal_embeds is not None else None
-            mm1 = multimodal_embeds[half:] if multimodal_embeds is not None else None
-            _, _, _, taps0 = self.run_prefill_forward(
-                slot, tokens[:half], start_pos, greedy_lm=greedy_lm, microbatch_idx=0, multimodal_embeds=mm0,
-            )
-            v1, i1, lh1, taps1 = self.run_prefill_forward(
-                slot, tokens[half:], start_pos + half, greedy_lm=greedy_lm, microbatch_idx=1, multimodal_embeds=mm1,
-            )
-            taps = np.concatenate([taps0, taps1], axis=0) if (taps0 is not None and taps1 is not None) else taps1
-            return v1, i1, lh1, taps
+        canonical_buckets = (2048, 256, 64)
+        if T not in canonical_buckets:
+            # Decompose any arbitrary length into fixed canonical JIT buckets (2048/256/64)
+            # plus an optional eager tail (<64) so real-world varying prompt lengths never
+            # trigger per-length @TinyJit recompilations or pin extra VRAM scratch.
+            sub_sizes: List[int] = []
+            rem = T
+            for b in canonical_buckets:
+                while rem >= b:
+                    sub_sizes.append(b)
+                    rem -= b
+            if rem > 0:
+                sub_sizes.append(rem)
+
+            off = 0
+            lh_parts: List[np.ndarray] = []
+            tap_parts: List[np.ndarray] = []
+            rfin_parts: List[np.ndarray] = []
+            last_v: Optional[np.ndarray] = None
+            last_i: Optional[np.ndarray] = None
+            for mb_idx, sub_t in enumerate(sub_sizes):
+                sub_toks = tokens[off : off + sub_t]
+                sub_mm = multimodal_embeds[off : off + sub_t] if multimodal_embeds is not None else None
+                sv, si, slh, staps = self.run_prefill_forward(
+                    slot,
+                    sub_toks,
+                    start_pos + off,
+                    greedy_lm=greedy_lm,
+                    microbatch_idx=(microbatch_idx + mb_idx) & 1,
+                    multimodal_embeds=sub_mm,
+                )
+                last_v, last_i = sv, si
+                if slh is not None and len(slh) > 0:
+                    lh_parts.append(slh)
+                if staps is not None and len(staps) > 0:
+                    tap_parts.append(staps)
+                if eng._last_R_final_bf16 is not None and len(eng._last_R_final_bf16) > 0:
+                    rfin_parts.append(eng._last_R_final_bf16)
+                off += sub_t
+
+            lh_cat = np.concatenate(lh_parts, axis=0) if lh_parts else np.zeros((0, c.n_embd), dtype=np.float32)
+            taps_cat = np.concatenate(tap_parts, axis=0) if len(tap_parts) == len(sub_sizes) else (tap_parts[-1] if tap_parts else None)
+            if len(rfin_parts) == len(sub_sizes):
+                eng._last_R_final_bf16 = np.concatenate(rfin_parts, axis=0)
+            elif rfin_parts:
+                eng._last_R_final_bf16 = rfin_parts[-1]
+            assert last_v is not None and last_i is not None
+            return last_v, last_i, lh_cat, taps_cat
 
         t0 = time.perf_counter()
         self._ensure_slot_allocated(slot)

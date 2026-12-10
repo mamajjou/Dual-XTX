@@ -82,6 +82,62 @@ class TokenizerProtocol(Protocol):
     def decode_token(self, token_id: int) -> str: ...
 
 
+
+class _TokenStreamDecoder:
+    """Safe incremental token->text decoder (preserves multi-byte UTF-8 across BPE tokens)."""
+
+    def __init__(self, tokenizer: Any) -> None:
+        self._tok = tokenizer
+        self._stream = None
+        if hasattr(tokenizer, "token_to_bytes"):
+            from flash_next.loaders.tokenizer import StreamingDetokenizer
+            self._stream = StreamingDetokenizer(tokenizer, skip_special_tokens=False)
+
+    def push(self, token_id: int) -> str:
+        if self._stream is not None:
+            return self._stream.push(int(token_id))
+        return self._tok.decode_token(int(token_id))
+
+    def flush(self) -> str:
+        if self._stream is not None:
+            return self._stream.flush()
+        return ""
+
+
+def _normalize_messages_for_jinja(messages: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Normalize OpenAI messages for Qwen3.8 chat_template.jinja (parse JSON tool arguments)."""
+    out: List[Dict[str, Any]] = []
+    for m in messages:
+        nm = dict(m)
+        tcs = nm.get("tool_calls")
+        if isinstance(tcs, list):
+            new_tcs = []
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    new_tcs.append(tc)
+                    continue
+                ntc = dict(tc)
+                fn = ntc.get("function")
+                if isinstance(fn, dict):
+                    nfn = dict(fn)
+                    raw_args = nfn.get("arguments")
+                    if isinstance(raw_args, str):
+                        s = raw_args.strip()
+                        if s:
+                            try:
+                                parsed = json.loads(s)
+                                nfn["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
+                            except Exception:
+                                nfn["arguments"] = {"raw": raw_args}
+                        else:
+                            nfn["arguments"] = {}
+                    ntc["function"] = nfn
+                new_tcs.append(ntc)
+            nm["tool_calls"] = new_tcs
+        out.append(nm)
+    return out
+
+
 class SimpleTextTokenizer:
     """Lossless deterministic tokenizer for CPU/mock testing preserving real Qwen3.8 special IDs."""
 
@@ -698,6 +754,18 @@ class ServingEngine:
             reasoning_effort=reasoning_effort,
             add_generation_prompt=True,
         )
+        if hasattr(self.tokenizer, "apply_chat_template") and getattr(self.tokenizer, "chat_template_src", None):
+            try:
+                norm_msgs = _normalize_messages_for_jinja(messages)
+                prompt_text = self.tokenizer.apply_chat_template(
+                    norm_msgs,
+                    tools=tools,
+                    add_generation_prompt=True,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=reasoning_effort,
+                )
+            except Exception:
+                pass
         token_ids = self.tokenizer.encode(prompt_text)
 
         if not image_uris:
@@ -1023,6 +1091,7 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
             tool_calls: List[ParsedToolCall] = []
             done_ev: Optional[TokenEvent] = None
 
+            tdec = _TokenStreamDecoder(eng.tokenizer)
             for ev in eng.run_generation(
                 prompt_tokens,
                 sampling,
@@ -1032,18 +1101,28 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
                 is_tool_result=is_tool_res,
             ):
                 if ev.kind == "token" and ev.token_id is not None:
-                    piece = eng.tokenizer.decode_token(ev.token_id)
-                    for pe in parser.feed(piece):
-                        if pe.kind == "reasoning":
-                            reasoning_parts.append(pe.text)
-                        elif pe.kind == "content":
-                            content_parts.append(pe.text)
-                        elif pe.kind == "tool_call" and pe.tool_call is not None:
-                            tool_calls.append(pe.tool_call)
+                    piece = tdec.push(ev.token_id)
+                    if piece:
+                        for pe in parser.feed(piece):
+                            if pe.kind == "reasoning":
+                                reasoning_parts.append(pe.text)
+                            elif pe.kind == "content":
+                                content_parts.append(pe.text)
+                            elif pe.kind == "tool_call" and pe.tool_call is not None:
+                                tool_calls.append(pe.tool_call)
                 elif ev.kind in ("done", "error"):
                     done_ev = ev
                     break
 
+            tail_piece = tdec.flush()
+            if tail_piece:
+                for pe in parser.feed(tail_piece):
+                    if pe.kind == "reasoning":
+                        reasoning_parts.append(pe.text)
+                    elif pe.kind == "content":
+                        content_parts.append(pe.text)
+                    elif pe.kind == "tool_call" and pe.tool_call is not None:
+                        tool_calls.append(pe.tool_call)
             for pe in parser.flush():
                 if pe.kind == "reasoning":
                     reasoning_parts.append(pe.text)
@@ -1139,6 +1218,7 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
                 tool_idx += 1
 
         done_ev: Optional[TokenEvent] = None
+        tdec = _TokenStreamDecoder(eng.tokenizer)
         for ev in eng.run_generation(
             prompt_tokens,
             sampling,
@@ -1148,13 +1228,18 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
             is_tool_result=is_tool_res,
         ):
             if ev.kind == "token" and ev.token_id is not None:
-                piece = eng.tokenizer.decode_token(ev.token_id)
-                for pe in parser.feed(piece):
-                    _emit_parsed(pe)
+                piece = tdec.push(ev.token_id)
+                if piece:
+                    for pe in parser.feed(piece):
+                        _emit_parsed(pe)
             elif ev.kind in ("done", "error"):
                 done_ev = ev
                 break
 
+        tail_piece = tdec.flush()
+        if tail_piece:
+            for pe in parser.feed(tail_piece):
+                _emit_parsed(pe)
         for pe in parser.flush():
             _emit_parsed(pe)
 
@@ -1232,6 +1317,7 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
             tool_calls: List[ParsedToolCall] = []
             done_ev: Optional[TokenEvent] = None
 
+            tdec = _TokenStreamDecoder(eng.tokenizer)
             for ev in eng.run_generation(
                 prompt_tokens,
                 sampling,
@@ -1241,18 +1327,28 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
                 is_tool_result=is_tool_res,
             ):
                 if ev.kind == "token" and ev.token_id is not None:
-                    piece = eng.tokenizer.decode_token(ev.token_id)
-                    for pe in parser.feed(piece):
-                        if pe.kind == "reasoning":
-                            reasoning_parts.append(pe.text)
-                        elif pe.kind == "content":
-                            content_parts.append(pe.text)
-                        elif pe.kind == "tool_call" and pe.tool_call is not None:
-                            tool_calls.append(pe.tool_call)
+                    piece = tdec.push(ev.token_id)
+                    if piece:
+                        for pe in parser.feed(piece):
+                            if pe.kind == "reasoning":
+                                reasoning_parts.append(pe.text)
+                            elif pe.kind == "content":
+                                content_parts.append(pe.text)
+                            elif pe.kind == "tool_call" and pe.tool_call is not None:
+                                tool_calls.append(pe.tool_call)
                 elif ev.kind in ("done", "error"):
                     done_ev = ev
                     break
 
+            tail_piece = tdec.flush()
+            if tail_piece:
+                for pe in parser.feed(tail_piece):
+                    if pe.kind == "reasoning":
+                        reasoning_parts.append(pe.text)
+                    elif pe.kind == "content":
+                        content_parts.append(pe.text)
+                    elif pe.kind == "tool_call" and pe.tool_call is not None:
+                        tool_calls.append(pe.tool_call)
             for pe in parser.flush():
                 if pe.kind == "reasoning":
                     reasoning_parts.append(pe.text)
@@ -1389,6 +1485,7 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
                 _close_open()
 
         done_ev: Optional[TokenEvent] = None
+        tdec = _TokenStreamDecoder(eng.tokenizer)
         for ev in eng.run_generation(
             prompt_tokens,
             sampling,
@@ -1398,13 +1495,18 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
             is_tool_result=is_tool_res,
         ):
             if ev.kind == "token" and ev.token_id is not None:
-                piece = eng.tokenizer.decode_token(ev.token_id)
-                for pe in parser.feed(piece):
-                    _emit_anth(pe)
+                piece = tdec.push(ev.token_id)
+                if piece:
+                    for pe in parser.feed(piece):
+                        _emit_anth(pe)
             elif ev.kind in ("done", "error"):
                 done_ev = ev
                 break
 
+        tail_piece = tdec.flush()
+        if tail_piece:
+            for pe in parser.feed(tail_piece):
+                _emit_anth(pe)
         for pe in parser.flush():
             _emit_anth(pe)
         _close_open()
