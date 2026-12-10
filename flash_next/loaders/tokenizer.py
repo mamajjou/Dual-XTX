@@ -612,6 +612,7 @@ class QwenTokenizer:
         self.im_start_id: int = int(self.encoder.get("<|im_start|>", 248045))
         self.im_end_id: int = int(self.encoder.get("<|im_end|>", 248046))
         self.endoftext_id: int = int(self.encoder.get("<|endoftext|>", 248044))
+        self.eos_token_ids: set[int] = {self.eos_token_id, self.im_end_id, self.endoftext_id}
         self.think_start_id: int = int(self.encoder.get("<think>", 248068))
         self.think_end_id: int = int(self.encoder.get("</think>", 248069))
         self.tool_call_start_id: int = int(self.encoder.get("<tool_call>", 248058))
@@ -727,6 +728,10 @@ class QwenTokenizer:
         for tid in token_ids:
             buf.extend(self.token_to_bytes(int(tid), skip_special_tokens=skip_special_tokens))
         return buf.decode("utf-8", errors="replace")
+
+    def decode_token(self, token_id: int, skip_special_tokens: bool = False) -> str:
+        """Decode a single token ID into a UTF-8 string (TokenizerProtocol compatibility)."""
+        return self.token_to_bytes(int(token_id), skip_special_tokens=skip_special_tokens).decode("utf-8", errors="replace")
 
     def streaming_detokenizer(self, skip_special_tokens: bool = False) -> StreamingDetokenizer:
         return StreamingDetokenizer(self, skip_special_tokens=skip_special_tokens)

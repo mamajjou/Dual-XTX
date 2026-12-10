@@ -59,6 +59,31 @@ class TestE2EStaticContracts(unittest.TestCase):
         ratio = s_k8.bytes_per_token_per_card / s_t3.bytes_per_token_per_card
         self.assertGreater(ratio, 1.80)
 
+    def test_qwen_tokenizer_server_protocol_methods(self) -> None:
+        from flash_next.loaders.tokenizer import QwenTokenizer
+        self.assertTrue(hasattr(QwenTokenizer, "decode_token"))
+        tok_dir = pathlib.Path("/home/mamajjou/models/Qwen3.8-Flash-Next-Gyro-M-v2")
+        if (tok_dir / "tokenizer.json").exists() or (tok_dir / "vocab.json").exists():
+            tok = QwenTokenizer(tok_dir)
+            self.assertIn(tok.eos_token_id, tok.eos_token_ids)
+            piece = tok.decode_token(tok.eos_token_id)
+            self.assertIsInstance(piece, str)
+
+    def test_engine_lazy_executor_lifecycle_hooks_cpu(self) -> None:
+        from flash_next.engine import FlashNextEngine
+        from flash_next.reference import ReferenceFlashNextModel, scaled_test_config
+
+        ref = ReferenceFlashNextModel(scaled_test_config(), seed=7)
+        with FlashNextEngine.from_reference_model(ref, devices=("CPU", "CPU"), tp_size=2, quantize_weights=False) as eng:
+            self.assertIsNone(eng._prefill_jit)
+            self.assertIsNone(eng._batched_decode)
+            self.assertIsNone(eng._get_or_create_prefill_jit())
+            self.assertIsNone(eng._get_or_create_batched_decode())
+            tel = eng.telemetry()
+            self.assertIn("prefill_jit", tel)
+            self.assertIn("batched_decode", tel)
+            eng.release_sequence(999)
+
 
 @unittest.skipUnless(RUN_LIVE_GPU, "Set RUN_LIVE_GPU=1 on hippo (with gpu lock, HCQ2=1 AMD_AQL=1) to run live 48L GPU E2E tests.")
 class TestLive48LayerDualGPUParity(unittest.TestCase):

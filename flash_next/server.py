@@ -801,7 +801,7 @@ class ServingEngine:
             prompt_tokens,
             sampling,
             channel_id=channel_id,
-            eos_token_ids=self.tokenizer.eos_token_ids,
+            eos_token_ids=getattr(self.tokenizer, "eos_token_ids", {getattr(self.tokenizer, "eos_token_id", 248046)}),
             multimodal_embeds=multimodal_embeds,
             mrope_positions=mrope_positions,
             is_tool_result=is_tool_result,

@@ -1923,7 +1923,7 @@ class BatchedDecodeExecutor:
     if sid in self._slot_map:
       return self._slot_map[sid]
     if not self._free_arena_slots:
-      live_slots = getattr(self.engine, "_slots", None)
+      live_slots = getattr(self.engine, "_seq_slots", getattr(self.engine, "_slots", None))
       if isinstance(live_slots, dict):
         for stale_sid in [k for k in self._slot_map if k not in live_slots]:
           reclaimed = self._slot_map.pop(stale_sid)
@@ -1996,18 +1996,24 @@ class BatchedDecodeExecutor:
         Device[dev].synchronize()
     if slot._last_pt_np is not None:
       slot.sync_page_table(slot._last_pt_np)
+    self._synced_epoch.pop(int(seq_id), None)
 
   def sync_all_to_engine(self) -> None:
     for sid in list(self._slot_map.keys()):
       self.sync_to_engine_slot(sid)
 
-  def release_sequence(self, seq_id: int) -> None:
+  def release_arena_slot(self, seq_id: int) -> None:
+    """Release only this executor's stacked-arena slot without calling back into `engine.release_sequence`."""
     sid = int(seq_id)
     a_idx = self._slot_map.pop(sid, None)
     self._synced_epoch.pop(sid, None)
     if a_idx is not None and a_idx not in self._free_arena_slots:
       self._free_arena_slots.append(a_idx)
       self._free_arena_slots.sort()
+
+  def release_sequence(self, seq_id: int) -> None:
+    sid = int(seq_id)
+    self.release_arena_slot(sid)
     if hasattr(self.engine, "release_sequence"):
       self.engine.release_sequence(sid)
 

@@ -2374,6 +2374,8 @@ class FlashNextEngine(BackendRunner):
         self._last_R_final_bf16: Optional[np.ndarray] = None
         self._last_R_final_bf16_by_seq: Dict[int, np.ndarray] = {}
         self._capture_R_final: bool = self._is_mtp_drafter_obj(self.drafter)
+        self._prefill_jit: Optional[Any] = None
+        self._batched_decode: Optional[Any] = None
 
         # Telemetry counters
         self._prefill_calls: int = 0
@@ -2871,11 +2873,49 @@ class FlashNextEngine(BackendRunner):
                 self._seq_slots[seq_id] = slot
             return slot
 
+    def _get_or_create_prefill_jit(self) -> Optional[Any]:
+        if self.mode != "gfx1100" or not self.use_jit:
+            return None
+        if self._prefill_jit is None:
+            from flash_next.prefill_jit import PrefillJitExecutor
+            self._prefill_jit = PrefillJitExecutor(self)
+        return self._prefill_jit
+
+    def _get_or_create_batched_decode(self) -> Optional[Any]:
+        if self.mode != "gfx1100" or not self.use_jit:
+            return None
+        if self._batched_decode is None:
+            from flash_next.batched_decode import BatchedDecodeExecutor
+            cfg_b = max(2, min(8, int(getattr(self.cfg, "max_batch_size", 4))))
+            buckets = tuple(b for b in (2, 4, 8) if b <= max(4, cfg_b)) or (2, 4)
+            self._batched_decode = BatchedDecodeExecutor(
+                self,
+                max_slots=max(cfg_b, max(buckets)),
+                batch_buckets=buckets,
+            )
+        return self._batched_decode
+
+    def _close_accelerated_executors(self) -> None:
+        if self._prefill_jit is not None:
+            try:
+                self._prefill_jit.close()
+            except Exception:
+                pass
+            self._prefill_jit = None
+        if self._batched_decode is not None:
+            try:
+                self._batched_decode.close()
+            except Exception:
+                pass
+            self._batched_decode = None
+
     def release_sequence(self, seq_id: int) -> None:
         with self._lock:
             slot = self._seq_slots.pop(seq_id, None)
             if slot is not None and self.mode == "gfx1100" and len(self._free_slots) < self.cfg.kv.max_active_seqs:
                 self._free_slots.append(slot)
+        if self._batched_decode is not None:
+            self._batched_decode.release_arena_slot(seq_id)
         self._last_R_final_bf16_by_seq.pop(seq_id, None)
         if self.drafter is not None:
             self.drafter.reset_sequence(seq_id)
@@ -2887,11 +2927,15 @@ class FlashNextEngine(BackendRunner):
         boundary_kind: BoundaryKind,
     ) -> RecurrentCheckpoint:
         with self._lock:
+            if self._batched_decode is not None:
+                self._batched_decode.sync_to_engine_slot(seq_id)
             slot = self._get_or_create_slot(seq_id)
             return slot.snapshot_to_checkpoint(pos, boundary_kind)
 
     def restore_recurrent(self, seq_id: int, checkpoint: RecurrentCheckpoint) -> None:
         with self._lock:
+            if self._batched_decode is not None:
+                self._batched_decode._synced_epoch.pop(int(seq_id), None)
             slot = self._get_or_create_slot(seq_id)
             slot.restore_from_checkpoint(checkpoint)
 
@@ -2923,8 +2967,10 @@ class FlashNextEngine(BackendRunner):
                 )
                 self.cfg.drafter = new_cfg
                 if self.mode == "gfx1100":
+                    self._close_accelerated_executors()
                     self._clear_decode_jit_caches()
                     self._clear_hcq2_eager_caches()
+                    self._last_R_final_bf16_by_seq.clear()
                     new_drafter = self._build_gpu_drafter(new_cfg, load_weights=True)
                 else:
                     new_drafter = self._build_synthetic_drafter(new_cfg, self.model_cfg)
@@ -2989,6 +3035,8 @@ class FlashNextEngine(BackendRunner):
                 "radix_cache": self.radix_cache.stats(),
                 "drafter": self.drafter.stats() if self.drafter is not None else {"name": "none"},
                 "vision": self.vision.stats() if self.vision is not None else None,
+                "prefill_jit": self._prefill_jit.stats() if self._prefill_jit is not None else None,
+                "batched_decode": self._batched_decode.stats() if self._batched_decode is not None else None,
             }
 
     def create_scheduler(self) -> ContinuousBatchScheduler:
@@ -4413,10 +4461,19 @@ class FlashNextEngine(BackendRunner):
             greedy = float(sp.temperature) <= 0.0
             first_tok: Optional[int] = None
 
+            if self._batched_decode is not None:
+                self._batched_decode._synced_epoch.pop(int(sid), None)
+
             if self.mode == "gfx1100":
-                top_v, top_i, last_h_seq, taps = self._run_gfx1100_forward(
-                    slot, chunk, pos, is_prefill=True, emit_snap=False, greedy_lm=greedy, multimodal_embeds=mm_arr
-                )
+                pf_exec = self._get_or_create_prefill_jit() if (self.use_jit and len(chunk) >= 64) else None
+                if pf_exec is not None and pf_exec._gfx1100_ready:
+                    top_v, top_i, last_h_seq, taps = pf_exec.run_prefill_forward(
+                        slot, chunk, pos, greedy_lm=greedy, multimodal_embeds=mm_arr,
+                    )
+                else:
+                    top_v, top_i, last_h_seq, taps = self._run_gfx1100_forward(
+                        slot, chunk, pos, is_prefill=True, emit_snap=False, greedy_lm=greedy, multimodal_embeds=mm_arr
+                    )
                 if self._last_R_final_bf16 is not None:
                     self._last_R_final_bf16_by_seq[sid] = self._last_R_final_bf16
                 last_hidden = last_h_seq[-1].astype(np.float32) if len(last_h_seq) > 0 else None
@@ -4472,6 +4529,27 @@ class FlashNextEngine(BackendRunner):
         """Execute batched / speculative decode step across active sequences with exact rollback."""
         t0 = time.perf_counter()
         outcomes: Dict[int, VerifyOutcome] = {}
+
+        if (
+            self.mode == "gfx1100"
+            and self.use_jit
+            and len(seq_ids) > 1
+            and all(len(ts) == 1 for ts in input_tokens)
+            and (self.drafter is None or getattr(self.drafter, "name", "") in ("none", "suffix"))
+        ):
+            bd = self._get_or_create_batched_decode()
+            if bd is not None and len(seq_ids) <= bd.max_slots:
+                return bd.decode_batch(
+                    seq_ids,
+                    [int(ts[0]) for ts in input_tokens],
+                    positions=None,
+                    kv_page_tables=step_ctrl.kv_page_tables,
+                    sampling_params=sampling_params,
+                )
+
+        if self._batched_decode is not None:
+            for sid in seq_ids:
+                self._batched_decode.sync_to_engine_slot(int(sid))
 
         for idx, (sid, step_toks, sched_pos) in enumerate(zip(seq_ids, input_tokens, positions)):
             slot = self._get_or_create_slot(sid)
@@ -4806,8 +4884,10 @@ class FlashNextEngine(BackendRunner):
         if self._closed:
             return
         self._closed = True
+        self._close_accelerated_executors()
         self._clear_decode_jit_caches()
         self._jit_prefill_runners.clear()
+        self._last_R_final_bf16_by_seq.clear()
         self._close_drafter_if_needed(self.drafter)
         self._seq_slots.clear()
         self._free_slots.clear()
@@ -4823,6 +4903,15 @@ class FlashNextEngine(BackendRunner):
                 sh.free()
         self.kv_backing.close()
         self.gtt_cluster.close()
+        self._clear_hcq2_eager_caches()
+        gc.collect()
+        for dev in self.devices:
+            try:
+                alloc = getattr(Device[dev], "allocator", None)
+                if alloc is not None and hasattr(alloc, "free_cache"):
+                    alloc.free_cache()
+            except Exception:
+                pass
 
     def __enter__(self) -> "FlashNextEngine":
         return self
