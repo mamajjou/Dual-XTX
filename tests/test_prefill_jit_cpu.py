@@ -496,13 +496,15 @@ void k_gdn_st_cpu(float * restrict out, float * restrict st, const float * restr
                 _, _, lh, taps = exe.run_prefill_forward(slot, list(range(256)), 30720, greedy_lm=greedy, multimodal_embeds=mm)
 
                 st = exe.stats()
-                self.assertEqual(st["n_gdn_jits"], 1)
-                self.assertEqual(st["n_qsa_jits"], 1)  # 512 evicted when 8192 bucket captured
+                self.assertEqual(st["n_gdn_jits"], 2)
+                self.assertEqual(st["n_qsa_jits"], 2)  # 512 evicted across both parities when 8192 captured
                 self.assertEqual(st["n_epilogue_jits"], 1)
                 self.assertEqual(st["prefill_jit_calls"], 3)
+                for p_idx in (0, 1):
+                    self.assertIn((256, int(True), int(True), p_idx), exe._gdn_jits)
                 for j in exe._gdn_jits.values():
                     self.assertIsNotNone(j.captured)
-                    self.assertEqual(j.cnt, 36 * 3)
+                    self.assertEqual(j.cnt, 18 * 3)
                 for j in exe._qsa_jits.values():
                     self.assertIsNotNone(j.captured)
                 self.assertEqual(lh.shape, (256, mcfg.n_embd))

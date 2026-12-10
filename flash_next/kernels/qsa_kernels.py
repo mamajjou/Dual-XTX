@@ -371,6 +371,83 @@ DEV float fwht256_wg256_1bar(float x, float* s_buf, u32 d) {
 
 _QSA_HEADER = RDNA3_PRELUDE + QSA_EXTRA_DEV
 
+_QSA_IDX_HIST_DEV = r"""
+// Wave32 ballot-coalesced LDS histogram increment (1 atomic per uniform wave, 0 partial-EXEC divergence)
+DEV void idx_hist_add_w32(u32* s_hist, bool pred, u32 bin, u32 lane) {
+  const u32 active_m = __builtin_amdgcn_ballot_w32(pred);
+  if (active_m != 0u) {
+    const u32 first_l = (u32)__builtin_ctz(active_m);
+    const u32 b0 = read_lane_u32(bin, first_l);
+    const u32 same_m = __builtin_amdgcn_ballot_w32(pred && (bin == b0));
+    if (same_m == active_m) {
+      if (lane == first_l) __atomic_fetch_add(&s_hist[b0], (u32)__builtin_popcount(active_m), __ATOMIC_RELAXED);
+    } else if (pred) {
+      __atomic_fetch_add(&s_hist[bin], 1u, __ATOMIC_RELAXED);
+    }
+  }
+}
+
+// 1024-bin descending scan across 256 threads (4 bins/thread), clearing s_hist in-place
+DEV u32 idx_scan1024_desc(
+    u32* s_hist, u32 t, u32 wave, u32 lane, u32* s_wsum, u32 need,
+    u32& out_bin, u32& out_exc, u32& out_cnt) {
+  const u32 b0 = 1023u - (t * 4u + 0u);
+  const u32 b1 = 1023u - (t * 4u + 1u);
+  const u32 b2 = 1023u - (t * 4u + 2u);
+  const u32 b3 = 1023u - (t * 4u + 3u);
+  const u32 c0 = s_hist[b0], c1 = s_hist[b1], c2 = s_hist[b2], c3 = s_hist[b3];
+  s_hist[b0] = 0u; s_hist[b1] = 0u; s_hist[b2] = 0u; s_hist[b3] = 0u;
+  const u32 c_sum = c0 + c1 + c2 + c3;
+  const u32 wp = wave_inc_scan_u32(c_sum, lane);
+  if (lane == 31u) s_wsum[wave] = wp;
+  BAR();
+  u32 prev = 0u;
+  #pragma unroll
+  for (u32 w = 0u; w < 8u; ++w) { if (w < wave) prev += s_wsum[w]; }
+  const u32 base_exc = prev + wp - c_sum;
+  u32 hit = 0u;
+  if (base_exc < need && base_exc + c_sum >= need) {
+    hit = 1u;
+    if (base_exc + c0 >= need) { out_bin = b0; out_exc = base_exc; out_cnt = c0; }
+    else if (base_exc + c0 + c1 >= need) { out_bin = b1; out_exc = base_exc + c0; out_cnt = c1; }
+    else if (base_exc + c0 + c1 + c2 >= need) { out_bin = b2; out_exc = base_exc + c0 + c1; out_cnt = c2; }
+    else { out_bin = b3; out_exc = base_exc + c0 + c1 + c2; out_cnt = c3; }
+  }
+  return hit;
+}
+
+// 1024-bin ascending scan across 256 threads (4 bins/thread), clearing s_hist in-place
+DEV u32 idx_scan1024_asc(
+    u32* s_hist, u32 t, u32 wave, u32 lane, u32* s_wsum, u32 need,
+    u32& out_bin, u32& out_exc) {
+  const u32 b0 = t * 4u + 0u;
+  const u32 b1 = t * 4u + 1u;
+  const u32 b2 = t * 4u + 2u;
+  const u32 b3 = t * 4u + 3u;
+  const u32 c0 = s_hist[b0], c1 = s_hist[b1], c2 = s_hist[b2], c3 = s_hist[b3];
+  s_hist[b0] = 0u; s_hist[b1] = 0u; s_hist[b2] = 0u; s_hist[b3] = 0u;
+  const u32 c_sum = c0 + c1 + c2 + c3;
+  const u32 wp = wave_inc_scan_u32(c_sum, lane);
+  if (lane == 31u) s_wsum[wave] = wp;
+  BAR();
+  u32 prev = 0u;
+  #pragma unroll
+  for (u32 w = 0u; w < 8u; ++w) { if (w < wave) prev += s_wsum[w]; }
+  const u32 base_exc = prev + wp - c_sum;
+  u32 hit = 0u;
+  if (base_exc < need && base_exc + c_sum >= need) {
+    hit = 1u;
+    if (base_exc + c0 >= need) { out_bin = b0; out_exc = base_exc; }
+    else if (base_exc + c0 + c1 >= need) { out_bin = b1; out_exc = base_exc + c0; }
+    else if (base_exc + c0 + c1 + c2 >= need) { out_bin = b2; out_exc = base_exc + c0 + c1; }
+    else { out_bin = b3; out_exc = base_exc + c0 + c1 + c2; }
+  }
+  return hit;
+}
+"""
+
+_QSA_IDX_HEADER = _QSA_HEADER + _QSA_IDX_HIST_DEV
+
 
 # ---------------------------------------------------------------------------
 # 1. Fused Q+Gate Split + Per-Head RMSNorm + YaRN Partial RoPE + Paged KV Append
@@ -980,6 +1057,7 @@ def qsa_indexer_bf16_decode_pass1_src(
   kernel_name: Optional[str] = None,
 ) -> str:
   assert max_blocks >= 1 and stripe_blocks >= 4 and stripe_blocks % 4 == 0
+  n_stripes_rt = max(1, (max_blocks + stripe_blocks - 1) // stripe_blocks)
   kname = kernel_name or f"qsa_indexer_bf16_decode_pass1_mb{max_blocks}_sb{stripe_blocks}"
   return _QSA_HEADER + rf"""
 KERNEL({kname}, 128)(
@@ -994,8 +1072,13 @@ KERNEL({kname}, 128)(
   const i32 pq = query_positions[0];
   const i32 tail_b = (pq >= 0) ? (pq >> 2) : -1;
   const i32 n_valid = (tail_b + 1 < total_blocks) ? (tail_b + 1) : total_blocks;
-  const i32 b_start = (i32)(wg_id() * {stripe_blocks}u);
-  const i32 b_end_raw = b_start + {stripe_blocks};
+  if (n_valid <= 0) return;
+
+  // Dynamic runtime stripe partitioning keeps all WGs active even when total_blocks << max_blocks
+  const i32 n_valid4 = (n_valid + 3) >> 2;
+  const i32 c_per_wg = (n_valid4 + {n_stripes_rt} - 1) / {n_stripes_rt};
+  const i32 b_start = (i32)wg_id() * c_per_wg * 4;
+  const i32 b_end_raw = b_start + c_per_wg * 4;
   const i32 b_end = (b_end_raw < n_valid) ? b_end_raw : n_valid;
   if (b_start >= b_end) return;
 
@@ -1051,6 +1134,160 @@ def qsa_indexer_bf16_wmma_dense_pass1_src(
   assert nq >= 1 and n_stripes >= 1 and stripe_blocks >= 16 and stripe_blocks % 16 == 0
   q_tiles = (nq + 15) // 16
   kname = kernel_name or f"qsa_indexer_bf16_wmma_dense_pass1_nq{nq}_mb{max_blocks}_s{n_stripes}_sb{stripe_blocks}"
+  if nq <= 8:
+    # Multi-query T=2..8 (and nq=1) fast path:
+    # - 2-head-packed 16x16 WMMA (rows 0..7 = head 2h, rows 8..15 = head 2h+1 -> 0 wasted rows)
+    # - 32-block shared-K tile loaded ONCE per tile across all nq queries (Ks[32*136] -> 2-way bank conflicts)
+    # - Dynamic active-block stripe partitioning over [0, min(total_blocks, max_tail_b + 1))
+    return _QSA_HEADER + rf"""
+KERNEL({kname}, 128)(
+    float* __restrict__ scores_out,
+    const u16* __restrict__ idx_pooled_bf16,
+    const u16* __restrict__ q_idx_bf16,
+    const float* __restrict__ idx_dead,
+    const i32* __restrict__ query_positions,
+    const i32* __restrict__ total_blocks_dev) {{
+  __attribute__((shared)) i16   Ks[32 * 136];       // 8704 B (+8 pad -> 2-way bank conflicts)
+  __attribute__((shared)) float w_part[4 * 128];    // 2048 B (4 waves x 8 queries x 16 blocks)
+  __attribute__((shared)) i32   q_pos[8];           //   32 B
+  __attribute__((shared)) float dead_score[8];      //   32 B
+  __attribute__((shared)) i32   s_active_blks;      //    4 B
+  __attribute__((shared)) u32   s_any_tail;         //    4 B
+
+  const i32 total_blocks = total_blocks_dev[0];
+  if (total_blocks <= 512) return;
+  const u32 wgid = wg_id();
+  const u32 st = wgid % {n_stripes}u;
+  if ((wgid / {n_stripes}u) >= 1u) return;
+
+  const u32 tidx = tid(), wave = tidx >> 5, lane = lane_id(), l16 = lane & 15u, half = lane >> 4;
+  if (tidx == 0u) s_any_tail = 0u;
+  if (tidx < 8u) {{
+    const i32 pq = (tidx < {nq}u) ? query_positions[tidx] : -1;
+    q_pos[tidx] = pq;
+    dead_score[tidx] = 0.0f;
+  }}
+  BAR();
+  if (tidx == 0u) {{
+    i32 max_tb = -1;
+    bool any_tail = false;
+    #pragma unroll
+    for (u32 q = 0u; q < {nq}u; ++q) {{
+      const i32 pq = q_pos[q];
+      if (pq >= 0) {{
+        const i32 tb = pq >> 2;
+        if (tb > max_tb) max_tb = tb;
+        if (((pq + 1) & 3) != 0 && tb < total_blocks) any_tail = true;
+      }}
+    }}
+    const i32 act = (max_tb + 1 < total_blocks) ? (max_tb + 1) : total_blocks;
+    s_active_blks = (act > 0) ? act : 0;
+    s_any_tail = any_tail ? 1u : 0u;
+  }}
+  BAR();
+
+  const i32 active_blocks = s_active_blks;
+  if (active_blocks <= 0) return;
+  const i32 total_t16 = (active_blocks + 15) >> 4;
+  const i32 t16_per_st = (total_t16 + {n_stripes} - 1) / {n_stripes};
+  const i32 b_start = (i32)st * t16_per_st * 16;
+  const i32 b_end_raw = b_start + t16_per_st * 16;
+  const i32 b_end = (b_end_raw < active_blocks) ? b_end_raw : active_blocks;
+  if (b_start >= b_end) return;
+
+  if (s_any_tail != 0u) {{
+    bool need_dead = false;
+    #pragma unroll
+    for (u32 q = 0u; q < {nq}u; ++q) {{
+      const i32 pq = q_pos[q];
+      if (pq >= 0 && (((pq + 1) & 3) != 0) && (pq >> 2) >= b_start && (pq >> 2) < b_end) need_dead = true;
+    }}
+    if (need_dead) {{
+      const f32x4 dv = ld_f32x4(idx_dead + lane * 4u);
+      float* s_dead_h = w_part;
+      #pragma nounroll
+      for (u32 qr = 0u; qr < {nq}u; ++qr) {{
+        const i32 pq = q_pos[qr];
+        if (pq >= 0 && (((pq + 1) & 3) != 0) && (pq >> 2) >= b_start && (pq >> 2) < b_end) {{
+          const u32x2 qv = *(const u32x2*)(q_idx_bf16 + ((u64)qr * 4ull + (u64)wave) * 128ull + lane * 4u);
+          const float dot = wave_sum(
+              bf16_to_f32(qv.x) * dv.x + bf16_to_f32(qv.x >> 16) * dv.y
+            + bf16_to_f32(qv.y) * dv.z + bf16_to_f32(qv.y >> 16) * dv.w);
+          if (lane == 0u) s_dead_h[wave * 8u + qr] = (dot > 0.0f) ? dot : 0.0f;
+        }}
+      }}
+      BAR();
+      if (tidx < {nq}u) {{
+        dead_score[tidx] = s_dead_h[tidx] + s_dead_h[8u + tidx] + s_dead_h[16u + tidx] + s_dead_h[24u + tidx] + 1e9f;
+      }}
+      BAR();
+    }}
+  }}
+
+  bf16x16 aq[8];
+  const u32 head_idx = (wave & 1u) * 2u + (l16 >> 3);
+  const u32 q_row    = l16 & 7u;
+  if (q_row < {nq}u) {{
+    const u16* qp = q_idx_bf16 + ((u64)q_row * 4ull + (u64)head_idx) * 128ull;
+    #pragma unroll
+    for (u32 ks = 0u; ks < 8u; ++ks) __builtin_memcpy(&aq[ks], qp + ks * 16u, 32);
+  }} else {{
+    const bf16x16 z = {{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}};
+    #pragma unroll
+    for (u32 ks = 0u; ks < 8u; ++ks) aq[ks] = z;
+  }}
+
+  const u32 k_half = wave >> 1;
+  #pragma nounroll
+  for (i32 b0 = b_start; b0 < b_end; b0 += 32) {{
+    #pragma nounroll
+    for (u32 k = 0u; k < 4u; ++k) {{
+      const u32 e = tidx + k * 128u;
+      const u32 bi = e >> 4, k8 = (e & 15u) * 8u;
+      u32x4 v = {{0,0,0,0}};
+      if (b0 + (i32)bi < b_end) __builtin_memcpy(&v, idx_pooled_bf16 + (u64)(b0 + (i32)bi) * 128ull + k8, 16);
+      __builtin_memcpy(Ks + bi * 136u + k8, &v, 16);
+    }}
+    BAR();
+
+    f32x8 acc = {{0,0,0,0,0,0,0,0}};
+    const i16* k_base = Ks + (k_half * 16u + l16) * 136u;
+    #pragma unroll
+    for (u32 ks = 0u; ks < 8u; ++ks) {{
+      bf16x16 bk;
+      __builtin_memcpy(&bk, k_base + ks * 16u, 32);
+      acc = wmma_bf16_f32(aq[ks], bk, acc);
+    }}
+    #pragma unroll
+    for (u32 i = 0u; i < 4u; ++i) {{
+      const u32 qr = 2u * i + half;
+      if (qr < {nq}u) {{
+        const float a0 = (acc[i] > 0.0f) ? acc[i] : 0.0f;
+        const float a1 = (acc[i + 4u] > 0.0f) ? acc[i + 4u] : 0.0f;
+        w_part[wave * 128u + qr * 16u + l16] = a0 + a1;
+      }}
+    }}
+    BAR();
+
+    #pragma unroll
+    for (u32 k = 0u; k < 2u; ++k) {{
+      const u32 qr = tidx >> 4;
+      const u32 bi = k * 16u + (tidx & 15u);
+      const i32 b = b0 + (i32)bi;
+      if (qr < {nq}u && b < b_end) {{
+        const i32 pq = q_pos[qr];
+        const i32 tail_b = (pq >= 0) ? (pq >> 2) : -1;
+        const u32 wp_off = k * 256u + tidx;
+        float sc = w_part[wp_off] + w_part[128u + wp_off];
+        if (b > tail_b) sc = -1e30f;
+        else if (b == tail_b && pq >= 0 && (((pq + 1) & 3) != 0)) sc = dead_score[qr];
+        scores_out[(u64)qr * {max_blocks}ull + (u64)b] = sc;
+      }}
+    }}
+  }}
+}}
+"""
+
   return _QSA_HEADER + rf"""
 KERNEL({kname}, 128)(
     float* __restrict__ scores_out,
@@ -1059,10 +1296,11 @@ KERNEL({kname}, 128)(
     const float* __restrict__ idx_dead,
     const i32* __restrict__ query_positions,
     const i32* __restrict__ total_blocks_dev) {{
-  __attribute__((shared)) i16   Ks[16 * 128];       // 4096 B
+  __attribute__((shared)) i16   Ks[16 * 136];       // 4352 B (+8 pad -> 2-way bank conflicts)
   __attribute__((shared)) float w_part[4 * 256];    // 4096 B
   __attribute__((shared)) i32   q_pos[16];          //   64 B
   __attribute__((shared)) float dead_score[16];     //   64 B
+  __attribute__((shared)) i32   s_active_blks;      //    4 B
   __attribute__((shared)) u32   s_any_tail;         //    4 B
 
   const i32 total_blocks = total_blocks_dev[0];
@@ -1075,42 +1313,68 @@ KERNEL({kname}, 128)(
   const u32 q0   = qt * 16u;
   const u32 nq_t = ({nq}u - q0) < 16u ? ({nq}u - q0) : 16u;
   const u32 tidx = tid(), wave = tidx >> 5, lane = lane_id(), l16 = lane & 15u, half = lane >> 4;
-  const i32 b_start = (i32)(st * {stripe_blocks}u);
-  const i32 b_end_raw = b_start + {stripe_blocks};
-  const i32 b_end = (b_end_raw < total_blocks) ? b_end_raw : total_blocks;
-  if (b_start >= b_end) return;
 
   if (tidx == 0u) s_any_tail = 0u;
   if (tidx < 16u) {{
     const i32 pq = (tidx < nq_t) ? query_positions[q0 + tidx] : -1;
     q_pos[tidx] = pq;
     dead_score[tidx] = 0.0f;
-    if (pq >= 0 && (((pq + 1) & 3) != 0)) {{
-      const i32 tb = pq >> 2;
-      if (tb >= b_start && tb < b_end) s_any_tail = 1u;
+  }}
+  BAR();
+  if (tidx == 0u) {{
+    i32 max_tb = -1;
+    bool any_t = false;
+    #pragma unroll
+    for (u32 q = 0u; q < 16u; ++q) {{
+      const i32 pq = q_pos[q];
+      if (pq >= 0) {{
+        const i32 tb = pq >> 2;
+        if (tb > max_tb) max_tb = tb;
+        if (((pq + 1) & 3) != 0 && tb < total_blocks) any_t = true;
+      }}
     }}
+    const i32 act = (max_tb + 1 < total_blocks) ? (max_tb + 1) : total_blocks;
+    s_active_blks = (act > 0) ? act : 0;
+    s_any_tail = any_t ? 1u : 0u;
   }}
   BAR();
 
+  const i32 active_blocks = s_active_blks;
+  if (active_blocks <= 0) return;
+  const i32 total_t16 = (active_blocks + 15) >> 4;
+  const i32 t16_per_st = (total_t16 + {n_stripes} - 1) / {n_stripes};
+  const i32 b_start = (i32)st * t16_per_st * 16;
+  const i32 b_end_raw = b_start + t16_per_st * 16;
+  const i32 b_end = (b_end_raw < active_blocks) ? b_end_raw : active_blocks;
+  if (b_start >= b_end) return;
+
   if (s_any_tail != 0u) {{
-    const f32x4 dv = ld_f32x4(idx_dead + lane * 4u);
-    float* s_dead_h = w_part;
-    #pragma nounroll
-    for (u32 qr = 0u; qr < nq_t; ++qr) {{
-      const i32 pq = q_pos[qr];
-      if (pq >= 0 && (((pq + 1) & 3) != 0) && (pq >> 2) >= b_start && (pq >> 2) < b_end) {{
-        const u32x2 qv = *(const u32x2*)(q_idx_bf16 + ((u64)(q0 + qr) * 4ull + (u64)wave) * 128ull + lane * 4u);
-        const float dot = wave_sum(
-            bf16_to_f32(qv.x) * dv.x + bf16_to_f32(qv.x >> 16) * dv.y
-          + bf16_to_f32(qv.y) * dv.z + bf16_to_f32(qv.y >> 16) * dv.w);
-        if (lane == 0u) s_dead_h[wave * 16u + qr] = (dot > 0.0f) ? dot : 0.0f;
+    bool need_dead = false;
+    #pragma unroll
+    for (u32 q = 0u; q < 16u; ++q) {{
+      const i32 pq = q_pos[q];
+      if (pq >= 0 && (((pq + 1) & 3) != 0) && (pq >> 2) >= b_start && (pq >> 2) < b_end) need_dead = true;
+    }}
+    if (need_dead) {{
+      const f32x4 dv = ld_f32x4(idx_dead + lane * 4u);
+      float* s_dead_h = w_part;
+      #pragma nounroll
+      for (u32 qr = 0u; qr < nq_t; ++qr) {{
+        const i32 pq = q_pos[qr];
+        if (pq >= 0 && (((pq + 1) & 3) != 0) && (pq >> 2) >= b_start && (pq >> 2) < b_end) {{
+          const u32x2 qv = *(const u32x2*)(q_idx_bf16 + ((u64)(q0 + qr) * 4ull + (u64)wave) * 128ull + lane * 4u);
+          const float dot = wave_sum(
+              bf16_to_f32(qv.x) * dv.x + bf16_to_f32(qv.x >> 16) * dv.y
+            + bf16_to_f32(qv.y) * dv.z + bf16_to_f32(qv.y >> 16) * dv.w);
+          if (lane == 0u) s_dead_h[wave * 16u + qr] = (dot > 0.0f) ? dot : 0.0f;
+        }}
       }}
+      BAR();
+      if (tidx < nq_t) {{
+        dead_score[tidx] = s_dead_h[tidx] + s_dead_h[16u + tidx] + s_dead_h[32u + tidx] + s_dead_h[48u + tidx] + 1e9f;
+      }}
+      BAR();
     }}
-    BAR();
-    if (tidx < nq_t) {{
-      dead_score[tidx] = s_dead_h[tidx] + s_dead_h[16u + tidx] + s_dead_h[32u + tidx] + s_dead_h[48u + tidx] + 1e9f;
-    }}
-    BAR();
   }}
 
   bf16x16 aq[8];
@@ -1127,13 +1391,13 @@ KERNEL({kname}, 128)(
   #pragma nounroll
   for (i32 b0 = b_start; b0 < b_end; b0 += 16) {{
     const u32 nb = (u32)((b_end - b0) < 16 ? (b_end - b0) : 16);
-    #pragma unroll
+    #pragma nounroll
     for (u32 k = 0u; k < 2u; ++k) {{
       const u32 e = tidx + k * 128u;
       const u32 bi = e >> 4, k8 = (e & 15u) * 8u;
       u32x4 v = {{0,0,0,0}};
       if (bi < nb) __builtin_memcpy(&v, idx_pooled_bf16 + (u64)(b0 + (i32)bi) * 128ull + k8, 16);
-      __builtin_memcpy(Ks + e * 8u, &v, 16);
+      __builtin_memcpy(Ks + bi * 136u + k8, &v, 16);
     }}
     BAR();
 
@@ -1141,7 +1405,7 @@ KERNEL({kname}, 128)(
     #pragma unroll
     for (u32 ks = 0u; ks < 8u; ++ks) {{
       bf16x16 bk;
-      __builtin_memcpy(&bk, Ks + l16 * 128u + ks * 16u, 32);
+      __builtin_memcpy(&bk, Ks + l16 * 136u + ks * 16u, 32);
       acc = wmma_bf16_f32(aq[ks], bk, acc);
     }}
     #pragma unroll
@@ -1171,6 +1435,347 @@ KERNEL({kname}, 128)(
 """
 
 
+def _indexer_pass2_body_c(
+  *,
+  is_cand: bool,
+  n_total_expr: str,
+  n_bound_expr: str,
+  vec4_aligned: bool,
+) -> str:
+  """Shared Pass-2 top-512 C++ selection body (10-bit Pass 0 + wave-ballot coalescing + LDS boundary compaction)."""
+  if is_cand:
+    load_pass0 = rf"""
+  for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
+    const u32 i = base + t;
+    const bool in_r = (i < {n_total_expr});
+    const i32 blk = in_r ? cand_blocks[in_base + i] : -1;
+    const bool p = (blk >= 0);
+    const u32 bin = p ? (order_key_f32(cand_scores[in_base + i]) >> 22) : 0u;
+    idx_hist_add_w32(s_hist, p, bin, lane);
+  }}"""
+    elem_decl = r"const i32 blk = in_r ? cand_blocks[in_base + i] : -1; const bool v_ok = (blk >= 0); const float sc_v = v_ok ? cand_scores[in_base + i] : -1e30f; const u32 k = v_ok ? order_key_f32(sc_v) : 0u; const u32 bid = v_ok ? (u32)blk : 0u;"
+  else:
+    if vec4_aligned:
+      load_pass0 = rf"""
+  const u32 n4 = ({n_total_expr}) >> 2;
+  for (u32 base4 = 0u; base4 < n4; base4 += 256u) {{
+    const u32 i4 = base4 + t;
+    const bool in4 = (i4 < n4);
+    u32 b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+    if (in4) {{
+      const f32x4 sv = ld_f32x4(sc_row + i4 * 4u);
+      b0 = order_key_f32(sv.x) >> 22; b1 = order_key_f32(sv.y) >> 22;
+      b2 = order_key_f32(sv.z) >> 22; b3 = order_key_f32(sv.w) >> 22;
+    }}
+    const u32 act = __builtin_amdgcn_ballot_w32(in4);
+    if (act != 0u) {{
+      const bool all4 = in4 && (b0 == b1) && (b0 == b2) && (b0 == b3);
+      if (__builtin_amdgcn_ballot_w32(all4) == act) {{
+        const u32 fl = (u32)__builtin_ctz(act);
+        const u32 r0 = read_lane_u32(b0, fl);
+        if (__builtin_amdgcn_ballot_w32(all4 && (b0 == r0)) == act) {{
+          if (lane == fl) __atomic_fetch_add(&s_hist[r0], 4u * (u32)__builtin_popcount(act), __ATOMIC_RELAXED);
+        }} else if (in4) {{
+          __atomic_fetch_add(&s_hist[b0], 4u, __ATOMIC_RELAXED);
+        }}
+      }} else if (in4) {{
+        __atomic_fetch_add(&s_hist[b0], 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_hist[b1], 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_hist[b2], 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_hist[b3], 1u, __ATOMIC_RELAXED);
+      }}
+    }}
+  }}
+  {{
+    const u32 rem_i = (n4 << 2) + t;
+    const bool has_rem = rem_i < ({n_total_expr});
+    const u32 bin = has_rem ? (order_key_f32(sc_row[rem_i]) >> 22) : 0u;
+    idx_hist_add_w32(s_hist, has_rem, bin, lane);
+  }}"""
+    else:
+      load_pass0 = rf"""
+  for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
+    const u32 i = base + t;
+    const bool in_r = (i < {n_total_expr});
+    const u32 bin = in_r ? (order_key_f32(sc_row[i]) >> 22) : 0u;
+    idx_hist_add_w32(s_hist, in_r, bin, lane);
+  }}"""
+    elem_decl = r"const bool v_ok = in_r; const float sc_v = v_ok ? sc_row[i] : -1e30f; const u32 k = v_ok ? order_key_f32(sc_v) : 0u; const u32 bid = i;"
+
+  return rf"""
+  #pragma unroll
+  for (u32 j = 0u; j < 4u; ++j) s_hist[t + j * 256u] = 0u;
+  win_blk[t] = 0x7fffffff;
+  win_blk[t + 256u] = 0x7fffffff;
+  BAR();
+
+  {load_pass0}
+  BAR();
+  {{
+    u32 ob = 0u, oe = 0u, oc = 0u;
+    if (idx_scan1024_desc(s_hist, t, wave, lane, s_wsum, (u32)width, ob, oe, oc)) {{
+      s_found_bin = ob; s_found_exc = oe; s_found_cnt = oc;
+    }}
+  }}
+  BAR();
+
+  const u32 thr_hi = s_found_bin << 22;
+  const u32 cgt_hi = s_found_exc;
+  const u32 ceq_hi = s_found_cnt;
+
+  if (cgt_hi + ceq_hi == (u32)width) {{
+    u32 cnt = 0u;
+    for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
+      const u32 i = base + t;
+      const bool in_r = (i < {n_total_expr});
+      {elem_decl}
+      if (v_ok && ((k & 0xffc00000u) >= thr_hi)) ++cnt;
+    }}
+    const u32 wc = wave_inc_scan_u32(cnt, lane);
+    if (lane == 31u) s_wsum[wave] = wc;
+    BAR();
+    u32 pc = 0u;
+    #pragma unroll
+    for (u32 w = 0u; w < 8u; ++w) {{ if (w < wave) pc += s_wsum[w]; }}
+    u32 pos = pc + wc - cnt;
+    for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
+      const u32 i = base + t;
+      const bool in_r = (i < {n_total_expr});
+      {elem_decl}
+      if (v_ok && ((k & 0xffc00000u) >= thr_hi)) win_blk[pos++] = (i32)bid;
+    }}
+  }} else if (ceq_hi <= 1024u) {{
+    u32 gt = 0u, eq = 0u;
+    for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
+      const u32 i = base + t;
+      const bool in_r = (i < {n_total_expr});
+      {elem_decl}
+      if (v_ok) {{
+        const u32 top = k & 0xffc00000u;
+        if (top > thr_hi) ++gt;
+        else if (top == thr_hi) ++eq;
+      }}
+    }}
+    const u32 wgt = wave_inc_scan_u32(gt, lane), weq = wave_inc_scan_u32(eq, lane);
+    if (lane == 31u) {{ s_wsum[wave] = wgt; s_wsum2[wave] = weq; }}
+    BAR();
+    u32 pgt = 0u, peq = 0u;
+    #pragma unroll
+    for (u32 w = 0u; w < 8u; ++w) {{ if (w < wave) {{ pgt += s_wsum[w]; peq += s_wsum2[w]; }} }}
+    u32 p_gt = pgt + wgt - gt, p_eq = peq + weq - eq;
+    for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
+      const u32 i = base + t;
+      const bool in_r = (i < {n_total_expr});
+      {elem_decl}
+      if (v_ok) {{
+        const u32 top = k & 0xffc00000u;
+        if (top > thr_hi) win_blk[p_gt++] = (i32)bid;
+        else if (top == thr_hi) {{ bnd_key[p_eq] = k; bnd_id[p_eq] = (i32)bid; ++p_eq; }}
+      }}
+    }}
+    BAR();
+
+    u32 thr = thr_hi, mask = 0xffc00000u, need = (u32)width - cgt_hi;
+    #pragma nounroll
+    for (u32 pass = 0u; pass < 3u; ++pass) {{
+      const u32 sh = (pass == 0u) ? 12u : ((pass == 1u) ? 2u : 0u);
+      const u32 m  = (pass < 2u) ? 0x3ffu : 0x3u;
+      for (u32 j_base = 0u; j_base < ceq_hi; j_base += 256u) {{
+        const u32 j = j_base + t;
+        const bool in_j = (j < ceq_hi);
+        const u32 k = in_j ? bnd_key[j] : 0u;
+        const bool p = in_j && ((k & mask) == thr);
+        idx_hist_add_w32(s_hist, p, p ? ((k >> sh) & m) : 0u, lane);
+      }}
+      BAR();
+      u32 ob = 0u, oe = 0u, oc = 0u;
+      if (idx_scan1024_desc(s_hist, t, wave, lane, s_wsum, need, ob, oe, oc)) {{
+        s_found_bin = ob; s_found_exc = oe; s_found_cnt = oc;
+      }}
+      BAR();
+      thr  |= (s_found_bin << sh);
+      mask |= (m << sh);
+      need -= s_found_exc;
+    }}
+
+    u32 lgt = 0u, leq = 0u;
+    for (u32 j_base = 0u; j_base < ceq_hi; j_base += 256u) {{
+      const u32 j = j_base + t;
+      if (j < ceq_hi) {{
+        const u32 k = bnd_key[j];
+        if (k > thr) ++lgt;
+        else if (k == thr) ++leq;
+      }}
+    }}
+    const u32 wlgt = wave_inc_scan_u32(lgt, lane), wleq = wave_inc_scan_u32(leq, lane);
+    if (lane == 31u) {{ s_wsum[wave] = wlgt; s_wsum2[wave] = wleq; }}
+    BAR();
+    u32 plgt = 0u, pleq = 0u, tot_lgt = 0u, tot_leq = 0u;
+    #pragma unroll
+    for (u32 w = 0u; w < 8u; ++w) {{
+      if (w < wave) {{ plgt += s_wsum[w]; pleq += s_wsum2[w]; }}
+      tot_lgt += s_wsum[w]; tot_leq += s_wsum2[w];
+    }}
+    if (t == 0u) {{ s_cgt = tot_lgt; s_ceq = tot_leq; }}
+    BAR();
+
+    const u32 rem_need = (u32)width - cgt_hi;
+    if (s_cgt + s_ceq <= rem_need) {{
+      u32 pos = cgt_hi + (plgt + wlgt - lgt) + (pleq + wleq - leq);
+      for (u32 j_base = 0u; j_base < ceq_hi; j_base += 256u) {{
+        const u32 j = j_base + t;
+        if (j < ceq_hi && bnd_key[j] >= thr) win_blk[pos++] = bnd_id[j];
+      }}
+    }} else {{
+      u32 b_thr = 0u, b_mask = 0u, b_need = rem_need - s_cgt;
+      #pragma nounroll
+      for (u32 pass = 0u; pass < 3u; ++pass) {{
+        if (pass == 0u && (u32)({n_bound_expr}) <= (1u << 20)) continue;
+        const u32 sh = 20u - pass * 10u;
+        for (u32 j_base = 0u; j_base < ceq_hi; j_base += 256u) {{
+          const u32 j = j_base + t;
+          const bool in_j = (j < ceq_hi);
+          const u32 bid = in_j ? (u32)bnd_id[j] : 0u;
+          const bool p = in_j && (bnd_key[j] == thr) && ((bid & b_mask) == b_thr);
+          idx_hist_add_w32(s_hist, p, p ? ((bid >> sh) & 0x3ffu) : 0u, lane);
+        }}
+        BAR();
+        u32 ob = 0u, oe = 0u;
+        if (idx_scan1024_asc(s_hist, t, wave, lane, s_wsum, b_need, ob, oe)) {{
+          s_found_bin = ob; s_found_exc = oe;
+        }}
+        BAR();
+        b_thr  |= (s_found_bin << sh);
+        b_mask |= (0x3ffu << sh);
+        b_need -= s_found_exc;
+      }}
+      u32 keep = 0u;
+      for (u32 j_base = 0u; j_base < ceq_hi; j_base += 256u) {{
+        const u32 j = j_base + t;
+        if (j < ceq_hi) {{
+          const u32 k = bnd_key[j];
+          if (k > thr || (k == thr && (u32)bnd_id[j] <= b_thr)) ++keep;
+        }}
+      }}
+      const u32 wk = wave_inc_scan_u32(keep, lane);
+      if (lane == 31u) s_wsum[wave] = wk;
+      BAR();
+      u32 pk = 0u;
+      #pragma unroll
+      for (u32 w = 0u; w < 8u; ++w) {{ if (w < wave) pk += s_wsum[w]; }}
+      u32 pos = cgt_hi + pk + wk - keep;
+      for (u32 j_base = 0u; j_base < ceq_hi; j_base += 256u) {{
+        const u32 j = j_base + t;
+        if (j < ceq_hi) {{
+          const u32 k = bnd_key[j];
+          if (k > thr || (k == thr && (u32)bnd_id[j] <= b_thr)) win_blk[pos++] = bnd_id[j];
+        }}
+      }}
+    }}
+  }} else {{
+    u32 thr = thr_hi, mask = 0xffc00000u, need = (u32)width - cgt_hi;
+    #pragma nounroll
+    for (u32 pass = 0u; pass < 3u; ++pass) {{
+      const u32 sh = (pass == 0u) ? 12u : ((pass == 1u) ? 2u : 0u);
+      const u32 m  = (pass < 2u) ? 0x3ffu : 0x3u;
+      for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
+        const u32 i = base + t;
+        const bool in_r = (i < {n_total_expr});
+        {elem_decl}
+        const bool p = v_ok && ((k & mask) == thr);
+        idx_hist_add_w32(s_hist, p, p ? ((k >> sh) & m) : 0u, lane);
+      }}
+      BAR();
+      u32 ob = 0u, oe = 0u, oc = 0u;
+      if (idx_scan1024_desc(s_hist, t, wave, lane, s_wsum, need, ob, oe, oc)) {{
+        s_found_bin = ob; s_found_exc = oe; s_found_cnt = oc;
+      }}
+      BAR();
+      thr  |= (s_found_bin << sh);
+      mask |= (m << sh);
+      need -= s_found_exc;
+    }}
+
+    u32 gt = 0u, eq = 0u;
+    for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
+      const u32 i = base + t;
+      const bool in_r = (i < {n_total_expr});
+      {elem_decl}
+      if (v_ok) {{
+        if (k > thr) ++gt;
+        else if (k == thr) ++eq;
+      }}
+    }}
+    const u32 wgt = wave_inc_scan_u32(gt, lane), weq = wave_inc_scan_u32(eq, lane);
+    if (lane == 31u) {{ s_wsum[wave] = wgt; s_wsum2[wave] = weq; }}
+    BAR();
+    u32 pgt = 0u, peq = 0u, tot_gt = 0u, tot_eq = 0u;
+    #pragma unroll
+    for (u32 w = 0u; w < 8u; ++w) {{
+      if (w < wave) {{ pgt += s_wsum[w]; peq += s_wsum2[w]; }}
+      tot_gt += s_wsum[w]; tot_eq += s_wsum2[w];
+    }}
+    if (t == 0u) {{ s_cgt = tot_gt; s_ceq = tot_eq; }}
+    BAR();
+
+    if (s_cgt + s_ceq <= (u32)width) {{
+      u32 pos = (pgt + wgt - gt) + (peq + weq - eq);
+      for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
+        const u32 i = base + t;
+        const bool in_r = (i < {n_total_expr});
+        {elem_decl}
+        if (v_ok && k >= thr) win_blk[pos++] = (i32)bid;
+      }}
+    }} else {{
+      u32 b_thr = 0u, b_mask = 0u, b_need = (u32)width - s_cgt;
+      #pragma nounroll
+      for (u32 pass = 0u; pass < 3u; ++pass) {{
+        if (pass == 0u && (u32)({n_bound_expr}) <= (1u << 20)) continue;
+        const u32 sh = 20u - pass * 10u;
+        for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
+          const u32 i = base + t;
+          const bool in_r = (i < {n_total_expr});
+          {elem_decl}
+          const bool p = v_ok && (k == thr) && ((bid & b_mask) == b_thr);
+          idx_hist_add_w32(s_hist, p, p ? ((bid >> sh) & 0x3ffu) : 0u, lane);
+        }}
+        BAR();
+        u32 ob = 0u, oe = 0u;
+        if (idx_scan1024_asc(s_hist, t, wave, lane, s_wsum, b_need, ob, oe)) {{
+          s_found_bin = ob; s_found_exc = oe;
+        }}
+        BAR();
+        b_thr  |= (s_found_bin << sh);
+        b_mask |= (0x3ffu << sh);
+        b_need -= s_found_exc;
+      }}
+      u32 keep = 0u;
+      for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
+        const u32 i = base + t;
+        const bool in_r = (i < {n_total_expr});
+        {elem_decl}
+        if (v_ok && (k > thr || (k == thr && bid <= b_thr))) ++keep;
+      }}
+      const u32 wk = wave_inc_scan_u32(keep, lane);
+      if (lane == 31u) s_wsum[wave] = wk;
+      BAR();
+      u32 pk = 0u;
+      #pragma unroll
+      for (u32 w = 0u; w < 8u; ++w) {{ if (w < wave) pk += s_wsum[w]; }}
+      u32 pos = pk + wk - keep;
+      for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
+        const u32 i = base + t;
+        const bool in_r = (i < {n_total_expr});
+        {elem_decl}
+        if (v_ok && (k > thr || (k == thr && bid <= b_thr))) win_blk[pos++] = (i32)bid;
+      }}
+    }}
+  }}
+  BAR();
+  {_swizzle_bitonic_512_c("width")}
+"""
+
+
 def qsa_indexer_bf16_dense_topk_pass2_src(
   nq: int,
   max_blocks: int,
@@ -1178,7 +1783,13 @@ def qsa_indexer_bf16_dense_topk_pass2_src(
 ) -> str:
   assert nq >= 1 and max_blocks >= 1
   kname = kernel_name or f"qsa_indexer_bf16_dense_topk_pass2_nq{nq}_mb{max_blocks}"
-  return _QSA_HEADER + rf"""
+  body = _indexer_pass2_body_c(
+    is_cand=False,
+    n_total_expr="(u32)n_valid",
+    n_bound_expr="n_valid",
+    vec4_aligned=((max_blocks % 4) == 0),
+  )
+  return _QSA_IDX_HEADER + rf"""
 KERNEL({kname}, 256)(
     i32* __restrict__ selected_ids,
     i32* __restrict__ selected_blocks,
@@ -1186,12 +1797,15 @@ KERNEL({kname}, 256)(
     const float* __restrict__ scores_in,
     const i32* __restrict__ query_positions,
     const i32* __restrict__ total_blocks_dev) {{
-  __attribute__((shared)) u32 s_hist[256];
+  __attribute__((shared)) u32 s_hist[1024];
+  __attribute__((shared)) u32 bnd_key[1024];
+  __attribute__((shared)) i32 bnd_id[1024];
+  __attribute__((shared)) i32 win_blk[512];
   __attribute__((shared)) u32 s_wsum[8];
   __attribute__((shared)) u32 s_wsum2[8];
-  __attribute__((shared)) i32 win_blk[512];
   __attribute__((shared)) u32 s_found_bin;
   __attribute__((shared)) u32 s_found_exc;
+  __attribute__((shared)) u32 s_found_cnt;
   __attribute__((shared)) u32 s_cgt;
   __attribute__((shared)) u32 s_ceq;
 
@@ -1230,110 +1844,7 @@ KERNEL({kname}, 256)(
   }}
 
   const float* sc_row = scores_in + (u64)q * {max_blocks}ull;
-  s_hist[t] = 0u;
-  win_blk[t] = 0x7fffffff;
-  win_blk[t + 256u] = 0x7fffffff;
-  BAR();
-
-  u32 thr = 0u, mask = 0u, need = (u32)width;
-  #pragma nounroll
-  for (u32 pass = 0u; pass < 4u; ++pass) {{
-    const u32 shift = 24u - pass * 8u;
-    for (u32 i = t; i < (u32)n_valid; i += 256u) {{
-      const u32 k = order_key_f32(sc_row[i]);
-      if ((k & mask) == thr) {{
-        __atomic_fetch_add(&s_hist[(k >> shift) & 0xffu], 1u, __ATOMIC_RELAXED);
-      }}
-    }}
-    BAR();
-    const u32 bin_id = 255u - t;
-    const u32 c = s_hist[bin_id];
-    s_hist[bin_id] = 0u;
-    const u32 wp = wave_inc_scan_u32(c, lane);
-    if (lane == 31u) s_wsum[wave] = wp;
-    BAR();
-    u32 prev = 0u;
-    #pragma unroll
-    for (u32 w = 0u; w < 8u; ++w) {{ if (w < wave) prev += s_wsum[w]; }}
-    const u32 inc = prev + wp, exc = inc - c;
-    if (exc < need && inc >= need) {{ s_found_bin = bin_id; s_found_exc = exc; }}
-    BAR();
-    thr  |= (s_found_bin << shift);
-    mask |= (0xffu << shift);
-    need -= s_found_exc;
-  }}
-
-  u32 gt = 0u, eq = 0u;
-  for (u32 i = t; i < (u32)n_valid; i += 256u) {{
-    const u32 k = order_key_f32(sc_row[i]);
-    if (k > thr) ++gt;
-    else if (k == thr) ++eq;
-  }}
-  const u32 wgt = wave_inc_scan_u32(gt, lane);
-  const u32 weq = wave_inc_scan_u32(eq, lane);
-  if (lane == 31u) {{ s_wsum[wave] = wgt; s_wsum2[wave] = weq; }}
-  BAR();
-  u32 p_gt = 0u, p_eq = 0u, tot_gt = 0u, tot_eq = 0u;
-  #pragma unroll
-  for (u32 w = 0u; w < 8u; ++w) {{
-    if (w < wave) {{ p_gt += s_wsum[w]; p_eq += s_wsum2[w]; }}
-    tot_gt += s_wsum[w]; tot_eq += s_wsum2[w];
-  }}
-  if (t == 0u) {{ s_cgt = tot_gt; s_ceq = tot_eq; }}
-  BAR();
-
-  if (s_cgt + s_ceq <= (u32)width) {{
-    u32 pos = (p_gt + wgt - gt) + (p_eq + weq - eq);
-    for (u32 i = t; i < (u32)n_valid; i += 256u) {{
-      if (order_key_f32(sc_row[i]) >= thr) win_blk[pos++] = (i32)i;
-    }}
-  }} else {{
-    u32 b_thr = 0u, b_mask = 0u, b_need = (u32)width - s_cgt;
-    #pragma nounroll
-    for (u32 pass = 0u; pass < 3u; ++pass) {{
-      const u32 shift = 16u - pass * 8u;
-      for (u32 i = t; i < (u32)n_valid; i += 256u) {{
-        if (order_key_f32(sc_row[i]) == thr && ((i & b_mask) == b_thr)) {{
-          __atomic_fetch_add(&s_hist[(i >> shift) & 0xffu], 1u, __ATOMIC_RELAXED);
-        }}
-      }}
-      BAR();
-      const u32 bin_id = t;
-      const u32 c = s_hist[bin_id];
-      s_hist[bin_id] = 0u;
-      const u32 wp = wave_inc_scan_u32(c, lane);
-      if (lane == 31u) s_wsum[wave] = wp;
-      BAR();
-      u32 prev = 0u;
-      #pragma unroll
-      for (u32 w = 0u; w < 8u; ++w) {{ if (w < wave) prev += s_wsum[w]; }}
-      const u32 inc = prev + wp, exc = inc - c;
-      if (exc < b_need && inc >= b_need) {{ s_found_bin = bin_id; s_found_exc = exc; }}
-      BAR();
-      b_thr  |= (s_found_bin << shift);
-      b_mask |= (0xffu << shift);
-      b_need -= s_found_exc;
-    }}
-    const u32 thr_blk = b_thr;
-    u32 keep = 0u;
-    for (u32 i = t; i < (u32)n_valid; i += 256u) {{
-      const u32 k = order_key_f32(sc_row[i]);
-      if (k > thr || (k == thr && i <= thr_blk)) ++keep;
-    }}
-    const u32 wk = wave_inc_scan_u32(keep, lane);
-    if (lane == 31u) s_wsum[wave] = wk;
-    BAR();
-    u32 pk = 0u;
-    #pragma unroll
-    for (u32 w = 0u; w < 8u; ++w) {{ if (w < wave) pk += s_wsum[w]; }}
-    u32 pos = pk + wk - keep;
-    for (u32 i = t; i < (u32)n_valid; i += 256u) {{
-      const u32 k = order_key_f32(sc_row[i]);
-      if (k > thr || (k == thr && i <= thr_blk)) win_blk[pos++] = (i32)i;
-    }}
-  }}
-  BAR();
-  {_swizzle_bitonic_512_c("width")}
+{body}
 }}
 """
 
@@ -1347,7 +1858,7 @@ def qsa_indexer_bf16_wmma_pass1_src(
   assert nq >= 1 and n_stripes >= 1 and stripe_blocks >= 512 and stripe_blocks % 16 == 0
   q_tiles = (nq + 15) // 16
   kname = kernel_name or f"qsa_indexer_bf16_wmma_pass1_nq{nq}_s{n_stripes}_sb{stripe_blocks}"
-  return _QSA_HEADER + rf"""
+  return _QSA_IDX_HEADER + rf"""
 KERNEL({kname}, 128)(
     float* __restrict__ cand_scores,
     i32* __restrict__ cand_blocks,
@@ -1356,23 +1867,23 @@ KERNEL({kname}, 128)(
     const float* __restrict__ idx_dead,
     const i32* __restrict__ query_positions,
     const i32* __restrict__ total_blocks_dev) {{
-  // ~13.8 KB LDS <= 17 KB -> 3x WG occupancy on RDNA3!
-  __attribute__((shared)) i16   Ks[16 * 128];       // 4096 B
+  // <= 14.1 KB LDS <= 17 KB -> 3x WG occupancy + VGPR <= 85 (vs 169 baseline)!
+  __attribute__((shared)) i16   Ks[16 * 136];       // 4352 B (+8 pad -> 2-way bank conflicts)
   __attribute__((shared)) float w_part[4 * 256];    // 4096 B
-  __attribute__((shared)) float merge_sc[528];      // 2112 B
-  __attribute__((shared)) i32   merge_id[528];      // 2112 B
+  __attribute__((shared)) float merge_sc[544];      // 2176 B
+  __attribute__((shared)) i32   merge_id[544];      // 2176 B
   __attribute__((shared)) u32   s_hist[256];        // 1024 B
   __attribute__((shared)) u32   s_wsum[4];          //   16 B
   __attribute__((shared)) u32   s_wsum2[4];         //   16 B
   __attribute__((shared)) u32   min_key[16];        //   64 B
   __attribute__((shared)) i32   q_pos[16];          //   64 B
   __attribute__((shared)) float dead_score[16];     //   64 B
-  __attribute__((shared)) i32   cand_cnt[16];       //   64 B
   __attribute__((shared)) u32   s_found_bin;
   __attribute__((shared)) u32   s_found_exc;
   __attribute__((shared)) u32   s_cgt;
   __attribute__((shared)) u32   s_ceq;
   __attribute__((shared)) u32   s_any_tail;
+  __attribute__((shared)) i32   s_active_blks;
   __attribute__((shared)) u32   s_tile_mx;
 
   const i32 total_blocks = total_blocks_dev[0];
@@ -1386,22 +1897,34 @@ KERNEL({kname}, 128)(
   const u32 q0   = qt * 16u;
   const u32 nq_t = ({nq}u - q0) < 16u ? ({nq}u - q0) : 16u;
   const u32 tidx = tid(), wave = tidx >> 5, lane = lane_id(), l16 = lane & 15u, half = lane >> 4;
-  const i32 b_start = (i32)(st * {stripe_blocks}u);
-  const i32 b_end_raw = b_start + {stripe_blocks};
-  const i32 b_end = b_end_raw < total_blocks ? b_end_raw : total_blocks;
 
   s_hist[tidx] = 0u;
   s_hist[tidx + 128u] = 0u;
-  if (tidx == 0u) s_any_tail = 0u;
   if (tidx < 16u) {{
     const i32 pq = (tidx < nq_t) ? query_positions[q0 + tidx] : -1;
     q_pos[tidx] = pq;
     min_key[tidx] = 0u;
-    cand_cnt[tidx] = 0;
     dead_score[tidx] = 0.0f;
-    if (pq >= 0 && (((pq + 1) & 3) != 0) && (pq >> 2) >= b_start && (pq >> 2) < b_end) s_any_tail = 1u;
   }}
   BAR();
+  if (tidx == 0u) {{
+    i32 max_tb = -1;
+    #pragma unroll
+    for (u32 q = 0u; q < 16u; ++q) {{
+      const i32 pq = q_pos[q];
+      if (pq >= 0 && (pq >> 2) > max_tb) max_tb = (pq >> 2);
+    }}
+    const i32 act = (max_tb + 1 < total_blocks) ? (max_tb + 1) : total_blocks;
+    s_active_blks = (act > 0) ? act : 0;
+  }}
+  BAR();
+
+  const i32 active_blocks = s_active_blks;
+  const i32 total_t16 = (active_blocks + 15) >> 4;
+  const i32 t16_per_st = (total_t16 + {n_stripes} - 1) / {n_stripes};
+  const i32 b_start = (i32)st * t16_per_st * 16;
+  const i32 b_end_raw = b_start + t16_per_st * 16;
+  const i32 b_end = (b_end_raw < active_blocks) ? b_end_raw : active_blocks;
 
   if (b_start >= b_end) {{
     #pragma nounroll
@@ -1414,6 +1937,17 @@ KERNEL({kname}, 128)(
     }}
     return;
   }}
+
+  if (tidx == 0u) {{
+    u32 any_t = 0u;
+    #pragma unroll
+    for (u32 q = 0u; q < 16u; ++q) {{
+      const i32 pq = q_pos[q];
+      if (pq >= 0 && (((pq + 1) & 3) != 0) && (pq >> 2) >= b_start && (pq >> 2) < b_end) any_t = 1u;
+    }}
+    s_any_tail = any_t;
+  }}
+  BAR();
 
   if (s_any_tail != 0u) {{
     const f32x4 dv = ld_f32x4(idx_dead + lane * 4u);
@@ -1436,149 +1970,280 @@ KERNEL({kname}, 128)(
     BAR();
   }}
 
-  bf16x16 aq[8];
-  if (l16 < nq_t) {{
+  // Phase 1: first <= 512 blocks of stripe write straight to cand_scores/cand_blocks (0 per-query BARs!)
+  const i32 p1_end = (b_start + 512 < b_end) ? (b_start + 512) : b_end;
+  {{
     const u16* qp = q_idx_bf16 + ((u64)(q0 + l16) * 4ull + (u64)wave) * 128ull;
-    #pragma unroll
-    for (u32 ks = 0u; ks < 8u; ++ks) __builtin_memcpy(&aq[ks], qp + ks * 16u, 32);
-  }} else {{
-    const bf16x16 z = {{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}};
-    #pragma unroll
-    for (u32 ks = 0u; ks < 8u; ++ks) aq[ks] = z;
+    #pragma nounroll
+    for (i32 b0 = b_start; b0 < p1_end; b0 += 16) {{
+      const u32 nb = (u32)((p1_end - b0) < 16 ? (p1_end - b0) : 16);
+      #pragma nounroll
+      for (u32 k = 0u; k < 2u; ++k) {{
+        const u32 e = tidx + k * 128u;
+        const u32 bi = e >> 4, k8 = (e & 15u) * 8u;
+        u32x4 v = {{0,0,0,0}};
+        if (bi < nb) __builtin_memcpy(&v, idx_pooled_bf16 + (u64)(b0 + (i32)bi) * 128ull + k8, 16);
+        __builtin_memcpy(Ks + bi * 136u + k8, &v, 16);
+      }}
+      BAR();
+      f32x8 acc = {{0,0,0,0,0,0,0,0}};
+      #pragma nounroll
+      for (u32 ks = 0u; ks < 8u; ++ks) {{
+        bf16x16 aq = {{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}}, bk;
+        if (l16 < nq_t) __builtin_memcpy(&aq, qp + ks * 16u, 32);
+        __builtin_memcpy(&bk, Ks + l16 * 136u + ks * 16u, 32);
+        acc = wmma_bf16_f32(aq, bk, acc);
+      }}
+      #pragma unroll
+      for (u32 i = 0u; i < 8u; ++i) {{
+        const u32 qr = 2u * i + half;
+        const float v = acc[i];
+        w_part[wave * 256u + qr * 16u + l16] = (v > 0.0f) ? v : 0.0f;
+      }}
+      BAR();
+      const u32 slot_off = (u32)(b0 - b_start);
+      #pragma unroll
+      for (u32 k = 0u; k < 2u; ++k) {{
+        const u32 e = tidx + k * 128u;
+        const u32 qr = e >> 4, bi = e & 15u;
+        if (qr < nq_t && bi < nb) {{
+          const i32 b = b0 + (i32)bi;
+          const i32 pq = q_pos[qr];
+          const i32 tail_b = (pq >= 0) ? (pq >> 2) : -1;
+          float sc = w_part[e] + w_part[256u + e] + w_part[512u + e] + w_part[768u + e];
+          i32 blk = b;
+          if (b > tail_b) {{ sc = -1e30f; blk = -1; }}
+          else if (b == tail_b && pq >= 0 && (((pq + 1) & 3) != 0)) sc = dead_score[qr];
+          const u64 out_base = ((u64)(q0 + qr) * {n_stripes}ull + (u64)st) * 512ull;
+          cand_scores[out_base + slot_off + bi] = sc;
+          cand_blocks[out_base + slot_off + bi] = blk;
+        }}
+      }}
+    }}
+  }}
+
+  const i32 p1_cnt = p1_end - b_start;
+  if (p1_cnt < 512) {{
+    #pragma nounroll
+    for (u32 qr = 0u; qr < nq_t; ++qr) {{
+      const u64 out_base = ((u64)(q0 + qr) * {n_stripes}ull + (u64)st) * 512ull;
+      for (u32 i = (u32)p1_cnt + tidx; i < 512u; i += 128u) {{
+        cand_scores[out_base + i] = -1e30f;
+        cand_blocks[out_base + i] = -1;
+      }}
+    }}
+    return;
   }}
 
   #pragma nounroll
-  for (i32 b0 = b_start; b0 < b_end; b0 += 16) {{
-    const u32 nb = (u32)((b_end - b0) < 16 ? (b_end - b0) : 16);
-    #pragma unroll
-    for (u32 k = 0u; k < 2u; ++k) {{
-      const u32 e = tidx + k * 128u;
-      const u32 bi = e >> 4, k8 = (e & 15u) * 8u;
-      u32x4 v = {{0,0,0,0}};
-      if (bi < nb) __builtin_memcpy(&v, idx_pooled_bf16 + (u64)(b0 + (i32)bi) * 128ull + k8, 16);
-      __builtin_memcpy(Ks + e * 8u, &v, 16);
-    }}
-    BAR();
-
-    f32x8 acc = {{0,0,0,0,0,0,0,0}};
-    #pragma unroll
-    for (u32 ks = 0u; ks < 8u; ++ks) {{
-      bf16x16 bk;
-      __builtin_memcpy(&bk, Ks + l16 * 128u + ks * 16u, 32);
-      acc = wmma_bf16_f32(aq[ks], bk, acc);
-    }}
-    #pragma unroll
-    for (u32 i = 0u; i < 8u; ++i) {{
-      const u32 qr = 2u * i + half;
-      const float v = acc[i];
-      w_part[wave * 256u + qr * 16u + l16] = (v > 0.0f) ? v : 0.0f;
-    }}
-    BAR();
-
-    float sc_a = -1e30f, sc_b = -1e30f;
-    #pragma unroll
-    for (u32 k = 0u; k < 2u; ++k) {{
-      const u32 e = tidx + k * 128u;
-      const u32 qr = e >> 4, bi = e & 15u;
-      float sc = -1e30f;
-      if (qr < nq_t && bi < nb) {{
-        const i32 b = b0 + (i32)bi;
-        const i32 pq = q_pos[qr];
-        const i32 tail_b = (pq >= 0) ? (pq >> 2) : -1;
-        sc = w_part[e] + w_part[256u + e] + w_part[512u + e] + w_part[768u + e];
-        if (b > tail_b) sc = -1e30f;
-        else if (b == tail_b && pq >= 0 && (((pq + 1) & 3) != 0)) sc = dead_score[qr];
+  for (u32 qr = 0u; qr < nq_t; ++qr) {{
+    const i32 pq = q_pos[qr], tail_b = (pq >= 0) ? (pq >> 2) : -1;
+    if (tail_b < b_start + 512) {{
+      if (tidx == 0u) min_key[qr] = 0xffffffffu;
+    }} else {{
+      const u64 out_base = ((u64)(q0 + qr) * {n_stripes}ull + (u64)st) * 512ull;
+      u32 mk = 0xffffffffu;
+      for (u32 i = tidx; i < 512u; i += 128u) {{
+        const i32 b_i = cand_blocks[out_base + i];
+        const u32 k = (b_i >= 0) ? order_key_f32(cand_scores[out_base + i]) : 0u;
+        if (k < mk) mk = k;
       }}
-      if (k == 0u) sc_a = sc;
-      else         sc_b = sc;
+      for (u32 off = 16u; off > 0u; off >>= 1u) {{
+        const u32 o = shfl_xor_u32(mk, off);
+        if (o < mk) mk = o;
+      }}
+      if (lane == 0u) s_wsum[wave] = mk;
+      BAR();
+      if (tidx == 0u) {{
+        const u32 m0 = s_wsum[0] < s_wsum[1] ? s_wsum[0] : s_wsum[1];
+        const u32 m1 = s_wsum[2] < s_wsum[3] ? s_wsum[2] : s_wsum[3];
+        min_key[qr] = (m0 < m1) ? m0 : m1;
+      }}
+      BAR();
     }}
-    BAR();
-    w_part[tidx]        = sc_a;
-    w_part[tidx + 128u] = sc_b;
+  }}
+  if (p1_end >= b_end) return;
+
+  // Phase 2: batch 32 blocks per radix merge round
+  float* tmp_sc = (float*)merge_id;
+  #pragma nounroll
+  for (i32 b0 = p1_end; b0 < b_end; b0 += 32) {{
+    const u32 n32 = (u32)((b_end - b0) < 32 ? (b_end - b0) : 32);
+    {{
+      const u16* qp = q_idx_bf16 + ((u64)(q0 + l16) * 4ull + (u64)wave) * 128ull;
+      #pragma nounroll
+      for (u32 sub = 0u; sub < 2u; ++sub) {{
+        const i32 sb0 = b0 + (i32)(sub * 16u);
+        if (sb0 >= b_end) break;
+        const u32 nb = (u32)((b_end - sb0) < 16 ? (b_end - sb0) : 16);
+        #pragma nounroll
+        for (u32 k = 0u; k < 2u; ++k) {{
+          const u32 e = tidx + k * 128u;
+          const u32 bi = e >> 4, k8 = (e & 15u) * 8u;
+          u32x4 v = {{0,0,0,0}};
+          if (bi < nb) __builtin_memcpy(&v, idx_pooled_bf16 + (u64)(sb0 + (i32)bi) * 128ull + k8, 16);
+          __builtin_memcpy(Ks + bi * 136u + k8, &v, 16);
+        }}
+        BAR();
+        f32x8 acc = {{0,0,0,0,0,0,0,0}};
+        #pragma nounroll
+        for (u32 ks = 0u; ks < 8u; ++ks) {{
+          bf16x16 aq = {{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}}, bk;
+          if (l16 < nq_t) __builtin_memcpy(&aq, qp + ks * 16u, 32);
+          __builtin_memcpy(&bk, Ks + l16 * 136u + ks * 16u, 32);
+          acc = wmma_bf16_f32(aq, bk, acc);
+        }}
+        #pragma unroll
+        for (u32 i = 0u; i < 8u; ++i) {{
+          const u32 qr = 2u * i + half;
+          const float v = acc[i];
+          w_part[wave * 256u + qr * 16u + l16] = (v > 0.0f) ? v : 0.0f;
+        }}
+        BAR();
+        #pragma unroll
+        for (u32 k = 0u; k < 2u; ++k) {{
+          const u32 e = tidx + k * 128u;
+          const u32 qr = e >> 4, bi = e & 15u;
+          if (qr < nq_t) {{
+            float sc = -1e30f;
+            if (bi < nb) {{
+              const i32 b = sb0 + (i32)bi;
+              const i32 pq = q_pos[qr];
+              const i32 tail_b = (pq >= 0) ? (pq >> 2) : -1;
+              sc = w_part[e] + w_part[256u + e] + w_part[512u + e] + w_part[768u + e];
+              if (b > tail_b) sc = -1e30f;
+              else if (b == tail_b && pq >= 0 && (((pq + 1) & 3) != 0)) sc = dead_score[qr];
+            }}
+            tmp_sc[qr * 32u + sub * 16u + bi] = sc;
+          }}
+        }}
+        BAR();
+      }}
+    }}
+    float* ks_f = (float*)Ks;
+    for (u32 i = tidx; i < 512u; i += 128u) ks_f[i] = tmp_sc[i];
     BAR();
 
     #pragma nounroll
     for (u32 qr = 0u; qr < nq_t; ++qr) {{
+      if (min_key[qr] == 0xffffffffu) continue;
+      if (tidx < 32u) {{
+        const float sc = (tidx < n32) ? ks_f[qr * 32u + tidx] : -1e30f;
+        u32 mx = (sc > -1e29f) ? order_key_f32(sc) : 0u;
+        #pragma unroll
+        for (u32 off = 16u; off > 0u; off >>= 1u) {{
+          const u32 o = shfl_xor_u32(mx, off);
+          if (o > mx) mx = o;
+        }}
+        if (tidx == 0u) s_tile_mx = mx;
+      }}
+      BAR();
+      if (s_tile_mx <= min_key[qr]) continue;
+
       const u64 out_base = ((u64)(q0 + qr) * {n_stripes}ull + (u64)st) * 512ull;
-      const i32 cur_n = cand_cnt[qr];
-      if (cur_n < 512) {{
-        const u32 take = (u32)((512 - cur_n) < (i32)nb ? (512 - cur_n) : (i32)nb);
-        if (tidx < take) {{
-          const float sc = w_part[qr * 16u + tidx];
-          const i32 blk = (sc > -1e29f) ? (b0 + (i32)tidx) : -1;
-          cand_scores[out_base + (u64)(cur_n + (i32)tidx)] = (blk >= 0) ? sc : -1e30f;
-          cand_blocks[out_base + (u64)(cur_n + (i32)tidx)] = blk;
+      const u32 m_tot = 512u + n32;
+      for (u32 i = tidx; i < 512u; i += 128u) {{
+        merge_sc[i] = cand_scores[out_base + i];
+        merge_id[i] = cand_blocks[out_base + i];
+      }}
+      if (tidx < n32) {{
+        const float sc = ks_f[qr * 32u + tidx];
+        const i32 blk = (sc > -1e29f) ? (b0 + (i32)tidx) : -1;
+        merge_sc[512u + tidx] = (blk >= 0) ? sc : -1e30f;
+        merge_id[512u + tidx] = blk;
+      }}
+      BAR();
+
+      u32 thr = 0u, mask = 0u, need = 512u;
+      #pragma nounroll
+      for (u32 pass = 0u; pass < 4u; ++pass) {{
+        const u32 shift = 24u - pass * 8u;
+        for (u32 base = 0u; base < m_tot; base += 128u) {{
+          const u32 i = base + tidx;
+          const bool in_r = (i < m_tot);
+          const u32 k = (in_r && merge_id[i] >= 0) ? order_key_f32(merge_sc[i]) : 0u;
+          const bool p = in_r && ((k & mask) == thr);
+          idx_hist_add_w32(s_hist, p, p ? ((k >> shift) & 0xffu) : 0u, lane);
         }}
         BAR();
-        const i32 new_n = cur_n + (i32)take;
-        if (tidx == 0u) cand_cnt[qr] = new_n;
-        BAR();
-        if (new_n == 512) {{
-          u32 mk = 0xffffffffu;
-          for (u32 i = tidx; i < 512u; i += 128u) {{
-            const i32 b_i = cand_blocks[out_base + i];
-            const u32 k = (b_i >= 0) ? order_key_f32(cand_scores[out_base + i]) : 0u;
-            if (k < mk) mk = k;
-          }}
-          for (u32 off = 16u; off > 0u; off >>= 1u) {{
-            const u32 o = shfl_xor_u32(mk, off);
-            if (o < mk) mk = o;
-          }}
-          if (lane == 0u) s_wsum[wave] = mk;
+        #pragma nounroll
+        for (u32 sub = 0u; sub < 2u; ++sub) {{
+          const u32 tid2 = sub * 128u + tidx;
+          const u32 bin_id = 255u - tid2;
+          const u32 c = s_hist[bin_id];
+          s_hist[bin_id] = 0u;
+          const u32 wp = wave_inc_scan_u32(c, lane);
+          if (lane == 31u) s_wsum[wave] = wp;
           BAR();
-          if (tidx == 0u) {{
-            const u32 m0 = s_wsum[0] < s_wsum[1] ? s_wsum[0] : s_wsum[1];
-            const u32 m1 = s_wsum[2] < s_wsum[3] ? s_wsum[2] : s_wsum[3];
-            min_key[qr] = (m0 < m1) ? m0 : m1;
+          u32 prev = 0u;
+          #pragma unroll
+          for (u32 w = 0u; w < 4u; ++w) {{ if (w < wave) prev += s_wsum[w]; }}
+          const u32 inc = prev + wp, exc = inc - c;
+          if (sub == 0u) {{
+            if (tidx < 4u) s_wsum2[tidx] = s_wsum[tidx];
+            if (exc < need && inc >= need) {{ s_found_bin = bin_id; s_found_exc = exc; }}
+          }} else {{
+            const u32 b0_tot = s_wsum2[0] + s_wsum2[1] + s_wsum2[2] + s_wsum2[3];
+            if ((b0_tot + exc) < need && (b0_tot + inc) >= need) {{ s_found_bin = bin_id; s_found_exc = b0_tot + exc; }}
           }}
           BAR();
+        }}
+        thr  |= (s_found_bin << shift);
+        mask |= (0xffu << shift);
+        need -= s_found_exc;
+      }}
+
+      u32 gt = 0u, eq = 0u;
+      for (u32 base = 0u; base < m_tot; base += 128u) {{
+        const u32 i = base + tidx;
+        if (i < m_tot) {{
+          const u32 k = (merge_id[i] >= 0) ? order_key_f32(merge_sc[i]) : 0u;
+          if (k > thr) ++gt;
+          else if (k == thr) ++eq;
+        }}
+      }}
+      const u32 wgt = wave_inc_scan_u32(gt, lane);
+      const u32 weq = wave_inc_scan_u32(eq, lane);
+      if (lane == 31u) {{ s_wsum[wave] = wgt; s_wsum2[wave] = weq; }}
+      BAR();
+      u32 p_gt = 0u, p_eq = 0u, tot_gt = 0u, tot_eq = 0u;
+      #pragma unroll
+      for (u32 w = 0u; w < 4u; ++w) {{
+        if (w < wave) {{ p_gt += s_wsum[w]; p_eq += s_wsum2[w]; }}
+        tot_gt += s_wsum[w]; tot_eq += s_wsum2[w];
+      }}
+      if (tidx == 0u) {{ s_cgt = tot_gt; s_ceq = tot_eq; min_key[qr] = thr; }}
+      BAR();
+
+      if (s_cgt + s_ceq <= 512u) {{
+        u32 pos = (p_gt + wgt - gt) + (p_eq + weq - eq);
+        for (u32 base = 0u; base < m_tot; base += 128u) {{
+          const u32 i = base + tidx;
+          if (i < m_tot) {{
+            const u32 k = (merge_id[i] >= 0) ? order_key_f32(merge_sc[i]) : 0u;
+            if (k >= thr) {{
+              cand_scores[out_base + (u64)pos] = merge_sc[i];
+              cand_blocks[out_base + (u64)pos] = merge_id[i];
+              ++pos;
+            }}
+          }}
         }}
       }} else {{
-        if (tidx < 32u) {{
-          u32 mx = 0u;
-          if (tidx < nb) {{
-            const float sc = w_part[qr * 16u + tidx];
-            mx = (sc > -1e29f) ? order_key_f32(sc) : 0u;
-          }}
-          #pragma unroll
-          for (u32 off = 8u; off > 0u; off >>= 1u) {{
-            const u32 o = shfl_xor_u32(mx, off);
-            if (o > mx) mx = o;
-          }}
-          if (tidx == 0u) s_tile_mx = mx;
-        }}
-        BAR();
-        const u32 tile_mx = s_tile_mx;
-        if (tile_mx <= min_key[qr]) continue;
-
-        const u32 m_tot = 512u + nb;
-        for (u32 i = tidx; i < 512u; i += 128u) {{
-          merge_sc[i] = cand_scores[out_base + i];
-          merge_id[i] = cand_blocks[out_base + i];
-        }}
-        if (tidx < nb) {{
-          const float sc = w_part[qr * 16u + tidx];
-          const i32 blk = (sc > -1e29f) ? (b0 + (i32)tidx) : -1;
-          merge_sc[512u + tidx] = (blk >= 0) ? sc : -1e30f;
-          merge_id[512u + tidx] = blk;
-        }}
-        BAR();
-
-        u32 thr = 0u, mask = 0u, need = 512u;
+        u32 b_thr = 0u, b_mask = 0u, b_need = 512u - s_cgt;
         #pragma nounroll
-        for (u32 pass = 0u; pass < 4u; ++pass) {{
-          const u32 shift = 24u - pass * 8u;
-          for (u32 i = tidx; i < m_tot; i += 128u) {{
-            const u32 k = (merge_id[i] >= 0) ? order_key_f32(merge_sc[i]) : 0u;
-            if ((k & mask) == thr) {{
-              __atomic_fetch_add(&s_hist[(k >> shift) & 0xffu], 1u, __ATOMIC_RELAXED);
-            }}
+        for (u32 pass = 0u; pass < 3u; ++pass) {{
+          const u32 shift = 16u - pass * 8u;
+          for (u32 base = 0u; base < m_tot; base += 128u) {{
+            const u32 i = base + tidx;
+            const bool in_r = (i < m_tot);
+            const i32 blk = in_r ? merge_id[i] : -1;
+            const bool p = (blk >= 0 && order_key_f32(merge_sc[i]) == thr && (((u32)blk & b_mask) == b_thr));
+            idx_hist_add_w32(s_hist, p, p ? (((u32)blk >> shift) & 0xffu) : 0u, lane);
           }}
           BAR();
           #pragma nounroll
           for (u32 sub = 0u; sub < 2u; ++sub) {{
-            const u32 tid2 = sub * 128u + tidx;
-            const u32 bin_id = 255u - tid2;
+            const u32 bin_id = sub * 128u + tidx;
             const u32 c = s_hist[bin_id];
             s_hist[bin_id] = 0u;
             const u32 wp = wave_inc_scan_u32(c, lane);
@@ -1590,101 +2255,39 @@ KERNEL({kname}, 128)(
             const u32 inc = prev + wp, exc = inc - c;
             if (sub == 0u) {{
               if (tidx < 4u) s_wsum2[tidx] = s_wsum[tidx];
-              if (exc < need && inc >= need) {{ s_found_bin = bin_id; s_found_exc = exc; }}
+              if (exc < b_need && inc >= b_need) {{ s_found_bin = bin_id; s_found_exc = exc; }}
             }} else {{
               const u32 b0_tot = s_wsum2[0] + s_wsum2[1] + s_wsum2[2] + s_wsum2[3];
-              if ((b0_tot + exc) < need && (b0_tot + inc) >= need) {{ s_found_bin = bin_id; s_found_exc = b0_tot + exc; }}
+              if ((b0_tot + exc) < b_need && (b0_tot + inc) >= b_need) {{ s_found_bin = bin_id; s_found_exc = b0_tot + exc; }}
             }}
             BAR();
           }}
-          thr  |= (s_found_bin << shift);
-          mask |= (0xffu << shift);
-          need -= s_found_exc;
+          b_thr  |= (s_found_bin << shift);
+          b_mask |= (0xffu << shift);
+          b_need -= s_found_exc;
         }}
-
-        u32 gt = 0u, eq = 0u;
-        for (u32 i = tidx; i < m_tot; i += 128u) {{
-          const u32 k = (merge_id[i] >= 0) ? order_key_f32(merge_sc[i]) : 0u;
-          if (k > thr) ++gt;
-          else if (k == thr) ++eq;
-        }}
-        const u32 wgt = wave_inc_scan_u32(gt, lane);
-        const u32 weq = wave_inc_scan_u32(eq, lane);
-        if (lane == 31u) {{ s_wsum[wave] = wgt; s_wsum2[wave] = weq; }}
-        BAR();
-        u32 p_gt = 0u, p_eq = 0u, tot_gt = 0u, tot_eq = 0u;
-        #pragma unroll
-        for (u32 w = 0u; w < 4u; ++w) {{
-          if (w < wave) {{ p_gt += s_wsum[w]; p_eq += s_wsum2[w]; }}
-          tot_gt += s_wsum[w]; tot_eq += s_wsum2[w];
-        }}
-        if (tidx == 0u) {{ s_cgt = tot_gt; s_ceq = tot_eq; min_key[qr] = thr; }}
-        BAR();
-
-        if (s_cgt + s_ceq <= 512u) {{
-          u32 pos = (p_gt + wgt - gt) + (p_eq + weq - eq);
-          for (u32 i = tidx; i < m_tot; i += 128u) {{
-            const u32 k = (merge_id[i] >= 0) ? order_key_f32(merge_sc[i]) : 0u;
-            if (k >= thr) {{
-              cand_scores[out_base + (u64)pos] = merge_sc[i];
-              cand_blocks[out_base + (u64)pos] = merge_id[i];
-              ++pos;
-            }}
-          }}
-        }} else {{
-          u32 b_thr = 0u, b_mask = 0u, b_need = 512u - s_cgt;
-          #pragma nounroll
-          for (u32 pass = 0u; pass < 3u; ++pass) {{
-            const u32 shift = 16u - pass * 8u;
-            for (u32 i = tidx; i < m_tot; i += 128u) {{
-              const i32 blk = merge_id[i];
-              if (blk >= 0 && order_key_f32(merge_sc[i]) == thr && (((u32)blk & b_mask) == b_thr)) {{
-                __atomic_fetch_add(&s_hist[((u32)blk >> shift) & 0xffu], 1u, __ATOMIC_RELAXED);
-              }}
-            }}
-            BAR();
-            #pragma nounroll
-            for (u32 sub = 0u; sub < 2u; ++sub) {{
-              const u32 bin_id = sub * 128u + tidx;
-              const u32 c = s_hist[bin_id];
-              s_hist[bin_id] = 0u;
-              const u32 wp = wave_inc_scan_u32(c, lane);
-              if (lane == 31u) s_wsum[wave] = wp;
-              BAR();
-              u32 prev = 0u;
-              #pragma unroll
-              for (u32 w = 0u; w < 4u; ++w) {{ if (w < wave) prev += s_wsum[w]; }}
-              const u32 inc = prev + wp, exc = inc - c;
-              if (sub == 0u) {{
-                if (tidx < 4u) s_wsum2[tidx] = s_wsum[tidx];
-                if (exc < b_need && inc >= b_need) {{ s_found_bin = bin_id; s_found_exc = exc; }}
-              }} else {{
-                const u32 b0_tot = s_wsum2[0] + s_wsum2[1] + s_wsum2[2] + s_wsum2[3];
-                if ((b0_tot + exc) < b_need && (b0_tot + inc) >= b_need) {{ s_found_bin = bin_id; s_found_exc = b0_tot + exc; }}
-              }}
-              BAR();
-            }}
-            b_thr  |= (s_found_bin << shift);
-            b_mask |= (0xffu << shift);
-            b_need -= s_found_exc;
-          }}
-          const u32 thr_blk = b_thr;
-          u32 keep = 0u;
-          for (u32 i = tidx; i < m_tot; i += 128u) {{
+        const u32 thr_blk = b_thr;
+        u32 keep = 0u;
+        for (u32 base = 0u; base < m_tot; base += 128u) {{
+          const u32 i = base + tidx;
+          if (i < m_tot) {{
             const i32 blk = merge_id[i];
             if (blk >= 0) {{
               const u32 k = order_key_f32(merge_sc[i]);
               if (k > thr || (k == thr && (u32)blk <= thr_blk)) ++keep;
             }}
           }}
-          const u32 wk = wave_inc_scan_u32(keep, lane);
-          if (lane == 31u) s_wsum[wave] = wk;
-          BAR();
-          u32 pk = 0u;
-          #pragma unroll
-          for (u32 w = 0u; w < 4u; ++w) {{ if (w < wave) pk += s_wsum[w]; }}
-          u32 pos = pk + wk - keep;
-          for (u32 i = tidx; i < m_tot; i += 128u) {{
+        }}
+        const u32 wk = wave_inc_scan_u32(keep, lane);
+        if (lane == 31u) s_wsum[wave] = wk;
+        BAR();
+        u32 pk = 0u;
+        #pragma unroll
+        for (u32 w = 0u; w < 4u; ++w) {{ if (w < wave) pk += s_wsum[w]; }}
+        u32 pos = pk + wk - keep;
+        for (u32 base = 0u; base < m_tot; base += 128u) {{
+          const u32 i = base + tidx;
+          if (i < m_tot) {{
             const i32 blk = merge_id[i];
             if (blk >= 0) {{
               const u32 k = order_key_f32(merge_sc[i]);
@@ -1696,20 +2299,8 @@ KERNEL({kname}, 128)(
             }}
           }}
         }}
-        BAR();
       }}
-    }}
-  }}
-
-  #pragma nounroll
-  for (u32 qr = 0u; qr < nq_t; ++qr) {{
-    const i32 cur_n = cand_cnt[qr];
-    if (cur_n < 512) {{
-      const u64 out_base = ((u64)(q0 + qr) * {n_stripes}ull + (u64)st) * 512ull;
-      for (u32 i = (u32)cur_n + tidx; i < 512u; i += 128u) {{
-        cand_scores[out_base + i] = -1e30f;
-        cand_blocks[out_base + i] = -1;
-      }}
+      BAR();
     }}
   }}
 }}
@@ -1724,7 +2315,13 @@ def qsa_indexer_bf16_wmma_topk_pass2_src(
   assert nq >= 1 and n_stripes >= 1
   n_cand = n_stripes * 512
   kname = kernel_name or f"qsa_indexer_bf16_wmma_topk_pass2_nq{nq}_s{n_stripes}"
-  return _QSA_HEADER + rf"""
+  body = _indexer_pass2_body_c(
+    is_cand=True,
+    n_total_expr=f"{n_cand}u",
+    n_bound_expr="total_blocks",
+    vec4_aligned=False,
+  )
+  return _QSA_IDX_HEADER + rf"""
 KERNEL({kname}, 256)(
     i32* __restrict__ selected_ids,
     i32* __restrict__ selected_blocks,
@@ -1733,12 +2330,15 @@ KERNEL({kname}, 256)(
     const i32* __restrict__ cand_blocks,
     const i32* __restrict__ query_positions,
     const i32* __restrict__ total_blocks_dev) {{
-  __attribute__((shared)) u32 s_hist[256];
+  __attribute__((shared)) u32 s_hist[1024];
+  __attribute__((shared)) u32 bnd_key[1024];
+  __attribute__((shared)) i32 bnd_id[1024];
+  __attribute__((shared)) i32 win_blk[512];
   __attribute__((shared)) u32 s_wsum[8];
   __attribute__((shared)) u32 s_wsum2[8];
-  __attribute__((shared)) i32 win_blk[512];
   __attribute__((shared)) u32 s_found_bin;
   __attribute__((shared)) u32 s_found_exc;
+  __attribute__((shared)) u32 s_found_cnt;
   __attribute__((shared)) u32 s_cgt;
   __attribute__((shared)) u32 s_ceq;
 
@@ -1777,125 +2377,7 @@ KERNEL({kname}, 256)(
     return;
   }}
 
-  s_hist[t] = 0u;
-  win_blk[t]        = 0x7fffffff;
-  win_blk[t + 256u] = 0x7fffffff;
-  BAR();
-
-  u32 thr = 0u, mask = 0u, need = (u32)width;
-  #pragma nounroll
-  for (u32 pass = 0u; pass < 4u; ++pass) {{
-    const u32 shift = 24u - pass * 8u;
-    #pragma nounroll
-    for (u32 i = t; i < {n_cand}u; i += 256u) {{
-      if (cand_blocks[in_base + i] >= 0) {{
-        const u32 k = order_key_f32(cand_scores[in_base + i]);
-        if ((k & mask) == thr) {{
-          __atomic_fetch_add(&s_hist[(k >> shift) & 0xffu], 1u, __ATOMIC_RELAXED);
-        }}
-      }}
-    }}
-    BAR();
-    const u32 bin_id = 255u - t;
-    const u32 c = s_hist[bin_id];
-    s_hist[bin_id] = 0u;
-    const u32 wp = wave_inc_scan_u32(c, lane);
-    if (lane == 31u) s_wsum[wave] = wp;
-    BAR();
-    u32 prev = 0u;
-    #pragma unroll
-    for (u32 w = 0u; w < 8u; ++w) {{ if (w < wave) prev += s_wsum[w]; }}
-    const u32 inc = prev + wp, exc = inc - c;
-    if (exc < need && inc >= need) {{ s_found_bin = bin_id; s_found_exc = exc; }}
-    BAR();
-    thr  |= (s_found_bin << shift);
-    mask |= (0xffu << shift);
-    need -= s_found_exc;
-  }}
-
-  u32 gt = 0u, eq = 0u;
-  #pragma nounroll
-  for (u32 i = t; i < {n_cand}u; i += 256u) {{
-    if (cand_blocks[in_base + i] >= 0) {{
-      const u32 k = order_key_f32(cand_scores[in_base + i]);
-      if (k > thr) ++gt;
-      else if (k == thr) ++eq;
-    }}
-  }}
-  const u32 wgt = wave_inc_scan_u32(gt, lane);
-  const u32 weq = wave_inc_scan_u32(eq, lane);
-  if (lane == 31u) {{ s_wsum[wave] = wgt; s_wsum2[wave] = weq; }}
-  BAR();
-  u32 p_gt = 0u, p_eq = 0u, tot_gt = 0u, tot_eq = 0u;
-  #pragma unroll
-  for (u32 w = 0u; w < 8u; ++w) {{
-    if (w < wave) {{ p_gt += s_wsum[w]; p_eq += s_wsum2[w]; }}
-    tot_gt += s_wsum[w]; tot_eq += s_wsum2[w];
-  }}
-  if (t == 0u) {{ s_cgt = tot_gt; s_ceq = tot_eq; }}
-  BAR();
-
-  if (s_cgt + s_ceq <= (u32)width) {{
-    u32 pos = (p_gt + wgt - gt) + (p_eq + weq - eq);
-    #pragma nounroll
-    for (u32 i = t; i < {n_cand}u; i += 256u) {{
-      const i32 blk = cand_blocks[in_base + i];
-      if (blk >= 0 && order_key_f32(cand_scores[in_base + i]) >= thr) win_blk[pos++] = blk;
-    }}
-  }} else {{
-    u32 b_thr = 0u, b_mask = 0u, b_need = (u32)width - s_cgt;
-    #pragma nounroll
-    for (u32 pass = 0u; pass < 3u; ++pass) {{
-      const u32 shift = 16u - pass * 8u;
-      for (u32 i = t; i < {n_cand}u; i += 256u) {{
-        const i32 blk = cand_blocks[in_base + i];
-        if (blk >= 0 && order_key_f32(cand_scores[in_base + i]) == thr && (((u32)blk & b_mask) == b_thr)) {{
-          __atomic_fetch_add(&s_hist[((u32)blk >> shift) & 0xffu], 1u, __ATOMIC_RELAXED);
-        }}
-      }}
-      BAR();
-      const u32 bin_id = t;
-      const u32 c = s_hist[bin_id];
-      s_hist[bin_id] = 0u;
-      const u32 wp = wave_inc_scan_u32(c, lane);
-      if (lane == 31u) s_wsum[wave] = wp;
-      BAR();
-      u32 prev = 0u;
-      #pragma unroll
-      for (u32 w = 0u; w < 8u; ++w) {{ if (w < wave) prev += s_wsum[w]; }}
-      const u32 inc = prev + wp, exc = inc - c;
-      if (exc < b_need && inc >= b_need) {{ s_found_bin = bin_id; s_found_exc = exc; }}
-      BAR();
-      b_thr  |= (s_found_bin << shift);
-      b_mask |= (0xffu << shift);
-      b_need -= s_found_exc;
-    }}
-    const u32 thr_blk = b_thr;
-    u32 keep = 0u;
-    for (u32 i = t; i < {n_cand}u; i += 256u) {{
-      const i32 blk = cand_blocks[in_base + i];
-      if (blk >= 0) {{
-        const u32 k = order_key_f32(cand_scores[in_base + i]);
-        if (k > thr || (k == thr && (u32)blk <= thr_blk)) ++keep;
-      }}
-    }}
-    const u32 wk = wave_inc_scan_u32(keep, lane);
-    if (lane == 31u) s_wsum[wave] = wk;
-    BAR();
-    u32 pk = 0u;
-    #pragma unroll
-    for (u32 w = 0u; w < 8u; ++w) {{ if (w < wave) pk += s_wsum[w]; }}
-    u32 pos = pk + wk - keep;
-    for (u32 i = t; i < {n_cand}u; i += 256u) {{
-      const i32 blk = cand_blocks[in_base + i];
-      if (blk >= 0) {{
-        const u32 k = order_key_f32(cand_scores[in_base + i]);
-        if (k > thr || (k == thr && (u32)blk <= thr_blk)) win_blk[pos++] = blk;
-      }}
-    }}
-  }}
-  BAR();
-  {_swizzle_bitonic_512_c("width")}
+{body}
 }}
 """
 
@@ -1926,17 +2408,18 @@ KERNEL({kname}, 128)(
     const i32* __restrict__ seq_ids,
     const i32* __restrict__ selected_ids,
     const i32* __restrict__ selected_counts) {{
-  __attribute__((shared)) f16   Qs[16 * 256];       //  8192 B
-  __attribute__((shared)) u8    main_lds[16384];    // 16384 B (K[32][256] / s_part / V[2][256][16] / out_s)
-  __attribute__((shared)) f16   Ps0[16 * 16];       //   512 B
-  __attribute__((shared)) f16   Ps1[16 * 16];       //   512 B
-  __attribute__((shared)) float m_s[16];            //    64 B
-  __attribute__((shared)) float l_s[16];            //    64 B
-  __attribute__((shared)) float corr_s[16];         //    64 B
+  // <= 18.1 KB LDS (Occ=7 waves/EU vs 5 baseline), +8 KVs_k pad, coalesced u32x2 K loads, paired u32 V stores
+  __attribute__((shared)) u8    main_lds[16896];    // 16896 B (Qs_tmp / K[32][264] / s_part / V[2][256][16] / out_s)
+  __attribute__((shared)) f16   Ps0[12 * 16];       //   384 B
+  __attribute__((shared)) f16   Ps1[12 * 16];       //   384 B
+  __attribute__((shared)) float m_s[12];            //    48 B
+  __attribute__((shared)) float l_s[12];            //    48 B
+  __attribute__((shared)) float corr_s[12];         //    48 B
   __attribute__((shared)) i32   tile_cells[32];     //   128 B
   __attribute__((shared)) i32   tile_pages[32];     //   128 B
 
-  f16*   KVs_k  = (f16*)(main_lds);                 // [32][256] = 16384 B
+  f16*   Qs_tmp = (f16*)(main_lds);                 // [12][256] = 6144 B (temp at init)
+  f16*   KVs_k  = (f16*)(main_lds);                 // [32][264] = 16896 B
   f16*   KVs_v  = (f16*)(main_lds);                 // 2 * [256][16] = 16384 B
   float* s_part = (float*)(main_lds);               // [12][32][4] = 6144 B
   float* out_s  = (float*)(main_lds);               // [12][256] = 12288 B
@@ -1953,16 +2436,30 @@ KERNEL({kname}, 128)(
   const i32* pt_q  = page_table + (u64)seq_id * {max_pages}ull;
 
   #pragma nounroll
-  for (u32 e = tidx; e < 16u * 256u; e += 128u) {{
+  for (u32 e = tidx; e < 12u * 256u; e += 128u) {{
     const u32 hr = e >> 8, dd = e & 255u;
-    if (hr < 12u) {{
-      const u64 qoff = ((u64)qi * {n_head}ull + (u64)(kvh * 12u + hr)) * 256ull + dd;
-      Qs[e] = f32_to_f16_clamped(q_in[qoff]);
-    }} else {{
-      Qs[e] = (f16)0.0f;
-    }}
+    const u64 qoff = ((u64)qi * {n_head}ull + (u64)(kvh * 12u + hr)) * 256ull + dd;
+    Qs_tmp[e] = f32_to_f16_clamped(q_in[qoff]);
   }}
-  if (tidx < 16u) {{ m_s[tidx] = -1e30f; l_s[tidx] = 0.0f; }}
+  if (tidx < 12u) {{ m_s[tidx] = -1e30f; l_s[tidx] = 0.0f; }}
+  BAR();
+
+  f16x16 aq0, aq1, aq2, aq3;
+  if (l16 < 12u) {{
+    const f16* qp = Qs_tmp + l16 * 256u + wave * 64u;
+    __builtin_memcpy(&aq0, qp + 0u,  32);
+    __builtin_memcpy(&aq1, qp + 16u, 32);
+    __builtin_memcpy(&aq2, qp + 32u, 32);
+    __builtin_memcpy(&aq3, qp + 48u, 32);
+  }} else {{
+    const f16x16 z = {{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}};
+    aq0 = z; aq1 = z; aq2 = z; aq3 = z;
+  }}
+  i32 next_c = -1, next_pg = -1;
+  if (tidx < 32u && (i32)tidx < n_sel) {{
+    next_c = sel_q[tidx];
+    next_pg = (next_c >= 0) ? pt_q[next_c >> 6] : -1;
+  }}
   BAR();
 
   f32x8 O0 = {{0,0,0,0,0,0,0,0}}, O1 = {{0,0,0,0,0,0,0,0}}, O2 = {{0,0,0,0,0,0,0,0}}, O3 = {{0,0,0,0,0,0,0,0}};
@@ -1970,50 +2467,48 @@ KERNEL({kname}, 128)(
   #pragma nounroll
   for (i32 tile = 0; tile < n_tiles; ++tile) {{
     if (tidx < 32u) {{
-      const i32 pos_i = tile * 32 + (i32)tidx;
-      const i32 c = (pos_i < n_sel) ? sel_q[pos_i] : -1;
-      tile_cells[tidx] = c;
-      tile_pages[tidx] = (c >= 0) ? pt_q[c >> 6] : -1;
+      tile_cells[tidx] = next_c;
+      tile_pages[tidx] = next_pg;
+      const i32 pos_n = (tile + 1) * 32 + (i32)tidx;
+      const i32 nc = (pos_n < n_sel) ? sel_q[pos_n] : -1;
+      next_c = nc;
+      next_pg = (nc >= 0) ? pt_q[nc >> 6] : -1;
     }}
     BAR();
 
-    #pragma unroll 4
+    #pragma nounroll
     for (u32 ci = wave; ci < 32u; ci += 4u) {{
       const i32 cell = tile_cells[ci], pg = tile_pages[ci];
-      u32x2 out0 = {{0,0}}, out1 = {{0,0}};
+      u32x4 out_k = {{0,0,0,0}};
       if (cell >= 0 && pg >= 0) {{
         const u32 sl = (u32)(cell & 63);
         const u64 pg_base = ((u64)pg * {n_head_kv}ull + (u64)kvh) * {K8V4_PAGE_BYTES}ull;
-        const u32* kq_p = (const u32*)(kv_pool + pg_base + {K8V4_OFF_KQ}u + (u64)sl * 256ull);
+        const u32x2 kq_v = ld_u32x2(kv_pool + pg_base + {K8V4_OFF_KQ}u + (u64)sl * 256ull + lane * 8u);
         const u32* ks_p = (const u32*)(kv_pool + pg_base + {K8V4_OFF_KS}u + (u64)sl * 8ull);
-        const u32 k0 = kq_p[lane], k1 = kq_p[32u + lane];
         const u32 ks_w = (lane < 2u) ? ks_p[lane] : 0u;
         const u32 ks0 = read_lane_u32(ks_w, 0u);
         const u32 ks1 = read_lane_u32(ks_w, 1u);
-        const float sc0 = f16_to_f32(((lane >> 4) == 0u) ? ks0 : (ks0 >> 16));
-        const float sc1 = f16_to_f32(((lane >> 4) == 0u) ? ks1 : (ks1 >> 16));
-        const f16x2 p0a = {{f32_to_f16_clamped((float)(i32)(i8)(k0 & 0xffu) * sc0), f32_to_f16_clamped((float)(i32)(i8)((k0 >> 8) & 0xffu) * sc0)}};
-        const f16x2 p0b = {{f32_to_f16_clamped((float)(i32)(i8)((k0 >> 16) & 0xffu) * sc0), f32_to_f16_clamped((float)(i32)(i8)((k0 >> 24) & 0xffu) * sc0)}};
-        const f16x2 p1a = {{f32_to_f16_clamped((float)(i32)(i8)(k1 & 0xffu) * sc1), f32_to_f16_clamped((float)(i32)(i8)((k1 >> 8) & 0xffu) * sc1)}};
-        const f16x2 p1b = {{f32_to_f16_clamped((float)(i32)(i8)((k1 >> 16) & 0xffu) * sc1), f32_to_f16_clamped((float)(i32)(i8)((k1 >> 24) & 0xffu) * sc1)}};
-        out0.x = __builtin_bit_cast(u32, p0a); out0.y = __builtin_bit_cast(u32, p0b);
-        out1.x = __builtin_bit_cast(u32, p1a); out1.y = __builtin_bit_cast(u32, p1b);
+        const u32 ks_pick = (lane >= 16u) ? ks1 : ks0;
+        const float sc = f16_to_f32((lane & 8u) ? (ks_pick >> 16) : ks_pick);
+        const f16x2 p0 = {{f32_to_f16_clamped((float)(i32)(i8)(kq_v.x & 0xffu) * sc), f32_to_f16_clamped((float)(i32)(i8)((kq_v.x >> 8) & 0xffu) * sc)}};
+        const f16x2 p1 = {{f32_to_f16_clamped((float)(i32)(i8)((kq_v.x >> 16) & 0xffu) * sc), f32_to_f16_clamped((float)(i32)(i8)((kq_v.x >> 24) & 0xffu) * sc)}};
+        const f16x2 p2 = {{f32_to_f16_clamped((float)(i32)(i8)(kq_v.y & 0xffu) * sc), f32_to_f16_clamped((float)(i32)(i8)((kq_v.y >> 8) & 0xffu) * sc)}};
+        const f16x2 p3 = {{f32_to_f16_clamped((float)(i32)(i8)((kq_v.y >> 16) & 0xffu) * sc), f32_to_f16_clamped((float)(i32)(i8)((kq_v.y >> 24) & 0xffu) * sc)}};
+        out_k.x = __builtin_bit_cast(u32, p0); out_k.y = __builtin_bit_cast(u32, p1);
+        out_k.z = __builtin_bit_cast(u32, p2); out_k.w = __builtin_bit_cast(u32, p3);
       }}
-      __builtin_memcpy(KVs_k + ci * 256u + lane * 4u, &out0, 8);
-      __builtin_memcpy(KVs_k + ci * 256u + 128u + lane * 4u, &out1, 8);
+      __builtin_memcpy(KVs_k + ci * 264u + lane * 8u, &out_k, 16);
     }}
     BAR();
 
     f32x8 sc0 = {{0,0,0,0,0,0,0,0}}, sc1 = {{0,0,0,0,0,0,0,0}};
-    #pragma nounroll
-    for (u32 ks = 0u; ks < 4u; ++ks) {{
-      f16x16 aq, bk0, bk1;
-      const u32 k_off = wave * 64u + ks * 16u;
-      __builtin_memcpy(&aq,  Qs    + l16 * 256u + k_off, 32);
-      __builtin_memcpy(&bk0, KVs_k + l16 * 256u + k_off, 32);
-      __builtin_memcpy(&bk1, KVs_k + (16u + l16) * 256u + k_off, 32);
-      sc0 = wmma_f16_f32(aq, bk0, sc0);
-      sc1 = wmma_f16_f32(aq, bk1, sc1);
+    {{
+      f16x16 bk0, bk1;
+      const u32 kb = wave * 64u;
+      __builtin_memcpy(&bk0, KVs_k + l16 * 264u + kb + 0u,  32); __builtin_memcpy(&bk1, KVs_k + (16u + l16) * 264u + kb + 0u,  32); sc0 = wmma_f16_f32(aq0, bk0, sc0); sc1 = wmma_f16_f32(aq0, bk1, sc1);
+      __builtin_memcpy(&bk0, KVs_k + l16 * 264u + kb + 16u, 32); __builtin_memcpy(&bk1, KVs_k + (16u + l16) * 264u + kb + 16u, 32); sc0 = wmma_f16_f32(aq1, bk0, sc0); sc1 = wmma_f16_f32(aq1, bk1, sc1);
+      __builtin_memcpy(&bk0, KVs_k + l16 * 264u + kb + 32u, 32); __builtin_memcpy(&bk1, KVs_k + (16u + l16) * 264u + kb + 32u, 32); sc0 = wmma_f16_f32(aq2, bk0, sc0); sc1 = wmma_f16_f32(aq2, bk1, sc1);
+      __builtin_memcpy(&bk0, KVs_k + l16 * 264u + kb + 48u, 32); __builtin_memcpy(&bk1, KVs_k + (16u + l16) * 264u + kb + 48u, 32); sc0 = wmma_f16_f32(aq3, bk0, sc0); sc1 = wmma_f16_f32(aq3, bk1, sc1);
     }}
     BAR();
     #pragma unroll
@@ -2042,71 +2537,83 @@ KERNEL({kname}, 128)(
       else            Ps1[hr * 16u + (lane - 16u)] = f32_to_f16_clamped(p);
       if (lane == 0u) {{ m_s[hr] = mn; l_s[hr] = l_s[hr] * corr + psum; corr_s[hr] = corr; }}
     }}
-    if (tidx < 4u) {{
-      const u32 hr = 12u + tidx;
-      corr_s[hr] = 0.0f;
-      #pragma unroll
-      for (u32 ci = 0u; ci < 16u; ++ci) {{ Ps0[hr * 16u + ci] = (f16)0.0f; Ps1[hr * 16u + ci] = (f16)0.0f; }}
-    }}
     BAR();
 
     #pragma unroll
     for (u32 i = 0u; i < 8u; ++i) {{
-      const float c = corr_s[2u * i + half];
-      O0[i] *= c; O1[i] *= c; O2[i] *= c; O3[i] *= c;
+      const u32 hr = 2u * i + half;
+      if (hr < 12u) {{
+        const float c = corr_s[hr];
+        O0[i] *= c; O1[i] *= c; O2[i] *= c; O3[i] *= c;
+      }}
     }}
 
-    #pragma unroll 4
-    for (u32 ci = wave; ci < 32u; ci += 4u) {{
-      const i32 cell = tile_cells[ci], pg = tile_pages[ci];
-      f16 vv0 = (f16)0.0f, vv1 = (f16)0.0f, vv2 = (f16)0.0f, vv3 = (f16)0.0f;
-      f16 vv4 = (f16)0.0f, vv5 = (f16)0.0f, vv6 = (f16)0.0f, vv7 = (f16)0.0f;
-      if (cell >= 0 && pg >= 0) {{
-        const u32 sl = (u32)(cell & 63);
-        const u64 pg_base = ((u64)pg * {n_head_kv}ull + (u64)kvh) * {K8V4_PAGE_BYTES}ull;
-        const u32* vq_p = (const u32*)(kv_pool + pg_base + {K8V4_OFF_VQ4}u + (u64)sl * 144ull);
-        const u32 v_w0 = vq_p[lane];
-        const u32 v_w1 = (lane < 4u) ? vq_p[32u + lane] : 0u;
-        const u32 vb0 = lane >> 3, vb1 = 4u + (lane >> 3);
-        const u32 sh0 = ((lane >> 2) & 1u) * 4u;
-        const u32 vs_w0 = (vb0 * 18u) >> 2, vs_s0 = ((vb0 * 18u) & 3u) * 8u;
-        const u32 vs_w1 = (vb1 * 18u) >> 2, vs_s1 = ((vb1 * 18u) & 3u) * 8u;
-        const u32 vd_off0 = vb0 * 18u + 2u + ((lane & 3u) * 4u);
-        const u32 vd_off1 = vb1 * 18u + 2u + ((lane & 3u) * 4u);
-        const u32 vw0 = vd_off0 >> 2, vs0_b = (vd_off0 & 3u) * 8u;
-        const u32 vw1 = vd_off1 >> 2, vs1_b = (vd_off1 & 3u) * 8u;
-        const float vsc0 = f16_to_f32(shfl_idx_u32(v_w0, vs_w0) >> vs_s0);
-        const float vsc1 = f16_to_f32(shfl_idx_u32(v_w0, vs_w1) >> vs_s1);
-        const u32 dw0a = shfl_idx_u32(v_w0, vw0), dw0b = shfl_idx_u32(v_w0, vw0 + 1u);
-        const u32 vb_0 = (vs0_b == 0u) ? dw0a : ((dw0a >> vs0_b) | (dw0b << (32u - vs0_b)));
-        const u32 a1 = shfl_idx_u32(v_w0, vw1 & 31u);
-        const u32 b1 = shfl_idx_u32(v_w1, vw1 & 31u);
-        const u32 c1 = shfl_idx_u32(v_w0, (vw1 + 1u) & 31u);
-        const u32 d1 = shfl_idx_u32(v_w1, (vw1 + 1u) & 31u);
-        const u32 dw1a = (vw1 < 32u) ? a1 : b1;
-        const u32 dw1b = ((vw1 + 1u) < 32u) ? c1 : d1;
-        const u32 vb_1 = (vs1_b == 0u) ? dw1a : ((dw1a >> vs1_b) | (dw1b << (32u - vs1_b)));
-        vv0 = f32_to_f16_clamped((float)((i32)((vb_0 >> sh0) & 0xfu) - 8) * vsc0);
-        vv1 = f32_to_f16_clamped((float)((i32)((vb_0 >> (8u + sh0)) & 0xfu) - 8) * vsc0);
-        vv2 = f32_to_f16_clamped((float)((i32)((vb_0 >> (16u + sh0)) & 0xfu) - 8) * vsc0);
-        vv3 = f32_to_f16_clamped((float)((i32)((vb_0 >> (24u + sh0)) & 0xfu) - 8) * vsc0);
-        vv4 = f32_to_f16_clamped((float)((i32)((vb_1 >> sh0) & 0xfu) - 8) * vsc1);
-        vv5 = f32_to_f16_clamped((float)((i32)((vb_1 >> (8u + sh0)) & 0xfu) - 8) * vsc1);
-        vv6 = f32_to_f16_clamped((float)((i32)((vb_1 >> (16u + sh0)) & 0xfu) - 8) * vsc1);
-        vv7 = f32_to_f16_clamped((float)((i32)((vb_1 >> (24u + sh0)) & 0xfu) - 8) * vsc1);
+    #pragma nounroll
+    for (u32 base = 0u; base < 32u; base += 8u) {{
+      const u32 ci0 = base + wave * 2u;
+      f16 va0=0, va1=0, va2=0, va3=0, va4=0, va5=0, va6=0, va7=0;
+      f16 vb0=0, vb1=0, vb2=0, vb3=0, vb4=0, vb5=0, vb6=0, vb7=0;
+      #pragma unroll
+      for (u32 sub = 0u; sub < 2u; ++sub) {{
+        const u32 ci = ci0 + sub;
+        const i32 cell = tile_cells[ci], pg = tile_pages[ci];
+        f16 w0=0, w1=0, w2=0, w3=0, w4=0, w5=0, w6=0, w7=0;
+        if (cell >= 0 && pg >= 0) {{
+          const u32 sl = (u32)(cell & 63);
+          const u64 pg_base = ((u64)pg * {n_head_kv}ull + (u64)kvh) * {K8V4_PAGE_BYTES}ull;
+          const u32* vq_p = (const u32*)(kv_pool + pg_base + {K8V4_OFF_VQ4}u + (u64)sl * 144ull);
+          const u32 v_w0 = vq_p[lane];
+          const u32 v_w1 = (lane < 4u) ? vq_p[32u + lane] : 0u;
+          const u32 vb0_i = lane >> 3, vb1_i = 4u + (lane >> 3);
+          const u32 sh0 = ((lane >> 2) & 1u) * 4u;
+          const u32 vs_w0 = (vb0_i * 18u) >> 2, vs_s0 = ((vb0_i * 18u) & 3u) * 8u;
+          const u32 vs_w1 = (vb1_i * 18u) >> 2, vs_s1 = ((vb1_i * 18u) & 3u) * 8u;
+          const u32 vd_off0 = vb0_i * 18u + 2u + ((lane & 3u) * 4u);
+          const u32 vd_off1 = vb1_i * 18u + 2u + ((lane & 3u) * 4u);
+          const u32 vw0 = vd_off0 >> 2, vs0_b = (vd_off0 & 3u) * 8u;
+          const u32 vw1 = vd_off1 >> 2, vs1_b = (vd_off1 & 3u) * 8u;
+          const float vsc0 = f16_to_f32(shfl_idx_u32(v_w0, vs_w0) >> vs_s0);
+          const float vsc1 = f16_to_f32(shfl_idx_u32(v_w0, vs_w1) >> vs_s1);
+          const u32 dw0a = shfl_idx_u32(v_w0, vw0), dw0b = shfl_idx_u32(v_w0, vw0 + 1u);
+          const u32 vb_0 = (vs0_b == 0u) ? dw0a : ((dw0a >> vs0_b) | (dw0b << (32u - vs0_b)));
+          const u32 a1 = shfl_idx_u32(v_w0, vw1 & 31u);
+          const u32 b1 = shfl_idx_u32(v_w1, vw1 & 31u);
+          const u32 c1 = shfl_idx_u32(v_w0, (vw1 + 1u) & 31u);
+          const u32 d1 = shfl_idx_u32(v_w1, (vw1 + 1u) & 31u);
+          const u32 dw1a = (vw1 < 32u) ? a1 : b1;
+          const u32 dw1b = ((vw1 + 1u) < 32u) ? c1 : d1;
+          const u32 vb_1 = (vs1_b == 0u) ? dw1a : ((dw1a >> vs1_b) | (dw1b << (32u - vs1_b)));
+          w0 = f32_to_f16_clamped((float)((i32)((vb_0 >> sh0) & 0xfu) - 8) * vsc0);
+          w1 = f32_to_f16_clamped((float)((i32)((vb_0 >> (8u + sh0)) & 0xfu) - 8) * vsc0);
+          w2 = f32_to_f16_clamped((float)((i32)((vb_0 >> (16u + sh0)) & 0xfu) - 8) * vsc0);
+          w3 = f32_to_f16_clamped((float)((i32)((vb_0 >> (24u + sh0)) & 0xfu) - 8) * vsc0);
+          w4 = f32_to_f16_clamped((float)((i32)((vb_1 >> sh0) & 0xfu) - 8) * vsc1);
+          w5 = f32_to_f16_clamped((float)((i32)((vb_1 >> (8u + sh0)) & 0xfu) - 8) * vsc1);
+          w6 = f32_to_f16_clamped((float)((i32)((vb_1 >> (16u + sh0)) & 0xfu) - 8) * vsc1);
+          w7 = f32_to_f16_clamped((float)((i32)((vb_1 >> (24u + sh0)) & 0xfu) - 8) * vsc1);
+        }}
+        if (sub == 0u) {{ va0=w0; va1=w1; va2=w2; va3=w3; va4=w4; va5=w5; va6=w6; va7=w7; }}
+        else           {{ vb0=w0; vb1=w1; vb2=w2; vb3=w3; vb4=w4; vb5=w5; vb6=w6; vb7=w7; }}
       }}
-      f16* dst = KVs_v + ((ci >> 4) * 4096u + (ci & 15u));
-      dst[(lane * 4u + 0u) * 16u] = vv0; dst[(lane * 4u + 1u) * 16u] = vv1;
-      dst[(lane * 4u + 2u) * 16u] = vv2; dst[(lane * 4u + 3u) * 16u] = vv3;
-      dst[(128u + lane * 4u + 0u) * 16u] = vv4; dst[(128u + lane * 4u + 1u) * 16u] = vv5;
-      dst[(128u + lane * 4u + 2u) * 16u] = vv6; dst[(128u + lane * 4u + 3u) * 16u] = vv7;
+      u32* dst32 = (u32*)(KVs_v + ((ci0 >> 4) * 4096u + (ci0 & 15u)));
+      const f16x2 p0={{va0,vb0}}, p1={{va1,vb1}}, p2={{va2,vb2}}, p3={{va3,vb3}};
+      const f16x2 p4={{va4,vb4}}, p5={{va5,vb5}}, p6={{va6,vb6}}, p7={{va7,vb7}};
+      dst32[(lane * 4u + 0u) * 8u]        = __builtin_bit_cast(u32, p0);
+      dst32[(lane * 4u + 1u) * 8u]        = __builtin_bit_cast(u32, p1);
+      dst32[(lane * 4u + 2u) * 8u]        = __builtin_bit_cast(u32, p2);
+      dst32[(lane * 4u + 3u) * 8u]        = __builtin_bit_cast(u32, p3);
+      dst32[(128u + lane * 4u + 0u) * 8u] = __builtin_bit_cast(u32, p4);
+      dst32[(128u + lane * 4u + 1u) * 8u] = __builtin_bit_cast(u32, p5);
+      dst32[(128u + lane * 4u + 2u) * 8u] = __builtin_bit_cast(u32, p6);
+      dst32[(128u + lane * 4u + 3u) * 8u] = __builtin_bit_cast(u32, p7);
     }}
     BAR();
 
     #pragma nounroll
     for (u32 h = 0u; h < 2u; ++h) {{
       f16x16 ap, bv;
-      __builtin_memcpy(&ap, (h == 0u ? Ps0 : Ps1) + l16 * 16u, 32);
+      if (l16 < 12u) __builtin_memcpy(&ap, (h == 0u ? Ps0 : Ps1) + l16 * 16u, 32);
+      else {{ const f16x16 z = {{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}}; ap = z; }}
       const f16* vp = KVs_v + h * 4096u;
       __builtin_memcpy(&bv, vp + (wave * 64u + 0u  + l16) * 16u, 32); O0 = wmma_f16_f32(ap, bv, O0);
       __builtin_memcpy(&bv, vp + (wave * 64u + 16u + l16) * 16u, 32); O1 = wmma_f16_f32(ap, bv, O1);
@@ -2170,18 +2677,19 @@ KERNEL({kname}, 128)(
     const i32* __restrict__ selected_counts,
     const float* __restrict__ cbk_g,
     const float* __restrict__ cbv_g) {{
+  // <= 21.7 KB LDS (Occ=6 waves/EU vs 4 baseline), chunk-XOR swizzled KVs_k, paired u32 KVs_v writes
   __attribute__((shared)) float cbk_s[512];         //  2048 B
   __attribute__((shared)) float cbv_s[512];         //  2048 B
-  __attribute__((shared)) f16   Qs[16 * 256];       //  8192 B
   __attribute__((shared)) u8    main_lds[16384];    // 16384 B
-  __attribute__((shared)) f16   Ps0[16 * 16];       //   512 B
-  __attribute__((shared)) f16   Ps1[16 * 16];       //   512 B
-  __attribute__((shared)) float m_s[16];
-  __attribute__((shared)) float l_s[16];
-  __attribute__((shared)) float corr_s[16];
+  __attribute__((shared)) f16   Ps0[12 * 16];       //   384 B
+  __attribute__((shared)) f16   Ps1[12 * 16];       //   384 B
+  __attribute__((shared)) float m_s[12];
+  __attribute__((shared)) float l_s[12];
+  __attribute__((shared)) float corr_s[12];
   __attribute__((shared)) i32   tile_cells[32];
   __attribute__((shared)) i32   tile_pages[32];
 
+  f16*   Qs_tmp = (f16*)(main_lds);
   f16*   KVs_k  = (f16*)(main_lds);
   f16*   KVs_v  = (f16*)(main_lds);
   float* s_part = (float*)(main_lds);
@@ -2225,11 +2733,28 @@ KERNEL({kname}, 128)(
     const f16x2 h1b = {{f32_to_f16_clamped(fv[6]), f32_to_f16_clamped(fv[7])}};
     u32x2 p0 = {{__builtin_bit_cast(u32, h0a), __builtin_bit_cast(u32, h0b)}};
     u32x2 p1 = {{__builtin_bit_cast(u32, h1a), __builtin_bit_cast(u32, h1b)}};
-    __builtin_memcpy(Qs + hr * 256u + lane * 4u, &p0, 8);
-    __builtin_memcpy(Qs + hr * 256u + 128u + lane * 4u, &p1, 8);
+    __builtin_memcpy(Qs_tmp + hr * 256u + lane * 4u, &p0, 8);
+    __builtin_memcpy(Qs_tmp + hr * 256u + 128u + lane * 4u, &p1, 8);
   }}
-  for (u32 e = tidx; e < 4u * 256u; e += 128u) Qs[12u * 256u + e] = (f16)0.0f;
-  if (tidx < 16u) {{ m_s[tidx] = -1e30f; l_s[tidx] = 0.0f; }}
+  if (tidx < 12u) {{ m_s[tidx] = -1e30f; l_s[tidx] = 0.0f; }}
+  BAR();
+
+  f16x16 aq0, aq1, aq2, aq3;
+  if (l16 < 12u) {{
+    const f16* qp = Qs_tmp + l16 * 256u + wave * 64u;
+    __builtin_memcpy(&aq0, qp + 0u,  32);
+    __builtin_memcpy(&aq1, qp + 16u, 32);
+    __builtin_memcpy(&aq2, qp + 32u, 32);
+    __builtin_memcpy(&aq3, qp + 48u, 32);
+  }} else {{
+    const f16x16 z = {{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}};
+    aq0 = z; aq1 = z; aq2 = z; aq3 = z;
+  }}
+  i32 next_c = -1, next_pg = -1;
+  if (tidx < 32u && (i32)tidx < n_sel) {{
+    next_c = sel_q[tidx];
+    next_pg = (next_c >= 0) ? pt_q[next_c >> 6] : -1;
+  }}
   BAR();
 
   f32x8 O0 = {{0,0,0,0,0,0,0,0}}, O1 = {{0,0,0,0,0,0,0,0}}, O2 = {{0,0,0,0,0,0,0,0}}, O3 = {{0,0,0,0,0,0,0,0}};
@@ -2238,14 +2763,16 @@ KERNEL({kname}, 128)(
   #pragma nounroll
   for (i32 tile = 0; tile < n_tiles; ++tile) {{
     if (tidx < 32u) {{
-      const i32 pos_i = tile * 32 + (i32)tidx;
-      const i32 c = (pos_i < n_sel) ? sel_q[pos_i] : -1;
-      tile_cells[tidx] = c;
-      tile_pages[tidx] = (c >= 0) ? pt_q[c >> 6] : -1;
+      tile_cells[tidx] = next_c;
+      tile_pages[tidx] = next_pg;
+      const i32 pos_n = (tile + 1) * 32 + (i32)tidx;
+      const i32 nc = (pos_n < n_sel) ? sel_q[pos_n] : -1;
+      next_c = nc;
+      next_pg = (nc >= 0) ? pt_q[nc >> 6] : -1;
     }}
     BAR();
 
-    #pragma unroll 4
+    #pragma nounroll
     for (u32 ci = wave; ci < 32u; ci += 4u) {{
       const i32 cell = tile_cells[ci], pg = tile_pages[ci];
       u32x2 out0 = {{0,0}}, out1 = {{0,0}};
@@ -2268,21 +2795,22 @@ KERNEL({kname}, 128)(
         out0.x = __builtin_bit_cast(u32, p0a); out0.y = __builtin_bit_cast(u32, p0b);
         out1.x = __builtin_bit_cast(u32, p1a); out1.y = __builtin_bit_cast(u32, p1b);
       }}
-      __builtin_memcpy(KVs_k + ci * 256u + lane * 4u, &out0, 8);
-      __builtin_memcpy(KVs_k + ci * 256u + 128u + lane * 4u, &out1, 8);
+      const u32 sw0 = ((lane >> 2) ^ (ci & 7u)) * 16u + (lane & 3u) * 4u;
+      const u32 sw1 = (((8u + (lane >> 2)) ^ (ci & 7u)) * 16u) + (lane & 3u) * 4u;
+      __builtin_memcpy(KVs_k + ci * 256u + sw0, &out0, 8);
+      __builtin_memcpy(KVs_k + ci * 256u + sw1, &out1, 8);
     }}
     BAR();
 
     f32x8 sc0 = {{0,0,0,0,0,0,0,0}}, sc1 = {{0,0,0,0,0,0,0,0}};
-    #pragma nounroll
-    for (u32 ks = 0u; ks < 4u; ++ks) {{
-      f16x16 aq, bk0, bk1;
-      const u32 k_off = wave * 64u + ks * 16u;
-      __builtin_memcpy(&aq,  Qs    + l16 * 256u + k_off, 32);
-      __builtin_memcpy(&bk0, KVs_k + l16 * 256u + k_off, 32);
-      __builtin_memcpy(&bk1, KVs_k + (16u + l16) * 256u + k_off, 32);
-      sc0 = wmma_f16_f32(aq, bk0, sc0);
-      sc1 = wmma_f16_f32(aq, bk1, sc1);
+    {{
+      f16x16 bk0, bk1;
+      const u32 c0 = wave * 4u + 0u, c1 = wave * 4u + 1u, c2 = wave * 4u + 2u, c3 = wave * 4u + 3u;
+      const u32 s = l16 & 7u;
+      __builtin_memcpy(&bk0, KVs_k + l16 * 256u + (c0 ^ s) * 16u, 32); __builtin_memcpy(&bk1, KVs_k + (16u + l16) * 256u + (c0 ^ s) * 16u, 32); sc0 = wmma_f16_f32(aq0, bk0, sc0); sc1 = wmma_f16_f32(aq0, bk1, sc1);
+      __builtin_memcpy(&bk0, KVs_k + l16 * 256u + (c1 ^ s) * 16u, 32); __builtin_memcpy(&bk1, KVs_k + (16u + l16) * 256u + (c1 ^ s) * 16u, 32); sc0 = wmma_f16_f32(aq1, bk0, sc0); sc1 = wmma_f16_f32(aq1, bk1, sc1);
+      __builtin_memcpy(&bk0, KVs_k + l16 * 256u + (c2 ^ s) * 16u, 32); __builtin_memcpy(&bk1, KVs_k + (16u + l16) * 256u + (c2 ^ s) * 16u, 32); sc0 = wmma_f16_f32(aq2, bk0, sc0); sc1 = wmma_f16_f32(aq2, bk1, sc1);
+      __builtin_memcpy(&bk0, KVs_k + l16 * 256u + (c3 ^ s) * 16u, 32); __builtin_memcpy(&bk1, KVs_k + (16u + l16) * 256u + (c3 ^ s) * 16u, 32); sc0 = wmma_f16_f32(aq3, bk0, sc0); sc1 = wmma_f16_f32(aq3, bk1, sc1);
     }}
     BAR();
     #pragma unroll
@@ -2311,58 +2839,70 @@ KERNEL({kname}, 128)(
       else            Ps1[hr * 16u + (lane - 16u)] = f32_to_f16_clamped(p);
       if (lane == 0u) {{ m_s[hr] = mn; l_s[hr] = l_s[hr] * corr + psum; corr_s[hr] = corr; }}
     }}
-    if (tidx < 4u) {{
-      const u32 hr = 12u + tidx;
-      corr_s[hr] = 0.0f;
-      #pragma unroll
-      for (u32 ci = 0u; ci < 16u; ++ci) {{ Ps0[hr * 16u + ci] = (f16)0.0f; Ps1[hr * 16u + ci] = (f16)0.0f; }}
-    }}
     BAR();
 
     #pragma unroll
     for (u32 i = 0u; i < 8u; ++i) {{
-      const float c = corr_s[2u * i + half];
-      O0[i] *= c; O1[i] *= c; O2[i] *= c; O3[i] *= c;
+      const u32 hr = 2u * i + half;
+      if (hr < 12u) {{
+        const float c = corr_s[hr];
+        O0[i] *= c; O1[i] *= c; O2[i] *= c; O3[i] *= c;
+      }}
     }}
 
-    #pragma unroll 4
-    for (u32 ci = wave; ci < 32u; ci += 4u) {{
-      const i32 cell = tile_cells[ci], pg = tile_pages[ci];
-      f16 vv0 = (f16)0.0f, vv1 = (f16)0.0f, vv2 = (f16)0.0f, vv3 = (f16)0.0f;
-      f16 vv4 = (f16)0.0f, vv5 = (f16)0.0f, vv6 = (f16)0.0f, vv7 = (f16)0.0f;
-      if (cell >= 0 && pg >= 0) {{
-        const u32 sl = (u32)(cell & 63);
-        const u64 pg_base = ((u64)pg * {n_head_kv}ull + (u64)kvh) * {T3TCQ_PAGE_BYTES}ull;
-        const u32* vp = (const u32*)(kv_pool + pg_base + {T3TCQ_OFF_V}u + (u64)sl * 104ull);
-        const float* np_p = (const float*)(kv_pool + pg_base + {T3TCQ_OFF_S}u + (u64)sl * 16ull + 8ull);
-        const u32 vw = (lane < 26u) ? vp[lane] : 0u;
-        const float vn_v = (lane < 2u) ? np_p[lane] : 0.0f;
-        const float vn0 = read_lane_f32(vn_v, 0u), vn1 = read_lane_f32(vn_v, 1u);
-        const u32 vw0a = shfl_idx_u32(vw, w_idx), vw0b = shfl_idx_u32(vw, w_idx + 1u);
-        const u32 vb0 = (b_in_w <= 14u) ? (vw0a >> b_in_w) : ((vw0a >> b_in_w) | (vw0b << (32u - b_in_w)));
-        const u32 vw1a = shfl_idx_u32(vw, 13u + w_idx), vw1b = shfl_idx_u32(vw, 14u + w_idx);
-        const u32 vb1 = (b_in_w <= 14u) ? (vw1a >> b_in_w) : ((vw1a >> b_in_w) | (vw1b << (32u - b_in_w)));
-        vv0 = f32_to_f16_clamped(cbv_s[vb0 & 0x1ffu] * vn0);
-        vv1 = f32_to_f16_clamped(cbv_s[(vb0 >> 3) & 0x1ffu] * vn0);
-        vv2 = f32_to_f16_clamped(cbv_s[(vb0 >> 6) & 0x1ffu] * vn0);
-        vv3 = f32_to_f16_clamped(cbv_s[(vb0 >> 9) & 0x1ffu] * vn0);
-        vv4 = f32_to_f16_clamped(cbv_s[vb1 & 0x1ffu] * vn1);
-        vv5 = f32_to_f16_clamped(cbv_s[(vb1 >> 3) & 0x1ffu] * vn1);
-        vv6 = f32_to_f16_clamped(cbv_s[(vb1 >> 6) & 0x1ffu] * vn1);
-        vv7 = f32_to_f16_clamped(cbv_s[(vb1 >> 9) & 0x1ffu] * vn1);
+    #pragma nounroll
+    for (u32 base = 0u; base < 32u; base += 8u) {{
+      const u32 ci0 = base + wave * 2u;
+      f16 va0=0, va1=0, va2=0, va3=0, va4=0, va5=0, va6=0, va7=0;
+      f16 vb0=0, vb1=0, vb2=0, vb3=0, vb4=0, vb5=0, vb6=0, vb7=0;
+      #pragma unroll
+      for (u32 sub = 0u; sub < 2u; ++sub) {{
+        const u32 ci = ci0 + sub;
+        const i32 cell = tile_cells[ci], pg = tile_pages[ci];
+        f16 w0=0, w1=0, w2=0, w3=0, w4=0, w5=0, w6=0, w7=0;
+        if (cell >= 0 && pg >= 0) {{
+          const u32 sl = (u32)(cell & 63);
+          const u64 pg_base = ((u64)pg * {n_head_kv}ull + (u64)kvh) * {T3TCQ_PAGE_BYTES}ull;
+          const u32* vp = (const u32*)(kv_pool + pg_base + {T3TCQ_OFF_V}u + (u64)sl * 104ull);
+          const float* np_p = (const float*)(kv_pool + pg_base + {T3TCQ_OFF_S}u + (u64)sl * 16ull + 8ull);
+          const u32 vw = (lane < 26u) ? vp[lane] : 0u;
+          const float vn_v = (lane < 2u) ? np_p[lane] : 0.0f;
+          const float vn0 = read_lane_f32(vn_v, 0u), vn1 = read_lane_f32(vn_v, 1u);
+          const u32 vw0a = shfl_idx_u32(vw, w_idx), vw0b = shfl_idx_u32(vw, w_idx + 1u);
+          const u32 vb0_i = (b_in_w <= 14u) ? (vw0a >> b_in_w) : ((vw0a >> b_in_w) | (vw0b << (32u - b_in_w)));
+          const u32 vw1a = shfl_idx_u32(vw, 13u + w_idx), vw1b = shfl_idx_u32(vw, 14u + w_idx);
+          const u32 vb1_i = (b_in_w <= 14u) ? (vw1a >> b_in_w) : ((vw1a >> b_in_w) | (vw1b << (32u - b_in_w)));
+          w0 = f32_to_f16_clamped(cbv_s[vb0_i & 0x1ffu] * vn0);
+          w1 = f32_to_f16_clamped(cbv_s[(vb0_i >> 3) & 0x1ffu] * vn0);
+          w2 = f32_to_f16_clamped(cbv_s[(vb0_i >> 6) & 0x1ffu] * vn0);
+          w3 = f32_to_f16_clamped(cbv_s[(vb0_i >> 9) & 0x1ffu] * vn0);
+          w4 = f32_to_f16_clamped(cbv_s[vb1_i & 0x1ffu] * vn1);
+          w5 = f32_to_f16_clamped(cbv_s[(vb1_i >> 3) & 0x1ffu] * vn1);
+          w6 = f32_to_f16_clamped(cbv_s[(vb1_i >> 6) & 0x1ffu] * vn1);
+          w7 = f32_to_f16_clamped(cbv_s[(vb1_i >> 9) & 0x1ffu] * vn1);
+        }}
+        if (sub == 0u) {{ va0=w0; va1=w1; va2=w2; va3=w3; va4=w4; va5=w5; va6=w6; va7=w7; }}
+        else           {{ vb0=w0; vb1=w1; vb2=w2; vb3=w3; vb4=w4; vb5=w5; vb6=w6; vb7=w7; }}
       }}
-      f16* dst = KVs_v + ((ci >> 4) * 4096u + (ci & 15u));
-      dst[(lane * 4u + 0u) * 16u] = vv0; dst[(lane * 4u + 1u) * 16u] = vv1;
-      dst[(lane * 4u + 2u) * 16u] = vv2; dst[(lane * 4u + 3u) * 16u] = vv3;
-      dst[(128u + lane * 4u + 0u) * 16u] = vv4; dst[(128u + lane * 4u + 1u) * 16u] = vv5;
-      dst[(128u + lane * 4u + 2u) * 16u] = vv6; dst[(128u + lane * 4u + 3u) * 16u] = vv7;
+      u32* dst32 = (u32*)(KVs_v + ((ci0 >> 4) * 4096u + (ci0 & 15u)));
+      const f16x2 p0={{va0,vb0}}, p1={{va1,vb1}}, p2={{va2,vb2}}, p3={{va3,vb3}};
+      const f16x2 p4={{va4,vb4}}, p5={{va5,vb5}}, p6={{va6,vb6}}, p7={{va7,vb7}};
+      dst32[(lane * 4u + 0u) * 8u]        = __builtin_bit_cast(u32, p0);
+      dst32[(lane * 4u + 1u) * 8u]        = __builtin_bit_cast(u32, p1);
+      dst32[(lane * 4u + 2u) * 8u]        = __builtin_bit_cast(u32, p2);
+      dst32[(lane * 4u + 3u) * 8u]        = __builtin_bit_cast(u32, p3);
+      dst32[(128u + lane * 4u + 0u) * 8u] = __builtin_bit_cast(u32, p4);
+      dst32[(128u + lane * 4u + 1u) * 8u] = __builtin_bit_cast(u32, p5);
+      dst32[(128u + lane * 4u + 2u) * 8u] = __builtin_bit_cast(u32, p6);
+      dst32[(128u + lane * 4u + 3u) * 8u] = __builtin_bit_cast(u32, p7);
     }}
     BAR();
 
     #pragma nounroll
     for (u32 h = 0u; h < 2u; ++h) {{
       f16x16 ap, bv;
-      __builtin_memcpy(&ap, (h == 0u ? Ps0 : Ps1) + l16 * 16u, 32);
+      if (l16 < 12u) __builtin_memcpy(&ap, (h == 0u ? Ps0 : Ps1) + l16 * 16u, 32);
+      else {{ const f16x16 z = {{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}}; ap = z; }}
       const f16* vp = KVs_v + h * 4096u;
       __builtin_memcpy(&bv, vp + (wave * 64u + 0u  + l16) * 16u, 32); O0 = wmma_f16_f32(ap, bv, O0);
       __builtin_memcpy(&bv, vp + (wave * 64u + 16u + l16) * 16u, 32); O1 = wmma_f16_f32(ap, bv, O1);
@@ -3144,6 +3684,10 @@ def qsa_indexer_bf16_wmma_topk(
     if nq == 1:
       target_stripe = max(8, ((max_blocks + 127) // 128 + 3) // 4 * 4)
       eff_stripe = target_stripe if stripe_blocks == 4096 else max(4, (min(stripe_blocks, target_stripe) // 4) * 4)
+    elif nq <= 8:
+      target_stripes = 256 if max_blocks >= 4096 else 128
+      target_stripe = max(32, ((max_blocks + target_stripes - 1) // target_stripes + 31) // 32 * 32)
+      eff_stripe = target_stripe if stripe_blocks == 4096 else max(16, (min(stripe_blocks, target_stripe) // 16) * 16)
     else:
       q_tiles = (nq + 15) // 16
       target_stripes = max(1, (192 + q_tiles - 1) // q_tiles)
@@ -3612,12 +4156,18 @@ def list_qsa_kernels_for_audit() -> List[Tuple[str, str]]:
     ("qsa_indexer_q_prep_bf16_t64",                             qsa_indexer_q_prep_bf16_src(64)),
     ("qsa_indexer_fast_bypass_nq1",                             qsa_indexer_fast_bypass_src(1)),
     ("qsa_indexer_bf16_decode_pass1_mb8192_sb64",               qsa_indexer_bf16_decode_pass1_src(8192, 64)),
+    ("qsa_indexer_bf16_wmma_dense_pass1_nq8_mb8192_s256_sb32",  qsa_indexer_bf16_wmma_dense_pass1_src(8, 8192, 256, 32)),
+    ("qsa_indexer_bf16_dense_topk_pass2_nq8_mb8192",            qsa_indexer_bf16_dense_topk_pass2_src(8, 8192)),
     ("qsa_indexer_bf16_wmma_dense_pass1_nq64_mb8192_s48_sb176", qsa_indexer_bf16_wmma_dense_pass1_src(64, 8192, 48, 176)),
     ("qsa_indexer_bf16_dense_topk_pass2_nq64_mb8192",           qsa_indexer_bf16_dense_topk_pass2_src(64, 8192)),
     ("qsa_indexer_bf16_wmma_pass1_nq64_s4_sb4096",              qsa_indexer_bf16_wmma_pass1_src(64, n_stripes=4, stripe_blocks=4096)),
     ("qsa_indexer_bf16_wmma_topk_pass2_nq64_s4",                qsa_indexer_bf16_wmma_topk_pass2_src(64, n_stripes=4)),
     ("qsa_paged_prefill_wmma_k8v4_nq64_h12_kv1",                qsa_paged_prefill_wmma_k8v4_src(64, n_head=12, n_head_kv=1)),
     ("qsa_paged_prefill_wmma_t3tcq_nq64_h12_kv1",               qsa_paged_prefill_wmma_t3tcq_src(64, n_head=12, n_head_kv=1)),
+    ("qsa_indexer_bf16_wmma_pass1_nq1024_s16_sb1024",           qsa_indexer_bf16_wmma_pass1_src(1024, n_stripes=16, stripe_blocks=1024)),
+    ("qsa_indexer_bf16_wmma_topk_pass2_nq1024_s16",             qsa_indexer_bf16_wmma_topk_pass2_src(1024, n_stripes=16)),
+    ("qsa_paged_prefill_wmma_k8v4_nq1024_h12_kv1",              qsa_paged_prefill_wmma_k8v4_src(1024, n_head=12, n_head_kv=1)),
+    ("qsa_paged_prefill_wmma_t3tcq_nq1024_h12_kv1",             qsa_paged_prefill_wmma_t3tcq_src(1024, n_head=12, n_head_kv=1)),
     ("qsa_paged_decode_splitk_k8v4_t1_h12_sp16",                qsa_paged_decode_splitk_k8v4_src(1, n_head=12, n_head_kv=1, n_splits=16)),
     ("qsa_paged_decode_splitk_k8v4_t1_h12_sp96",                qsa_paged_decode_splitk_k8v4_src(1, n_head=12, n_head_kv=1, n_splits=96)),
     ("qsa_paged_decode_splitk_t3tcq_t1_h12_sp16",               qsa_paged_decode_splitk_t3tcq_src(1, n_head=12, n_head_kv=1, n_splits=16)),

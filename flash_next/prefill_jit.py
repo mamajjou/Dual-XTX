@@ -49,6 +49,8 @@ from flash_next.kernels.q8_linear import (
     lm_head_q8_argmax,
     lm_head_q8_topk,
     q8_wmma_prefill,
+    q8_wmma_prefill_fused2,
+    q8_wmma_prefill_fused3,
     quantize_f32_to_q8_1,
 )
 from flash_next.kernels.qsa_kernels import (
@@ -171,7 +173,7 @@ class PrefillJitExecutor:
         self._tap_jits: Dict[Any, Any] = {}
         self._epilogue_jits: Dict[Any, Any] = {}
 
-        self._r_work: Dict[Tuple[int, bool], List[Tensor]] = {}
+        self._r_work: Dict[Tuple[int, bool], Tuple[List[Tensor], List[Tensor]]] = {}
         self._io_cache: Dict[Tuple[int, int, int, int], Dict[str, Any]] = {}
         self._tap_bufs: Dict[Tuple[int, int], List[Tensor]] = {}
         self._ensured_slots: set[int] = set()
@@ -307,15 +309,20 @@ class PrefillJitExecutor:
                 t.uop.base.buffer.ensure_allocated()
         self._ensured_slots.add(slot.slot_idx)
 
-    def _get_r_work(self, T: int, r_bf16: bool) -> List[Tensor]:
+    def _get_r_work(self, T: int, r_bf16: bool) -> Tuple[List[Tensor], List[Tensor]]:
         key = (T, r_bf16)
         if key not in self._r_work:
             c = self.engine.model_cfg
             r_dt = dtypes.uint16 if r_bf16 else dtypes.float32
-            self._r_work[key] = [
+            buf0 = [
                 Tensor.zeros(T * c.hc * c.n_embd, dtype=r_dt, device=d).realize()
                 for d in self.engine.devices
             ]
+            buf1 = [
+                Tensor.zeros(T * c.hc * c.n_embd, dtype=r_dt, device=d).realize()
+                for d in self.engine.devices
+            ]
+            self._r_work[key] = (buf0, buf1)
         return self._r_work[key]
 
     def _get_io_buffers(self, T: int, greedy_lm: bool, need_taps: bool, cap_r_fin: bool) -> Dict[str, Any]:
@@ -454,8 +461,9 @@ class PrefillJitExecutor:
                 r_f32 = r_mat.bitcast(dtypes.bfloat16).cast(dtypes.float32).contiguous() if r_bf16 else r_mat
                 ple_emb_f32 = ple_iq4nl_dequant(ple_raw.reshape(T, c.ple_n_heads, c.ple_row_bytes_iq4nl))
                 ple_q8 = quantize_f32_to_q8_1(ple_emb_f32, T, c.n_embd)
-                proj_k = q8_wmma_prefill(w_pk.reshape(s_pk), ple_q8, c.hc_dim, c.n_embd, T)
-                proj_v = q8_wmma_prefill(w_pv.reshape(s_pv), ple_q8, c.n_embd, c.n_embd, T)
+                proj_k, proj_v = q8_wmma_prefill_fused2(
+                    w_pk.reshape(s_pk), w_pv.reshape(s_pv), ple_q8, c.hc_dim, c.n_embd, c.n_embd, T
+                )
                 r_ple, hist_new, _ = ple_iq4nl_dequant_and_forward(
                     r_f32.reshape(T, c.hc_dim),
                     ple_hist.reshape(c.hc_dim, c.ple_hist_rows),
@@ -482,6 +490,35 @@ class PrefillJitExecutor:
 
         self._ple_jits[T] = TinyJit(_body)
         return self._ple_jits[T]
+
+    @staticmethod
+    def _proj_shexp_gu(
+        w_sh_g: Tensor, w_sh_u: Tensor, xq_ffn: Tensor, n_ff_sh_l: int, k: int, T: int
+    ) -> Tuple[Tensor, Tensor]:
+        return q8_wmma_prefill_fused2(w_sh_g, w_sh_u, xq_ffn, n_ff_sh_l, n_ff_sh_l, k, T)
+
+    @staticmethod
+    def _proj_qsa_qkv(
+        w_q: Tensor, w_k: Tensor, w_v: Tensor, xq_attn: Tensor, n_q: int, n_kv: int, k: int, T: int
+    ) -> Tuple[Tensor, Tensor, Tensor]:
+        return q8_wmma_prefill_fused3(w_q, w_k, w_v, xq_attn, n_q, n_kv, n_kv, k, T)
+
+    @staticmethod
+    def _proj_gdn_inputs(
+        w_qkv: Tensor,
+        w_z: Tensor,
+        w_alpha: Tensor,
+        w_beta: Tensor,
+        xq_attn: Tensor,
+        c_local: int,
+        v_local_dim: int,
+        h_v_l: int,
+        k: int,
+        T: int,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+        qkv, z_raw = q8_wmma_prefill_fused2(w_qkv, w_z, xq_attn, c_local, v_local_dim, k, T)
+        alpha_raw, beta_raw = q8_wmma_prefill_fused2(w_alpha, w_beta, xq_attn, h_v_l, h_v_l, k, T)
+        return qkv, z_raw, alpha_raw, beta_raw
 
     def _run_hc_ffn_moe_tail(
         self,
@@ -522,8 +559,7 @@ class PrefillJitExecutor:
             n_local_experts=spec.expert_hi - spec.expert_lo,
             w_sh_gate=w_gate_sh,
         )
-        sh_g = q8_wmma_prefill(w_sh_g, xq_ffn, n_ff_sh_l, c.n_embd, T)
-        sh_u = q8_wmma_prefill(w_sh_u, xq_ffn, n_ff_sh_l, c.n_embd, T)
+        sh_g, sh_u = self._proj_shexp_gu(w_sh_g, w_sh_u, xq_ffn, n_ff_sh_l, c.n_embd, T)
         sh_h = (sh_g.silu() * sh_u).contiguous()
         sh_hq = quantize_f32_to_q8_1(sh_h, T, n_ff_sh_l)
         shexp_local = q8_wmma_prefill(w_sh_d, sh_hq, c.n_embd, n_ff_sh_l, T)
@@ -551,8 +587,11 @@ class PrefillJitExecutor:
             if alloc is not None and hasattr(alloc, "free_cache"):
                 alloc.free_cache()
 
-    def _get_gdn_jit(self, T: int, use_gu_had: bool, use_d_had: bool, sample_pack: _LayerWeightPack) -> Any:
-        key = (T, int(use_gu_had), int(use_d_had))
+    def _get_gdn_jit(
+        self, T: int, use_gu_had: bool, use_d_had: bool, sample_pack: _LayerWeightPack, *, parity: int = 0
+    ) -> Any:
+        p_idx = int(parity) & 1
+        key = (T, int(use_gu_had), int(use_d_had), p_idx)
         if key in self._gdn_jits:
             return self._gdn_jits[key]
         self._sync_and_free_cache()
@@ -565,8 +604,8 @@ class PrefillJitExecutor:
         shapes_r = sample_pack.shapes_per_rank
 
         def _body(*args: Tensor) -> None:
-            # Per rank: 5 (if tp==2) or 3 (if tp==1) dynamic + 23 weights
-            dyn_n = 5 if use_ar else 3
+            # Per rank: 6 (if tp==2) or 4 (if tp==1) dynamic (r_in, r_out, ...) + 23 weights
+            dyn_n = 6 if use_ar else 4
             stride = dyn_n + 23
             per_rank_outs: List[List[Tensor]] = []
             for r in range(tp):
@@ -578,23 +617,23 @@ class PrefillJitExecutor:
 
                 off = r * stride
                 if use_ar:
-                    r_work, mbox_pf, tag_b, gdn_st, gdn_cv = args[off : off + 5]
+                    r_in, r_out, mbox_pf, tag_b, gdn_st, gdn_cv = args[off : off + 6]
                     tb = _bump_tag_inplace(tag_b)
                 else:
-                    r_work, gdn_st, gdn_cv = args[off : off + 3]
+                    r_in, r_out, gdn_st, gdn_cv = args[off : off + 4]
                     mbox_pf, tb = None, None
                 ws = args[off + dyn_n : off + stride]
                 sh = shapes_r[r]
 
-                r_mat = r_work.reshape(T, c.hc, c.n_embd)
+                r_in_mat = r_in.reshape(T, c.hc, c.n_embd)
                 mixed_attn, inj_attn, xq_attn = hc_read_prefill(
-                    r_mat, ws[0].reshape(sh[0]), ws[1], ws[2], T,
+                    r_in_mat, ws[0].reshape(sh[0]), ws[1], ws[2], T,
                     w_inj=ws[3], r_bf16=r_bf16, emit_q8=True, eps=c.rms_eps,
                 )
-                qkv = q8_wmma_prefill(ws[4], xq_attn, c_local, c.n_embd, T)
-                z_raw = q8_wmma_prefill(ws[5], xq_attn, v_local_dim, c.n_embd, T)
-                alpha_raw = q8_wmma_prefill(ws[6], xq_attn, h_v_l, c.n_embd, T)
-                beta_raw = q8_wmma_prefill(ws[7], xq_attn, h_v_l, c.n_embd, T)
+                qkv, z_raw, alpha_raw, beta_raw = self._proj_gdn_inputs(
+                    ws[4], ws[5], ws[6], ws[7], xq_attn,
+                    c_local, v_local_dim, h_v_l, c.n_embd, T,
+                )
 
                 q_g, k_g, v_g, gate_g, beta_g, conv_tmp = gdn_pre_prefill(
                     qkv, gdn_cv.reshape(c_local, c.ssm_d_conv - 1), ws[8].reshape(sh[8]),
@@ -617,7 +656,8 @@ class PrefillJitExecutor:
                     mixer_sum = gtt_allreduce_q8_unpack_add(pk, mbox_pf, tb, T, c.n_embd, call_id=0)
                 else:
                     mixer_sum = mixer_local
-                r_mid = hc_write_prefill(r_mat, mixer_sum, inj_attn, T, r_bf16=r_bf16)
+                r_seed = r_out.assign(r_in).reshape(T, c.hc, c.n_embd)
+                r_mid = hc_write_prefill(r_seed, mixer_sum, inj_attn, T, r_bf16=r_bf16)
 
                 r_end = self._run_hc_ffn_moe_tail(
                     r, T, r_mid, inj_attn,
@@ -645,16 +685,19 @@ class PrefillJitExecutor:
         use_gu_had: bool,
         use_d_had: bool,
         sample_pack: _LayerWeightPack,
+        *,
+        parity: int = 0,
     ) -> Any:
         codec = self.engine.cfg.kv.codec
-        key = (T, codec, eff_max_blocks, max_pages, slot_max_idx_blocks, int(use_gu_had), int(use_d_had))
+        p_idx = int(parity) & 1
+        key = (T, codec, eff_max_blocks, max_pages, slot_max_idx_blocks, int(use_gu_had), int(use_d_had), p_idx)
         if key in self._qsa_jits:
             return self._qsa_jits[key]
-        # Evict stale eff_max_blocks bucket for same (T, codec, hadamard) so long sessions
-        # never accumulate multiple ~400-800 MiB QSA prefill JIT graphs in VRAM.
+        # Evict stale eff_max_blocks bucket for same (T, codec, hadamard) across parities so long
+        # sessions never accumulate multiple ~400-800 MiB QSA prefill JIT graphs in VRAM.
         stale_keys = [
             k for k in list(self._qsa_jits.keys())
-            if k[0] == T and k[1] == codec and k[5] == int(use_gu_had) and k[6] == int(use_d_had) and k != key
+            if k[0] == T and k[1] == codec and k[5] == int(use_gu_had) and k[6] == int(use_d_had) and k[2:5] != key[2:5]
         ]
         for d in self.engine.devices:
             Device[d].synchronize()
@@ -671,8 +714,8 @@ class PrefillJitExecutor:
         shapes_r = sample_pack.shapes_per_rank
 
         def _body(*args: Tensor) -> None:
-            # Per rank: 11 (if tp==2) or 9 (if tp==1) dynamic + 24 weights
-            dyn_n = 11 if use_ar else 9
+            # Per rank: 12 (if tp==2) or 10 (if tp==1) dynamic (r_in, r_out, ...) + 24 weights
+            dyn_n = 12 if use_ar else 10
             stride = dyn_n + 24
             per_rank_outs: List[List[Tensor]] = []
             for r in range(tp):
@@ -683,27 +726,28 @@ class PrefillJitExecutor:
                 off = r * stride
                 if use_ar:
                     (
-                        r_work, mbox_pf, tag_b, pos_d, seq_d, tb_d, pt_d,
+                        r_in, r_out, mbox_pf, tag_b, pos_d, seq_d, tb_d, pt_d,
                         kv_l, idx_p, idx_t, idx_d,
-                    ) = args[off : off + 11]
+                    ) = args[off : off + 12]
                     tb = _bump_tag_inplace(tag_b)
                 else:
                     (
-                        r_work, pos_d, seq_d, tb_d, pt_d,
+                        r_in, r_out, pos_d, seq_d, tb_d, pt_d,
                         kv_l, idx_p, idx_t, idx_d,
-                    ) = args[off : off + 9]
+                    ) = args[off : off + 10]
                     mbox_pf, tb = None, None
                 ws = args[off + dyn_n : off + stride]
                 sh = shapes_r[r]
 
-                r_mat = r_work.reshape(T, c.hc, c.n_embd)
+                r_in_mat = r_in.reshape(T, c.hc, c.n_embd)
                 mixed_attn, inj_attn, xq_attn = hc_read_prefill(
-                    r_mat, ws[0].reshape(sh[0]), ws[1], ws[2], T,
+                    r_in_mat, ws[0].reshape(sh[0]), ws[1], ws[2], T,
                     w_inj=ws[3], r_bf16=r_bf16, emit_q8=True, eps=c.rms_eps,
                 )
-                q_full = q8_wmma_prefill(ws[4], xq_attn, q_heads_l * 2 * c.head_dim, c.n_embd, T)
-                k_in = q8_wmma_prefill(ws[5], xq_attn, kv_heads_l * c.head_dim, c.n_embd, T)
-                v_in = q8_wmma_prefill(ws[6], xq_attn, kv_heads_l * c.head_dim, c.n_embd, T)
+                q_full, k_in, v_in = self._proj_qsa_qkv(
+                    ws[4], ws[5], ws[6], xq_attn,
+                    q_heads_l * 2 * c.head_dim, kv_heads_l * c.head_dim, c.n_embd, T,
+                )
 
                 mixed_bf16 = mixed_attn.cast(dtypes.bfloat16)
                 idx_raw = (mixed_bf16 @ ws[10].reshape(sh[10]).T).cast(dtypes.float32).contiguous()
@@ -757,7 +801,8 @@ class PrefillJitExecutor:
                     mixer_sum = gtt_allreduce_q8_unpack_add(pk, mbox_pf, tb, T, c.n_embd, call_id=0)
                 else:
                     mixer_sum = mixer_local
-                r_mid = hc_write_prefill(r_mat, mixer_sum, inj_attn, T, r_bf16=r_bf16)
+                r_seed = r_out.assign(r_in).reshape(T, c.hc, c.n_embd)
+                r_mid = hc_write_prefill(r_seed, mixer_sum, inj_attn, T, r_bf16=r_bf16)
 
                 r_end = self._run_hc_ffn_moe_tail(
                     r, T, r_mid, inj_attn,
@@ -1022,22 +1067,29 @@ class PrefillJitExecutor:
             mm_f32 = multimodal_embeds.astype(np.float32).reshape(-1)
             mm_flats = [_as_flat_realized(Tensor(mm_f32, dtype=dtypes.float32, device=d).realize())[0] for d in eng.devices]
 
-        r_work = self._get_r_work(T, r_bf16)
-        mbox_name = f"prefill_q8_{microbatch_idx & 1}"
-        mbox_pfs = [_as_flat_realized(eng.gtt_cluster.va_table(mbox_name, r))[0] for r in range(tp)] if use_ar else []
+        r_work_pair = self._get_r_work(T, r_bf16)
+        mbox_pf_pair = (
+            (
+                [_as_flat_realized(eng.gtt_cluster.va_table("prefill_q8_0", r))[0] for r in range(tp)],
+                [_as_flat_realized(eng.gtt_cluster.va_table("prefill_q8_1", r))[0] for r in range(tp)],
+            )
+            if use_ar
+            else ([], [])
+        )
         mbox_lms = [_as_flat_realized(eng.gtt_cluster.va_table("lm_head", r))[0] for r in range(tp)] if use_ar else []
         tag_bs = [_as_flat_realized(eng.gtt_cluster.tag_buf(r))[0] for r in range(tp)] if use_ar else []
 
-        # 1. Prologue
+        # 1. Prologue writes r_work_pair[0]
         ran_capture_or_eager = False
         pro_jit = self._get_prologue_jit(T, mm_flats is not None)
         if pro_jit.cnt < 2:
             ran_capture_or_eager = True
+        pro_mbox = mbox_pf_pair[microbatch_idx & 1]
         pro_args: List[Tensor] = []
         for r in range(tp):
-            pro_args.extend([r_work[r], self._emb_weights[r][0], io["toks"][r].flat])
+            pro_args.extend([r_work_pair[0][r], self._emb_weights[r][0], io["toks"][r].flat])
             if use_ar:
-                pro_args.extend([mbox_pfs[r], tag_bs[r]])
+                pro_args.extend([pro_mbox[r], tag_bs[r]])
             if mm_flats is not None:
                 pro_args.append(mm_flats[r])
         pro_jit(*pro_args)
@@ -1046,8 +1098,14 @@ class PrefillJitExecutor:
         tap_bufs = self._get_tap_bufs(T, len(eng._effective_tap_layers)) if need_taps else []
         taps_captured_slots: Dict[int, Tensor] = {}
 
-        # 2. All 48 layers reusing 1 GDN JIT (36x) + 1 QSA JIT (12x) + 1 PLE JIT (1x)
+        # 2. All 48 layers using ping-pong double-buffered GDN JITs (go & 1) and QSA JITs (qo & 1)
+        #    with disjoint parity-indexed r_work[l & 1] -> r_work[(l + 1) & 1] activation buffers
+        #    and alternating GTT prefill_q8_0 / prefill_q8_1 mailboxes to avoid serial hcq_fence drains.
         for l, pack in enumerate(self._layer_packs):
+            r_in = r_work_pair[l & 1]
+            r_out = r_work_pair[(l + 1) & 1]
+            mbox_pfs = mbox_pf_pair[(microbatch_idx + l) & 1] if use_ar else []
+
             if l == c.ple_layer:
                 ple_jit = self._get_ple_jit(T)
                 if ple_jit.cnt < 2:
@@ -1056,7 +1114,7 @@ class PrefillJitExecutor:
                 for r in range(tp):
                     pw = self._ple_weights[r]
                     ple_args.extend([
-                        r_work[r], io["ple"][r].flat, _as_flat_realized(slot.ple_hist[r])[0],
+                        r_in[r], io["ple"][r].flat, _as_flat_realized(slot.ple_hist[r])[0],
                         pw["ple_key"][0], pw["ple_value"][0],
                         pw["ple_norm_key"][0], pw["ple_norm_query"][0], pw["ple_norm_conv"][0],
                     ])
@@ -1067,21 +1125,21 @@ class PrefillJitExecutor:
                 if tap_jit.cnt < 2:
                     ran_capture_or_eager = True
                 first_slot = tap_slots_map[l - 1][0]
-                tap_jit(r_work[0], tap_bufs[first_slot])
+                tap_jit(r_in[0], tap_bufs[first_slot])
                 for s_idx in tap_slots_map[l - 1]:
                     taps_captured_slots[s_idx] = tap_bufs[first_slot]
 
             if pack.is_qsa:
+                qo = pack.ordinal
                 qsa_jit = self._get_qsa_jit(
                     T, eff_max_blocks, slot.max_pages, slot.max_idx_blocks,
-                    pack.use_gu_had, pack.use_d_had, pack,
+                    pack.use_gu_had, pack.use_d_had, pack, parity=(qo & 1),
                 )
                 if qsa_jit.cnt < 2:
                     ran_capture_or_eager = True
                 q_args: List[Tensor] = []
-                qo = pack.ordinal
                 for r in range(tp):
-                    q_args.append(r_work[r])
+                    q_args.extend([r_in[r], r_out[r]])
                     if use_ar:
                         q_args.extend([mbox_pfs[r], tag_bs[r]])
                     q_args.extend([
@@ -1095,20 +1153,31 @@ class PrefillJitExecutor:
                     q_args.extend(pack.flat_weights_per_rank[r])
                 qsa_jit(*q_args)
             else:
-                gdn_jit = self._get_gdn_jit(T, pack.use_gu_had, pack.use_d_had, pack)
+                go = pack.ordinal
+                gdn_jit = self._get_gdn_jit(T, pack.use_gu_had, pack.use_d_had, pack, parity=(go & 1))
                 if gdn_jit.cnt < 2:
                     ran_capture_or_eager = True
                 g_args: List[Tensor] = []
-                go = pack.ordinal
                 for r in range(tp):
                     gdn_st_flat = _as_flat_realized(slot.gdn_states[r][go])[0]
                     gdn_cv_flat = _as_flat_realized(slot.gdn_conv_states[r][go])[0]
-                    g_args.append(r_work[r])
+                    g_args.extend([r_in[r], r_out[r]])
                     if use_ar:
                         g_args.extend([mbox_pfs[r], tag_bs[r]])
                     g_args.extend([gdn_st_flat, gdn_cv_flat])
                     g_args.extend(pack.flat_weights_per_rank[r])
                 gdn_jit(*g_args)
+
+        n_layers_done = len(self._layer_packs)
+        r_final = r_work_pair[n_layers_done & 1]
+        if (n_layers_done - 1) in tap_slots_map:
+            tap_jit = self._get_tap_jit(T)
+            if tap_jit.cnt < 2:
+                ran_capture_or_eager = True
+            first_slot = tap_slots_map[n_layers_done - 1][0]
+            tap_jit(r_final[0], tap_bufs[first_slot])
+            for s_idx in tap_slots_map[n_layers_done - 1]:
+                taps_captured_slots[s_idx] = tap_bufs[first_slot]
 
         # 3. Epilogue
         epi_jit = self._get_epilogue_jit(T, greedy_lm, cap_r_fin)
@@ -1117,7 +1186,7 @@ class PrefillJitExecutor:
         epi_args: List[Tensor] = []
         for r in range(tp):
             ow = self._out_weights[r]
-            epi_args.append(r_work[r])
+            epi_args.append(r_final[r])
             if use_ar:
                 epi_args.extend([mbox_lms[r], tag_bs[r]])
             epi_args.extend([
@@ -1192,6 +1261,8 @@ class PrefillJitExecutor:
         is_mtp_drafter = eng._is_mtp_drafter_obj(eng.drafter)
 
         for idx, (sid, chunk, pos, is_final) in enumerate(zip(seq_ids, token_chunks, start_positions, is_final_chunk)):
+            if eng._batched_decode is not None:
+                eng._batched_decode._synced_epoch.pop(int(sid), None)
             slot = eng._get_or_create_slot(sid)
             if step_ctrl.kv_page_tables is not None and idx < len(step_ctrl.kv_page_tables):
                 slot.sync_page_table(step_ctrl.kv_page_tables[idx])
@@ -1246,6 +1317,8 @@ class PrefillJitExecutor:
             "n_qsa_jits": len(self._qsa_jits),
             "n_tap_jits": len(self._tap_jits),
             "n_epilogue_jits": len(self._epilogue_jits),
+            "ping_pong_enabled": True,
+            "fused_q8_projections": True,
             "prefill_jit_calls": self._prefill_jit_calls,
             "prefill_jit_ms": self._prefill_jit_ms,
         }

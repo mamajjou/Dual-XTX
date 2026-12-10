@@ -6,8 +6,9 @@ activations (36 bytes per 32 elements: f16 d, f16 s, i8 qs[32]).
 """
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
 from tinygrad import Tensor, dtypes
 from tinygrad.renderer import Estimates
 
@@ -36,6 +37,13 @@ DEV bool q8_cand_better(float va, i32 ia, float vb, i32 ib) {
   if (ia < 0) return false;
   if (ib < 0) return true;
   return (va > vb) || (va == vb && ia < ib);
+}
+// First-K=16 INT8 WMMA with inline zero accumulator (eliminates 8 persistent zero VGPRs on gfx1100)
+DEV i32x8 wmma_i8_i32_zero(i32x4 a, i32x4 b) {
+  i32x8 c;
+  __asm__("v_wmma_i32_16x16x16_iu8 %0, %1, %2, 0 neg_lo:[1,1,0]"
+    : "=v"(c) : "v"(a), "v"(b));
+  return c;
 }
 """
 
@@ -366,11 +374,386 @@ def q8_gemv_t(
 # -----------------------------------------------------------------------------
 
 def _wmma_tile_cfg(N: int, T: int) -> Tuple[int, int, int]:
-  if N >= 256 and T >= 512:
+  """Select (BM, BT, NT) maximizing 96-CU saturation, wave occupancy, and reuse on gfx1100."""
+  def _nwg(bm: int, bt: int) -> int:
+    return ((N + bm - 1) // bm) * ((T + bt - 1) // bt)
+
+  if N >= 256 and T >= 512 and _nwg(128, 128) >= 384:
     return (128, 128, 256)
-  if N >= 128 and T >= 128:
-    return (128, 64, 256)
-  return (64, 64, 128)
+  if N >= 128 and T >= 256 and _nwg(64, 128) >= 192:
+    return (64, 128, 256)
+  if N >= 128 and T >= 128 and _nwg(64, 64) >= 192:
+    return (64, 64, 128)
+  if _nwg(64, 32) >= 96 or T < 512:
+    return (64, 32, 128)
+  return (64, 16, 128)
+
+
+def _q8_wmma_prefill_multi_src(
+  ns: Tuple[int, ...],
+  K: int,
+  T: int,
+  *,
+  has_bias: Optional[Tuple[bool, ...]] = None,
+  has_residual: Optional[Tuple[bool, ...]] = None,
+  name: str = "q8_wmma_prefill",
+) -> str:
+  """Shared gfx1100 Q8_0 INT8 WMMA prefill kernel generator for 1-, 2-, and 3-way fused projections."""
+  k_cnt = len(ns)
+  assert k_cnt in (1, 2, 3), f"Expected 1..3 projections, got {k_cnt}"
+  assert K >= 32 and K % 32 == 0 and T >= 1 and all(n >= 1 for n in ns)
+  hb = has_bias if has_bias is not None else (False,) * k_cnt
+  hr = has_residual if has_residual is not None else (False,) * k_cnt
+  assert len(hb) == k_cnt and len(hr) == k_cnt
+
+  N_TOT = sum(ns)
+  NB = K // 32
+  ROW_BYTES = NB * Q8_0_BLOCK_BYTES
+  X_ROW_BYTES = NB * Q8_1_BLOCK_BYTES
+  BM, BT, NT = _wmma_tile_cfg(N_TOT, T)
+  NW = NT // 32
+  WM = 4 if (BM == 128 or (BT == 16 and NT == 128)) else 2
+  WT = NW // WM
+  RT = BM // (WM * 16)
+  TT = BT // (WT * 16)
+  NM = (N_TOT + BM - 1) // BM
+  NTT = (T + BT - 1) // BT
+  GRP_M = min(8, NM)
+
+  need_n_chk = (N_TOT % BM) != 0
+  need_t_chk = (T % BT) != 0
+  vec4_ep = all((n % 4) == 0 for n in ns)
+
+  # Double-buffered XOR-swizzled LDS staging with u16 scales & dummy slots (branchless K-loop)
+  LDS_A = BM * 32 + 32
+  LDS_B = BT * 32 + 32
+  STAGE_BYTES = (LDS_A + LDS_B + (BM + BT + 4) * 2 + 15) & ~15
+  EP_STRIDE = 20 if vec4_ep else 17
+  EP_BYTES = NW * 16 * EP_STRIDE * 4
+  TOTAL_LDS = max(2 * STAGE_BYTES, EP_BYTES)
+
+  a_t_per_row = NT // BM
+  a_sh = 1 if a_t_per_row == 2 else 2
+  a_act_cond = "true" if a_t_per_row == 2 else "((t & 2u) == 0u)"
+
+  b_t_per_row = NT // BT
+  b_sh = 1 if b_t_per_row == 2 else (2 if b_t_per_row == 4 else 3)
+  b_act_cond = "true" if b_t_per_row == 2 else ("((t & 2u) == 0u)" if b_t_per_row == 4 else "((t & 6u) == 0u)")
+
+  params: List[str] = [f"float* __restrict__ y{i}" for i in range(k_cnt)]
+  params += [f"const u8* __restrict__ W{i}" for i in range(k_cnt)]
+  params.append("const u8* __restrict__ xq")
+  for i in range(k_cnt):
+    if hb[i]:
+      params.append(f"const float* __restrict__ bias{i}")
+  for i in range(k_cnt):
+    if hr[i]:
+      params.append(f"const float* __restrict__ res{i}")
+  sig = ", ".join(params)
+
+  if k_cnt == 1:
+    w_sel = (
+      f"const u32 gar = (row0 + ar < {ns[0]}u) ? (row0 + ar) : ({ns[0] - 1}u);\n"
+      f"  const u8* a_base = W0 + (u64)gar * {ROW_BYTES}ull + 2u + ac * 16u;"
+    )
+  elif k_cnt == 2:
+    w_sel = (
+      f"const u32 r_raw = row0 + ar;\n"
+      f"  const u8* w_ptr;\n"
+      f"  u32 gar;\n"
+      f"  if (r_raw < {ns[0]}u) {{\n"
+      f"    w_ptr = W0; gar = r_raw;\n"
+      f"  }} else {{\n"
+      f"    w_ptr = W1; gar = (r_raw - {ns[0]}u < {ns[1]}u) ? (r_raw - {ns[0]}u) : ({ns[1] - 1}u);\n"
+      f"  }}\n"
+      f"  const u8* a_base = w_ptr + (u64)gar * {ROW_BYTES}ull + 2u + ac * 16u;"
+    )
+  else:
+    w_sel = (
+      f"const u32 r_raw = row0 + ar;\n"
+      f"  const u8* w_ptr;\n"
+      f"  u32 gar;\n"
+      f"  if (r_raw < {ns[0]}u) {{\n"
+      f"    w_ptr = W0; gar = r_raw;\n"
+      f"  }} else if (r_raw < {ns[0] + ns[1]}u) {{\n"
+      f"    w_ptr = W1; gar = r_raw - {ns[0]}u;\n"
+      f"  }} else {{\n"
+      f"    w_ptr = W2; gar = (r_raw - {ns[0] + ns[1]}u < {ns[2]}u) ? (r_raw - {ns[0] + ns[1]}u) : ({ns[2] - 1}u);\n"
+      f"  }}\n"
+      f"  const u8* a_base = w_ptr + (u64)gar * {ROW_BYTES}ull + 2u + ac * 16u;"
+    )
+
+  comp_block = rf"""
+    i32x4 a0[{RT}], a1[{RT}];
+    #pragma unroll
+    for (int rt = 0; rt < {RT}; ++rt) {{
+      const u32 r = wr * {RT * 16}u + (u32)rt * 16u + l16;
+      const u32 c0 = (r >> 2) & 1u;
+      __builtin_memcpy(&a0[rt], curA + r * 32u + c0 * 16u, 16);
+      __builtin_memcpy(&a1[rt], curA + r * 32u + (1u ^ c0) * 16u, 16);
+    }}
+    __builtin_amdgcn_sched_barrier(0);
+    #pragma unroll
+    for (int tt = 0; tt < {TT}; ++tt) {{
+      const u32 tk = wt * {TT * 16}u + (u32)tt * 16u + l16;
+      const u32 c0 = (tk >> 2) & 1u;
+      i32x4 b0, b1;
+      __builtin_memcpy(&b0, curB + tk * 32u + c0 * 16u, 16);
+      __builtin_memcpy(&b1, curB + tk * 32u + (1u ^ c0) * 16u, 16);
+      __builtin_amdgcn_sched_barrier(0);
+      #pragma unroll
+      for (int rt = 0; rt < {RT}; ++rt) {{
+        i32x8 ci = wmma_i8_i32_zero(a0[rt], b0);
+        ci = wmma_i8_i32(a1[rt], b1, ci);
+        u32x2 sw0_h, sw1_h;
+        __builtin_memcpy(&sw0_h, &cur_sws[wr * {RT * 16}u + (u32)rt * 16u + h * 8u], 8);
+        __builtin_memcpy(&sw1_h, &cur_sws[wr * {RT * 16}u + (u32)rt * 16u + h * 8u + 4u], 8);
+        const float sx = f16_to_f32((u32)cur_sxs[tk]);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {{
+          const u32 w0p = (i < 2) ? sw0_h.x : sw0_h.y;
+          const u32 w1p = (i < 2) ? sw1_h.x : sw1_h.y;
+          const float w0 = f16_to_f32((i & 1) ? (w0p >> 16) : w0p);
+          const float w1 = f16_to_f32((i & 1) ? (w1p >> 16) : w1p);
+          acc[rt][tt][0][i] += (float)ci[i]     * (w0 * sx);
+          acc[rt][tt][1][i] += (float)ci[i + 4] * (w1 * sx);
+        }}
+        __asm__ volatile("" : "+v"(acc[rt][tt][0][0]), "+v"(acc[rt][tt][0][1]), "+v"(acc[rt][tt][0][2]), "+v"(acc[rt][tt][0][3]), "+v"(acc[rt][tt][1][0]), "+v"(acc[rt][tt][1][1]), "+v"(acc[rt][tt][1][2]), "+v"(acc[rt][tt][1][3]));
+        __builtin_amdgcn_sched_barrier(0);
+      }}
+      __builtin_amdgcn_sched_barrier(0);
+    }}"""
+
+  k_loop = ""
+  if NB > 1:
+    k_loop = rf"""
+  #pragma clang loop unroll(disable)
+  for (u32 b = 0u; b < {NB - 1}u; ++b) {{
+    u8* curA = (b & 1u) ? As1 : As0; u8* curB = (b & 1u) ? Bs1 : Bs0;
+    u16* cur_sws = (b & 1u) ? sws1 : sws0; u16* cur_sxs = (b & 1u) ? sxs1 : sxs0;
+    u8* nxtA = (b & 1u) ? As0 : As1; u8* nxtB = (b & 1u) ? Bs0 : Bs1;
+    u16* nxt_sws = (b & 1u) ? sws0 : sws1; u16* nxt_sxs = (b & 1u) ? sxs0 : sxs1;
+
+    const u64 woff = (u64)(b + 1u) * 34ull;
+    const u32x4 pwv = ld_u32x4(a_base + woff);
+    const u8* bp = (a_base - 2u) + woff;
+    const u64 off = (u64)bp & 3ull;
+    const u32 pws_raw = ld_u32(bp - off);
+    const u64 xoff = (u64)(b + 1u) * 36ull;
+    const u32x4 pxv = ld_u32x4(b_base + xoff);
+    const u32 pxs_raw = ld_u32((b_base - 4u) + xoff);
+    __builtin_amdgcn_sched_barrier(0);
+    {comp_block}
+    __builtin_amdgcn_sched_barrier(0);
+    __builtin_memcpy(nxtA + a_wr_off, &pwv, 16);
+    const u32 pws_sh = (u32)(((u64)((a_base - 2u) + woff) & 3ull) * 8ull);
+    nxt_sws[apr] = (u16)((pws_raw >> pws_sh) & 0xffffu);
+    __builtin_memcpy(nxtB + b_wr_off, &pxv, 16);
+    nxt_sxs[bpr] = (u16)(pxs_raw & 0xffffu);
+    BAR();
+  }}"""
+
+  any_bias = any(hb)
+  all_bias = all(hb)
+  any_res = any(hr)
+  all_res = all(hr)
+
+  def _ep_route(r_var: str) -> str:
+    lines: List[str] = []
+    if k_cnt == 1:
+      lines.append(f"float* const yo = y0; const u32 loc_r = {r_var}; const u32 y_stride = {ns[0]}u;")
+      if hb[0]:
+        lines.append("const float* const bo = bias0;")
+      if hr[0]:
+        lines.append("const float* const ro = res0;")
+    elif k_cnt == 2:
+      lines.extend([
+        f"const bool in0 = ({r_var} < {ns[0]}u);",
+        "float* const yo = in0 ? y0 : y1;",
+        f"const u32 loc_r = in0 ? {r_var} : ({r_var} - {ns[0]}u);",
+        f"const u32 y_stride = in0 ? {ns[0]}u : {ns[1]}u;",
+      ])
+      if any_bias:
+        b0 = "bias0" if hb[0] else "nullptr"
+        b1 = "bias1" if hb[1] else "nullptr"
+        lines.append(f"const float* const bo = in0 ? {b0} : {b1};")
+      if any_res:
+        r0 = "res0" if hr[0] else "nullptr"
+        r1 = "res1" if hr[1] else "nullptr"
+        lines.append(f"const float* const ro = in0 ? {r0} : {r1};")
+    else:
+      lines.extend([
+        f"const bool in0 = ({r_var} < {ns[0]}u);",
+        f"const bool in1 = (!in0 && {r_var} < {ns[0] + ns[1]}u);",
+        "float* const yo = in0 ? y0 : (in1 ? y1 : y2);",
+        f"const u32 loc_r = in0 ? {r_var} : (in1 ? ({r_var} - {ns[0]}u) : ({r_var} - {ns[0] + ns[1]}u));",
+        f"const u32 y_stride = in0 ? {ns[0]}u : (in1 ? {ns[1]}u : {ns[2]}u);",
+      ])
+      if any_bias:
+        b0 = "bias0" if hb[0] else "nullptr"
+        b1 = "bias1" if hb[1] else "nullptr"
+        b2 = "bias2" if hb[2] else "nullptr"
+        lines.append(f"const float* const bo = in0 ? {b0} : (in1 ? {b1} : {b2});")
+      if any_res:
+        r0 = "res0" if hr[0] else "nullptr"
+        r1 = "res1" if hr[1] else "nullptr"
+        r2 = "res2" if hr[2] else "nullptr"
+        lines.append(f"const float* const ro = in0 ? {r0} : (in1 ? {r1} : {r2});")
+    return "\n      ".join(lines)
+
+  if vec4_ep:
+    if any_bias:
+      if all_bias and not need_n_chk:
+        b_load = "const f32x4 bv = ld_f32x4(bo + loc_r);"
+      elif all_bias and need_n_chk:
+        b_load = f"const f32x4 bv = (r_raw_ep < {N_TOT}u) ? ld_f32x4(bo + loc_r) : (f32x4){{0.0f, 0.0f, 0.0f, 0.0f}};"
+      else:
+        n_guard = f" && r_raw_ep < {N_TOT}u" if need_n_chk else ""
+        b_load = f"const f32x4 bv = (bo != nullptr{n_guard}) ? ld_f32x4(bo + loc_r) : (f32x4){{0.0f, 0.0f, 0.0f, 0.0f}};"
+      b_add = "v += bv;"
+    else:
+      b_load = ""
+      b_add = ""
+
+    if any_res:
+      r_add = "v += ld_f32x4(ro + oi);" if all_res else "if (ro != nullptr) v += ld_f32x4(ro + oi);"
+    else:
+      r_add = ""
+
+    cond_parts: List[str] = []
+    if need_n_chk:
+      cond_parts.append(f"r_raw_ep < {N_TOT}u")
+    if need_t_chk:
+      cond_parts.append(f"tok < {T}u")
+
+    if cond_parts:
+      store_body = f"if ({' && '.join(cond_parts)}) {{ {b_add} {r_add} st_f32x4(yo + oi, v); }}"
+    else:
+      store_body = f"{b_add} {r_add} st_f32x4(yo + oi, v);"
+
+    r_clamp = f"(r_raw_ep < {N_TOT}u) ? r_raw_ep : 0u" if need_n_chk else "r_raw_ep"
+    ep_store = rf"""
+      const u32 r_raw_ep = row0 + wr * {RT * 16}u + (u32)rt * 16u + (lane & 3u) * 4u;
+      const u32 r = {r_clamp};
+      {_ep_route("r")}
+      {b_load}
+      const u32 tk_off = lane >> 2;
+      for (u32 tb = 0u; tb < 16u; tb += 8u) {{
+        const u32 tok = tbase + tb + tk_off;
+        f32x4 v;
+        __builtin_memcpy(&v, ep + (tb + tk_off) * 20u + (lane & 3u) * 4u, 16);
+        const u64 oi = (u64)tok * (u64)y_stride + loc_r;
+        {store_body}
+      }}"""
+  else:
+    if any_bias:
+      b_load = "const float bv = bo[loc_r];" if all_bias else "const float bv = (bo != nullptr) ? bo[loc_r] : 0.0f;"
+      b_add = "v += bv;"
+    else:
+      b_load = ""
+      b_add = ""
+    if any_res:
+      r_add = "v += ro[oi];" if all_res else "if (ro != nullptr) v += ro[oi];"
+    else:
+      r_add = ""
+
+    ep_store = rf"""
+      const u32 r = row0 + wr * {RT * 16}u + (u32)rt * 16u + lane;
+      if (lane < 16u && r < {N_TOT}u) {{
+        {_ep_route("r")}
+        {b_load}
+        for (u32 tk = 0u; tk < 16u; ++tk) {{
+          const u32 tok = tbase + tk;
+          if (tok < {T}u) {{
+            const u64 oi = (u64)tok * (u64)y_stride + loc_r;
+            float v = ep[tk * 17u + lane];
+            {b_add}
+            {r_add}
+            yo[oi] = v;
+          }}
+        }}
+      }}"""
+
+  return _Q8_HEADER + rf"""
+KERNEL({name}, {NT})({sig}) {{
+  __attribute__((shared, aligned(16))) u8 smem[{TOTAL_LDS}];
+  u8* As0 = smem; u8* Bs0 = As0 + {LDS_A}; u16* sws0 = (u16*)(Bs0 + {LDS_B}); u16* sxs0 = sws0 + {BM + 2};
+  u8* As1 = smem + {STAGE_BYTES}; u8* Bs1 = As1 + {LDS_A}; u16* sws1 = (u16*)(Bs1 + {LDS_B}); u16* sxs1 = sws1 + {BM + 2};
+
+  const u32 t = tid();
+  const u32 wid = wg_id();
+  const u32 grp_sz = {GRP_M}u * {NTT}u;
+  const u32 grp_id = wid / grp_sz;
+  const u32 first_m = grp_id * {GRP_M}u;
+  const u32 gm = ({NM}u - first_m < {GRP_M}u) ? ({NM}u - first_m) : {GRP_M}u;
+  const u32 in_grp = wid - grp_id * grp_sz;
+  const u32 m_idx = first_m + (in_grp % gm);
+  const u32 t_idx = in_grp / gm;
+  const u32 row0 = m_idx * {BM}u;
+  const u32 tok0 = t_idx * {BT}u;
+
+  f32x4 acc[{RT}][{TT}][2];
+  #pragma unroll
+  for (int a = 0; a < {RT}; ++a)
+    #pragma unroll
+    for (int b = 0; b < {TT}; ++b)
+      acc[a][b][0] = acc[a][b][1] = (f32x4){{0.0f, 0.0f, 0.0f, 0.0f}};
+
+  const u32 ar_raw = t >> {a_sh}, ac = t & 1u;
+  const bool a_act = {a_act_cond};
+  const u32 ar = a_act ? ar_raw : 0u;
+  const u32 a_wr_off = a_act ? (ar * 32u + (ac ^ ((ar >> 2) & 1u)) * 16u) : ({BM * 32}u);
+  {w_sel}
+  const u32 apr = (a_act && ac == 0u) ? ((ar & ~15u) | ((ar & 1u) << 3) | ((ar & 15u) >> 1)) : {BM}u;
+
+  const u32 br_raw = t >> {b_sh}, bc = t & 1u;
+  const bool b_act = {b_act_cond};
+  const u32 br = b_act ? br_raw : 0u;
+  const u32 b_wr_off = b_act ? (br * 32u + (bc ^ ((br >> 2) & 1u)) * 16u) : ({BT * 32}u);
+  const u32 gbr = (tok0 + br < {T}u) ? (tok0 + br) : ({T - 1}u);
+  const u8* b_base = xq + (u64)gbr * {X_ROW_BYTES}ull + 4u + bc * 16u;
+  const u32 bpr = (b_act && bc == 0u) ? br : {BT}u;
+
+  {{
+    const u32x4 wv = ld_u32x4(a_base);
+    __builtin_memcpy(As0 + a_wr_off, &wv, 16);
+    sws0[apr] = (u16)q8_ld_u16_g(a_base - 2u);
+    const u32x4 xv = ld_u32x4(b_base);
+    __builtin_memcpy(Bs0 + b_wr_off, &xv, 16);
+    sxs0[bpr] = (u16)(ld_u32(b_base - 4u) & 0xffffu);
+  }}
+  BAR();
+
+  const u32 lane = lane_id();
+  const u32 wave = __builtin_amdgcn_readfirstlane(t >> 5);
+  const u32 wr = wave / {WT}u, wt = wave % {WT}u;
+  const u32 l16 = lane & 15u, h = lane >> 4;
+{k_loop}
+  {{
+    const u32 b = {NB - 1}u;
+    u8* curA = (b & 1u) ? As1 : As0; u8* curB = (b & 1u) ? Bs1 : Bs0;
+    u16* cur_sws = (b & 1u) ? sws1 : sws0; u16* cur_sxs = (b & 1u) ? sxs1 : sxs0;
+    {comp_block}
+  }}
+
+  float* ep = (float*)smem + wave * (16u * {EP_STRIDE}u);
+  #pragma unroll
+  for (int tt = 0; tt < {TT}; ++tt) {{
+    const u32 tbase = tok0 + wt * {TT * 16}u + (u32)tt * 16u;
+    #pragma unroll
+    for (int rt = 0; rt < {RT}; ++rt) {{
+      BAR();
+      #pragma unroll
+      for (int i = 0; i < 4; ++i) {{
+        ep[l16 * {EP_STRIDE}u + 2u * (u32)i + h]        = acc[rt][tt][0][i];
+        ep[l16 * {EP_STRIDE}u + 2u * ((u32)i + 4u) + h] = acc[rt][tt][1][i];
+      }}
+      BAR();
+      {ep_store}
+    }}
+  }}
+}}
+"""
 
 
 def q8_wmma_prefill_src(
@@ -382,192 +765,104 @@ def q8_wmma_prefill_src(
   has_residual: bool = False,
   name: str = "q8_wmma_prefill",
 ) -> str:
-  assert K % 32 == 0 and T >= 1 and N >= 1
-  NB = K // 32
-  ROW_BYTES = NB * Q8_0_BLOCK_BYTES
-  X_ROW_BYTES = NB * Q8_1_BLOCK_BYTES
-  BM, BT, NT = _wmma_tile_cfg(N, T)
-  NW = NT // 32
-  WM = 4 if BM == 128 else 2
-  WT = NW // WM
-  RT = BM // (WM * 16)
-  TT = BT // (WT * 16)
-  NTT = (T + BT - 1) // BT
+  """Generate gfx1100 HIP source for single-projection raw Q8_0 INT8 WMMA prefill GEMM."""
+  return _q8_wmma_prefill_multi_src(
+    (N,), K, T,
+    has_bias=(has_bias,),
+    has_residual=(has_residual,),
+    name=name,
+  )
 
-  LDS_A = BM * 32
-  LDS_B = BT * 32
-  LDS_SWS = BM * 4
-  LDS_SXS = BT * 4
-  STAGE_BYTES = LDS_A + LDS_B + LDS_SWS + LDS_SXS
-  EP_BYTES = NW * 16 * 17 * 4
-  TOTAL_LDS = max(2 * STAGE_BYTES, EP_BYTES)
 
-  extra_params: List[str] = []
-  if has_bias:
-    extra_params.append("const float* __restrict__ bias")
-  if has_residual:
-    extra_params.append("const float* __restrict__ res")
-  extra_sig = (", " + ", ".join(extra_params)) if extra_params else ""
+def q8_wmma_prefill_fused2_src(
+  N0: int,
+  N1: int,
+  K: int,
+  T: int,
+  *,
+  has_bias0: bool = False,
+  has_bias1: bool = False,
+  has_residual0: bool = False,
+  has_residual1: bool = False,
+  name: str = "q8_wmma_prefill_fused2",
+) -> str:
+  """Generate gfx1100 HIP source for 2-way fused Q8_0 INT8 WMMA prefill GEMM sharing xq_q8_1."""
+  return _q8_wmma_prefill_multi_src(
+    (N0, N1), K, T,
+    has_bias=(has_bias0, has_bias1),
+    has_residual=(has_residual0, has_residual1),
+    name=name,
+  )
 
-  a_decl = "const u32 ar = t >> 1; const u32 ac = t & 1u; const bool a_act = true;" if BM * 2 == NT else "const u32 ar = t >> 2; const u32 ac = t & 1u; const bool a_act = ((t & 2u) == 0u);"
-  if BT * 2 == NT:
-    b_decl = "const u32 br = t >> 1; const u32 bc = t & 1u; const bool b_act = true;"
+
+def q8_wmma_prefill_fused3_src(
+  N0: int,
+  N1: int,
+  N2: int,
+  K: int,
+  T: int,
+  *,
+  has_bias0: bool = False,
+  has_bias1: bool = False,
+  has_bias2: bool = False,
+  has_residual0: bool = False,
+  has_residual1: bool = False,
+  has_residual2: bool = False,
+  name: str = "q8_wmma_prefill_fused3",
+) -> str:
+  """Generate gfx1100 HIP source for 3-way fused Q8_0 INT8 WMMA prefill GEMM sharing xq_q8_1."""
+  return _q8_wmma_prefill_multi_src(
+    (N0, N1, N2), K, T,
+    has_bias=(has_bias0, has_bias1, has_bias2),
+    has_residual=(has_residual0, has_residual1, has_residual2),
+    name=name,
+  )
+
+
+def _q8_wmma_prefill_dispatch(
+  ws: Sequence[Tensor],
+  xq_q8_1: Tensor,
+  ns: Tuple[int, ...],
+  K: int,
+  T: int,
+  biases: Tuple[Optional[Tensor], ...],
+  residuals: Tuple[Optional[Tensor], ...],
+  prefix: str,
+) -> Tuple[Tensor, ...]:
+  """Shared TinyGrad Ops.PROGRAM dispatch for 1-, 2-, and 3-way Q8_0 INT8 WMMA prefill GEMM."""
+  k_cnt = len(ns)
+  assert len(ws) == k_cnt and len(biases) == k_cnt and len(residuals) == k_cnt
+  dev, arch = ws[0].device, get_device_arch(ws[0].device)
+  n_tot = sum(ns)
+  BM, BT, NT = _wmma_tile_cfg(n_tot, T)
+  n_wg = ((n_tot + BM - 1) // BM) * ((T + BT - 1) // BT)
+
+  b_mask = "".join(str(i) for i, b in enumerate(biases) if b is not None)
+  r_mask = "".join(str(i) for i, r in enumerate(residuals) if r is not None)
+  if k_cnt == 1:
+    suffix = ("_b" if b_mask else "") + ("_r" if r_mask else "")
   else:
-    b_decl = "const u32 br = t >> 2; const u32 bc = t & 1u; const bool b_act = ((t & 2u) == 0u);"
+    suffix = (f"_b{b_mask}" if b_mask else "") + (f"_r{r_mask}" if r_mask else "")
+  n_tag = "_".join(str(n) for n in ns)
+  name = f"{prefix}_{n_tag}_{K}_t{T}{suffix}"
+  src = _q8_wmma_prefill_multi_src(
+    ns, K, T,
+    has_bias=tuple(b is not None for b in biases),
+    has_residual=tuple(r is not None for r in residuals),
+    name=name,
+  )
 
-  return _Q8_HEADER + rf"""
-KERNEL({name}, {NT})(float* __restrict__ y, const u8* __restrict__ W, const u8* __restrict__ xq{extra_sig}) {{
-  // Double-buffered XOR-swizzled LDS staging (<=18.4KB -> 3-4 WGs/WGP) + coalesced 64B-sector epilogue
-  __attribute__((shared, aligned(16))) u8 smem[{TOTAL_LDS}];
-  u8* As0 = smem; u8* Bs0 = As0 + {LDS_A}; float* sws0 = (float*)(Bs0 + {LDS_B}); float* sxs0 = sws0 + {BM};
-  u8* As1 = smem + {STAGE_BYTES}; u8* Bs1 = As1 + {LDS_A}; float* sws1 = (float*)(Bs1 + {LDS_B}); float* sxs1 = sws1 + {BM};
-
-  const u32 t = tid();
-  const u32 row0 = (wg_id() / {NTT}u) * {BM}u;
-  const u32 tok0 = (wg_id() % {NTT}u) * {BT}u;
-
-  f32x4 acc[{RT}][{TT}][2];
-  #pragma unroll
-  for (int a = 0; a < {RT}; ++a)
-    #pragma unroll
-    for (int b = 0; b < {TT}; ++b)
-      acc[a][b][0] = acc[a][b][1] = (f32x4){{0.0f, 0.0f, 0.0f, 0.0f}};
-
-  {a_decl}
-  const u32 ac_sw = ac ^ ((ar >> 2) & 1u);
-  const u32 gar = (row0 + ar < {N}u) ? (row0 + ar) : ({N - 1}u);
-  const u8* a_base = W + (u64)gar * {ROW_BYTES}ull;
-  const u32 apr = (ar & ~15u) | ((ar & 1u) << 3) | ((ar & 15u) >> 1);
-
-  {b_decl}
-  const u32 bc_sw = bc ^ ((br >> 2) & 1u);
-  const u32 gbr = (tok0 + br < {T}u) ? (tok0 + br) : ({T - 1}u);
-  const u8* b_base = xq + (u64)gbr * {X_ROW_BYTES}ull;
-
-  // Stage 0 prefetch into LDS buffer 0
-  {{
-    if (a_act) {{
-      const u32x4 wv = ld_u32x4(a_base + 2u + ac * 16u);
-      __builtin_memcpy(As0 + ar * 32u + ac_sw * 16u, &wv, 16);
-      if (ac == 0u) sws0[apr] = f16_to_f32(q8_ld_u16_g(a_base));
-    }}
-    if (b_act) {{
-      const u32x4 xv = ld_u32x4(b_base + 4u + bc * 16u);
-      __builtin_memcpy(Bs0 + br * 32u + bc_sw * 16u, &xv, 16);
-      if (bc == 0u) sxs0[br] = f16_to_f32(ld_u32(b_base) & 0xffffu);
-    }}
-  }}
-  BAR();
-
-  const u32 lane = lane_id();
-  const u32 wave = __builtin_amdgcn_readfirstlane(t >> 5);
-  const u32 wr = wave / {WT}u;
-  const u32 wt = wave % {WT}u;
-  const u32 l16 = lane & 15u;
-  const u32 h = lane >> 4;
-
-  #pragma clang loop unroll(disable)
-  for (u32 b = 0u; b < {NB}u; ++b) {{
-    u8* curA = (b & 1u) ? As1 : As0; u8* curB = (b & 1u) ? Bs1 : Bs0;
-    float* cur_sws = (b & 1u) ? sws1 : sws0; float* cur_sxs = (b & 1u) ? sxs1 : sxs0;
-    u8* nxtA = (b & 1u) ? As0 : As1; u8* nxtB = (b & 1u) ? Bs0 : Bs1;
-    float* nxt_sws = (b & 1u) ? sws0 : sws1; float* nxt_sxs = (b & 1u) ? sxs0 : sxs1;
-
-    u32x4 pwv = {{0,0,0,0}}, pxv = {{0,0,0,0}};
-    float pws = 0.0f, pxs = 0.0f;
-    if (b + 1u < {NB}u) {{
-      if (a_act) {{
-        const u8* bp = a_base + (u64)(b + 1u) * 34ull;
-        pwv = ld_u32x4(bp + 2u + ac * 16u);
-        if (ac == 0u) pws = f16_to_f32(q8_ld_u16_g(bp));
-      }}
-      if (b_act) {{
-        const u8* xp = b_base + (u64)(b + 1u) * 36ull;
-        pxv = ld_u32x4(xp + 4u + bc * 16u);
-        if (bc == 0u) pxs = f16_to_f32(ld_u32(xp) & 0xffffu);
-      }}
-    }}
-    __builtin_amdgcn_sched_barrier(0);
-
-    i32x4 a0[{RT}], a1[{RT}];
-    f32x4 sw0_h[{RT}], sw1_h[{RT}];
-    #pragma unroll
-    for (int rt = 0; rt < {RT}; ++rt) {{
-      const u32 r = wr * {RT * 16}u + (u32)rt * 16u + l16;
-      const u32 c0 = (r >> 2) & 1u;
-      __builtin_memcpy(&a0[rt], curA + r * 32u + c0 * 16u, 16);
-      __builtin_memcpy(&a1[rt], curA + r * 32u + (1u ^ c0) * 16u, 16);
-      __builtin_memcpy(&sw0_h[rt], &cur_sws[wr * {RT * 16}u + (u32)rt * 16u + h * 8u], 16);
-      __builtin_memcpy(&sw1_h[rt], &cur_sws[wr * {RT * 16}u + (u32)rt * 16u + h * 8u + 4u], 16);
-    }}
-
-    #pragma unroll
-    for (int tt = 0; tt < {TT}; ++tt) {{
-      const u32 tk = wt * {TT * 16}u + (u32)tt * 16u + l16;
-      const u32 c0 = (tk >> 2) & 1u;
-      i32x4 b0, b1;
-      __builtin_memcpy(&b0, curB + tk * 32u + c0 * 16u, 16);
-      __builtin_memcpy(&b1, curB + tk * 32u + (1u ^ c0) * 16u, 16);
-      const float sx = cur_sxs[tk];
-      #pragma unroll
-      for (int rt = 0; rt < {RT}; ++rt) {{
-        i32x8 ci = (i32x8){{0, 0, 0, 0, 0, 0, 0, 0}};
-        ci = wmma_i8_i32(a0[rt], b0, ci);
-        ci = wmma_i8_i32(a1[rt], b1, ci);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {{
-          acc[rt][tt][0][i] += (float)ci[i]     * (sw0_h[rt][i] * sx);
-          acc[rt][tt][1][i] += (float)ci[i + 4] * (sw1_h[rt][i] * sx);
-        }}
-      }}
-      __builtin_amdgcn_sched_barrier(0);
-    }}
-
-    if (b + 1u < {NB}u) {{
-      if (a_act) {{
-        __builtin_memcpy(nxtA + ar * 32u + ac_sw * 16u, &pwv, 16);
-        if (ac == 0u) nxt_sws[apr] = pws;
-      }}
-      if (b_act) {{
-        __builtin_memcpy(nxtB + br * 32u + bc_sw * 16u, &pxv, 16);
-        if (bc == 0u) nxt_sxs[br] = pxs;
-      }}
-    }}
-    BAR();
-  }}
-
-  // Coalesced 64B-sector epilogue per 16-row tile
-  float* ep = (float*)smem + wave * (16u * 17u);
-  #pragma unroll
-  for (int tt = 0; tt < {TT}; ++tt) {{
-    const u32 tbase = tok0 + wt * {TT * 16}u + (u32)tt * 16u;
-    #pragma unroll
-    for (int rt = 0; rt < {RT}; ++rt) {{
-      BAR();
-      #pragma unroll
-      for (int i = 0; i < 4; ++i) {{
-        ep[l16 * 17u + 2u * (u32)i + h]        = acc[rt][tt][0][i];
-        ep[l16 * 17u + 2u * ((u32)i + 4u) + h] = acc[rt][tt][1][i];
-      }}
-      BAR();
-      const u32 r = row0 + wr * {RT * 16}u + (u32)rt * 16u + lane;
-      if (lane < 16u && r < {N}u) {{
-        {"const float bv = bias[r];" if has_bias else ""}
-        for (u32 tk = 0u; tk < 16u; ++tk) {{
-          const u32 tok = tbase + tk;
-          if (tok < {T}u) {{
-            const u64 oi = (u64)tok * {N}ull + r;
-            float v = ep[tk * 17u + lane];
-            {"v += bv;" if has_bias else ""}
-            {"v += res[oi];" if has_residual else ""}
-            y[oi] = v;
-          }}
-        }}
-      }}
-    }}
-  }}
-}}
-"""
+  ys = [Tensor.empty(T * n, dtype=dtypes.float32, device=dev) for n in ns]
+  args: List[Tensor] = ys[1:] + [w.reshape(-1) for w in ws] + [xq_q8_1.reshape(-1)]
+  for b in biases:
+    if b is not None:
+      args.append(b.reshape(-1))
+  for r in residuals:
+    if r is not None:
+      args.append(r.reshape(-1))
+  est = Estimates(ops=2 * T * n_tot * K, mem=n_tot * (K // 32) * 34 + T * (K // 32) * 36 + T * n_tot * 4)
+  outs = ys[0].custom_kernel(*args, fxn=make_program_fxn(name, src, n_wg, NT, est, arch))
+  return tuple(outs[i].reshape(T, ns[i]) for i in range(k_cnt))
 
 
 def q8_wmma_prefill(
@@ -580,26 +875,136 @@ def q8_wmma_prefill(
   bias: Optional[Tensor] = None,
   residual: Optional[Tensor] = None,
 ) -> Tensor:
-  """Direct raw Q8_0 INT8 WMMA prefill GEMM (128x64 / 64x64 tiles, v_wmma_i32_16x16x16_iu8_w32)."""
-  dev, arch = w_q8.device, get_device_arch(w_q8.device)
-  BM, BT, NT = _wmma_tile_cfg(N, T)
-  n_wg = ((N + BM - 1) // BM) * ((T + BT - 1) // BT)
-  suffix = ("_b" if bias is not None else "") + ("_r" if residual is not None else "")
-  name = f"q8_wmma_prefill_{N}_{K}_t{T}{suffix}"
-  src = q8_wmma_prefill_src(
-    N, K, T,
-    has_bias=(bias is not None),
-    has_residual=(residual is not None),
-    name=name,
+  """Direct raw Q8_0 INT8 WMMA prefill GEMM (software-pipelined, v_wmma_i32_16x16x16_iu8_w32)."""
+  return _q8_wmma_prefill_dispatch(
+    (w_q8,), xq_q8_1, (N,), K, T, (bias,), (residual,), "q8_wmma_prefill",
+  )[0]
+
+
+def q8_wmma_prefill_fused2(
+  w0_q8: Tensor,
+  w1_q8: Tensor,
+  xq_q8_1: Tensor,
+  N0: int,
+  N1: int,
+  K: int,
+  T: int,
+  *,
+  bias0: Optional[Tensor] = None,
+  bias1: Optional[Tensor] = None,
+  residual0: Optional[Tensor] = None,
+  residual1: Optional[Tensor] = None,
+) -> Tuple[Tensor, Tensor]:
+  """2-way fused Q8_0 INT8 WMMA prefill GEMM sharing xq_q8_1 -> (y0[T, N0], y1[T, N1])."""
+  outs = _q8_wmma_prefill_dispatch(
+    (w0_q8, w1_q8), xq_q8_1, (N0, N1), K, T,
+    (bias0, bias1), (residual0, residual1), "q8_wmma_prefill_fused2",
   )
-  y = Tensor.empty(T * N, dtype=dtypes.float32, device=dev)
-  args: List[Tensor] = [w_q8.reshape(-1), xq_q8_1.reshape(-1)]
+  return outs[0], outs[1]
+
+
+def q8_wmma_prefill_fused3(
+  w0_q8: Tensor,
+  w1_q8: Tensor,
+  w2_q8: Tensor,
+  xq_q8_1: Tensor,
+  N0: int,
+  N1: int,
+  N2: int,
+  K: int,
+  T: int,
+  *,
+  bias0: Optional[Tensor] = None,
+  bias1: Optional[Tensor] = None,
+  bias2: Optional[Tensor] = None,
+  residual0: Optional[Tensor] = None,
+  residual1: Optional[Tensor] = None,
+  residual2: Optional[Tensor] = None,
+) -> Tuple[Tensor, Tensor, Tensor]:
+  """3-way fused Q8_0 INT8 WMMA prefill GEMM sharing xq_q8_1 -> (y0[T, N0], y1[T, N1], y2[T, N2])."""
+  outs = _q8_wmma_prefill_dispatch(
+    (w0_q8, w1_q8, w2_q8), xq_q8_1, (N0, N1, N2), K, T,
+    (bias0, bias1, bias2), (residual0, residual1, residual2), "q8_wmma_prefill_fused3",
+  )
+  return outs[0], outs[1], outs[2]
+
+
+def q8_wmma_prefill_cpu_ref(
+  w_q8: np.ndarray,
+  xq_q8_1: np.ndarray,
+  N: int,
+  K: int,
+  T: int,
+  *,
+  bias: Optional[np.ndarray] = None,
+  residual: Optional[np.ndarray] = None,
+) -> np.ndarray:
+  """Exact CPU reference matching q8_wmma_prefill blockwise integer dot + fp16 scale accumulation."""
+  assert K >= 32 and K % 32 == 0 and N >= 1 and T >= 1
+  nb = K // 32
+  wb = np.ascontiguousarray(w_q8, dtype=np.uint8).reshape(N, nb, Q8_0_BLOCK_BYTES)
+  xb = np.ascontiguousarray(xq_q8_1, dtype=np.uint8).reshape(T, nb, Q8_1_BLOCK_BYTES)
+  dw = np.ascontiguousarray(wb[:, :, :2]).view(np.float16).astype(np.float32).reshape(N, nb)
+  qw = wb[:, :, 2:].view(np.int8).astype(np.int32)  # [N, nb, 32]
+  dx = np.ascontiguousarray(xb[:, :, :2]).view(np.float16).astype(np.float32).reshape(T, nb)
+  qx = xb[:, :, 4:36].view(np.int8).astype(np.int32)  # [T, nb, 32]
+  # Exact per-block i32 dot product matching two v_wmma_i32_16x16x16_iu8 calls
+  ci = np.einsum("tbk,nbk->btn", qx, qw, dtype=np.int32)
+  acc = np.zeros((T, N), dtype=np.float32)
+  for b in range(nb):
+    acc += ci[b].astype(np.float32) * (dx[:, b : b + 1] * dw[None, :, b])
   if bias is not None:
-    args.append(bias.reshape(-1))
+    acc += np.asarray(bias, dtype=np.float32).reshape(1, N)
   if residual is not None:
-    args.append(residual.reshape(-1))
-  est = Estimates(ops=2 * T * N * K, mem=N * (K // 32) * 34 + T * (K // 32) * 36 + T * N * 4)
-  return y.custom_kernel(*args, fxn=make_program_fxn(name, src, n_wg, NT, est, arch))[0].reshape(T, N)
+    acc += np.asarray(residual, dtype=np.float32).reshape(T, N)
+  return acc
+
+
+def q8_wmma_prefill_fused2_cpu_ref(
+  w0_q8: np.ndarray,
+  w1_q8: np.ndarray,
+  xq_q8_1: np.ndarray,
+  N0: int,
+  N1: int,
+  K: int,
+  T: int,
+  *,
+  bias0: Optional[np.ndarray] = None,
+  bias1: Optional[np.ndarray] = None,
+  residual0: Optional[np.ndarray] = None,
+  residual1: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+  """Exact CPU reference matching q8_wmma_prefill_fused2."""
+  return (
+    q8_wmma_prefill_cpu_ref(w0_q8, xq_q8_1, N0, K, T, bias=bias0, residual=residual0),
+    q8_wmma_prefill_cpu_ref(w1_q8, xq_q8_1, N1, K, T, bias=bias1, residual=residual1),
+  )
+
+
+def q8_wmma_prefill_fused3_cpu_ref(
+  w0_q8: np.ndarray,
+  w1_q8: np.ndarray,
+  w2_q8: np.ndarray,
+  xq_q8_1: np.ndarray,
+  N0: int,
+  N1: int,
+  N2: int,
+  K: int,
+  T: int,
+  *,
+  bias0: Optional[np.ndarray] = None,
+  bias1: Optional[np.ndarray] = None,
+  bias2: Optional[np.ndarray] = None,
+  residual0: Optional[np.ndarray] = None,
+  residual1: Optional[np.ndarray] = None,
+  residual2: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+  """Exact CPU reference matching q8_wmma_prefill_fused3."""
+  return (
+    q8_wmma_prefill_cpu_ref(w0_q8, xq_q8_1, N0, K, T, bias=bias0, residual=residual0),
+    q8_wmma_prefill_cpu_ref(w1_q8, xq_q8_1, N1, K, T, bias=bias1, residual=residual1),
+    q8_wmma_prefill_cpu_ref(w2_q8, xq_q8_1, N2, K, T, bias=bias2, residual=residual2),
+  )
 
 
 def q8_linear(
@@ -616,7 +1021,6 @@ def q8_linear(
   if T <= 16:
     return q8_gemv_t(w_q8, xq_q8_1, N, K, T, bias=bias, residual=residual)
   return q8_wmma_prefill(w_q8, xq_q8_1, N, K, T, bias=bias, residual=residual)
-
 
 # -----------------------------------------------------------------------------
 # 4. Vocab-Sharded Streaming Q8_0 LM Head + Exact Local Top-64 / Argmax / DFlash2 Indexed
@@ -1581,6 +1985,8 @@ def get_q8_linear_verification_kernels() -> Dict[str, str]:
     "q8_gemv_t_6144_2560_t8_br": q8_gemv_t_src(6144, 2560, 8, has_bias=True, has_residual=True, name="q8_gemv_t_6144_2560_t8_br"),
     "q8_gemv_t_2560_6144_t16_gtt": q8_gemv_t_src(2560, 6144, 16, write_gtt_mbox=True, call_id=2, name="q8_gemv_t_2560_6144_t16_gtt"),
     "q8_wmma_prefill_6144_2560_t2048": q8_wmma_prefill_src(6144, 2560, 2048, has_residual=True, name="q8_wmma_prefill_6144_2560_t2048"),
+    "q8_wmma_prefill_fused2_320_320_2560_t2048": q8_wmma_prefill_fused2_src(320, 320, 2560, 2048, name="q8_wmma_prefill_fused2_320_320_2560_t2048"),
+    "q8_wmma_prefill_fused3_6144_256_256_2560_t2048": q8_wmma_prefill_fused3_src(6144, 256, 256, 2560, 2048, name="q8_wmma_prefill_fused3_6144_256_256_2560_t2048"),
     "lm_head_q8_topk_s1_v124160_t1": lm_head_q8_topk_stage1_src(124160, 2560, 1, v0=0, n_chunks=384, topk=64, name="lm_head_q8_topk_s1_v124160_t1"),
     "lm_head_q8_topk_s1_v124160_t8": lm_head_q8_topk_stage1_src(124160, 2560, 8, v0=0, n_chunks=256, topk=64, name="lm_head_q8_topk_s1_v124160_t8"),
     "lm_head_topk_merge_t1_gtt": lm_head_topk_merge_src(1, n_chunks=384, topk=64, write_gtt_mbox=True, sorted_chunks=True, name="lm_head_topk_merge_t1_gtt"),

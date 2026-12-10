@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import faulthandler
+import inspect
 import json
 import math
 import os
@@ -376,6 +377,103 @@ def cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def should_trigger_gpu_watchdog(
+    elapsed_s: float,
+    gpu_busy_percents: Sequence[int],
+    idle_streak: int,
+    *,
+    wedge_timeout_s: float = 35.0,
+    min_streak: int = 2,
+) -> Tuple[bool, int]:
+    """Return (should_exit, new_idle_streak) when a step is wedged >35s and any GPU is at 0%."""
+    if elapsed_s <= wedge_timeout_s or not gpu_busy_percents:
+        return False, 0
+    if min(int(b) for b in gpu_busy_percents) == 0:
+        new_streak = int(idle_streak) + 1
+        return new_streak >= int(min_streak), new_streak
+    return False, 0
+
+
+def warmup_serve_engine(engine: FlashNextEngine, serving: ServingEngine) -> List[Tuple[int, int]]:
+    """Warm decode + drafter + prefill JIT graphs (including want_taps=False) without Radix collisions."""
+    from flash_next.scheduler import SamplingParams as _WarmSP
+
+    pf_exec = engine._get_or_create_prefill_jit() if hasattr(engine, "_get_or_create_prefill_jit") else None
+    active_chunk_t = int(getattr(pf_exec, "max_chunk_t", 1024)) if pf_exec is not None else 1024
+    small_chunk_t = 128 if active_chunk_t <= 1024 else 256
+    # Use 2x chunk lengths so TinyJit captures (cnt==2) AND both want_taps=False (chunk 0)
+    # and want_taps=True (chunk 1) paths are warmed for active prefill buckets.
+    warmup_plan: List[Tuple[int, int]] = [
+        (9, 6),
+        (2 * small_chunk_t, 2),
+        (2 * active_chunk_t, 2),
+    ]
+    print(
+        f"[flash-next] warming gfx1100 JIT graphs (T=1,8,{small_chunk_t},{active_chunk_t} want_taps=False/True + drafter)...",
+        flush=True,
+    )
+    for stage_idx, (_wlen, _wout) in enumerate(warmup_plan):
+        fill_tok = 14990 + stage_idx
+        serving.scheduler.submit(
+            [151644, 872, 198] + [fill_tok] * max(1, _wlen - 3),
+            _WarmSP(temperature=0.6, top_p=0.95, top_k=20, max_tokens=_wout),
+        )
+        serving.scheduler.run_until_idle()
+        if hasattr(serving.scheduler.radix_cache, "clear"):
+            serving.scheduler.radix_cache.clear()
+
+    # For active_chunk_t > 1024 (e.g. 2048), also warm an explicit want_taps=False chunk with
+    # greedy_lm=False so Turn 1 multi-chunk prefill never triggers a cold epilogue/IO capture.
+    if (
+        active_chunk_t > 1024
+        and pf_exec is not None
+        and getattr(pf_exec, "_gfx1100_ready", False)
+        and hasattr(serving.scheduler, "kv_pool")
+    ):
+        warm_sid = 999_001
+        slot = engine._get_or_create_slot(warm_sid)
+        try:
+            pages = serving.scheduler.kv_pool.ensure_capacity_for_tokens(warm_sid, active_chunk_t, pin_new=False)
+            with serving.scheduler.kv_pool.pin_active(pages):
+                tables, _ = serving.scheduler.kv_pool.get_batch_page_tables([warm_sid])
+                slot.sync_page_table(tables[0])
+                warm_toks = [151644, 872, 198] + [14999] * max(1, active_chunk_t - 3)
+                pf_exec.run_prefill_forward(slot, warm_toks, 0, greedy_lm=False, want_taps=False)
+        finally:
+            serving.scheduler.kv_pool.free_sequence(warm_sid)
+            engine.release_sequence(warm_sid)
+
+    supports_batched = getattr(engine, "supports_batched_decode_for", None)
+    if callable(supports_batched):
+        max_active = int(getattr(serving.scheduler, "max_active_seqs", 4))
+        submit_kwargs: Dict[str, Any] = {}
+        try:
+            _sub_params = inspect.signature(serving.scheduler.submit).parameters.values()
+            if any(p.name == "eos_token_ids" or p.kind == inspect.Parameter.VAR_KEYWORD for p in _sub_params):
+                submit_kwargs["eos_token_ids"] = ()
+        except (TypeError, ValueError):
+            pass
+        warm_batches = [b for b in (2, 4) if b <= max_active and supports_batched(b)]
+        if warm_batches:
+            print(
+                f"[flash-next] warming batched decode JIT graphs (B={chr(44).join(str(b) for b in warm_batches)})...",
+                flush=True,
+            )
+        for b_warm in warm_batches:
+            for s_i in range(b_warm):
+                base_tok = 14950 + b_warm * 10 + s_i
+                serving.scheduler.submit(
+                    [151644, 872, 198, base_tok, 198, 151645, 198, 151644, 77091],
+                    _WarmSP(temperature=0.6, top_p=0.95, top_k=20, max_tokens=b_warm + 4),
+                    **submit_kwargs,
+                )
+            serving.scheduler.run_until_idle()
+            if hasattr(serving.scheduler.radix_cache, "clear"):
+                serving.scheduler.radix_cache.clear()
+
+    return warmup_plan
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     toml_snippet = generate_router_toml_entry(
         model_id=args.model_id,
@@ -390,16 +488,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     serving = engine.create_serving_engine(model_id=args.model_id)
     if engine.mode == "gfx1100" and engine.use_jit and not getattr(args, "no_warmup", False):
         t_w0 = time.perf_counter()
-        print("[flash-next] warming gfx1100 JIT graphs (T=1,8,128,1024 + drafter)...", flush=True)
-        from flash_next.scheduler import SamplingParams as _WarmSP
-        for _wlen, _wout in ((9, 6), (128, 2), (1024, 2)):
-            serving.scheduler.submit(
-                [151644, 872, 198] + [14990] * max(1, _wlen - 3),
-                _WarmSP(temperature=0.6, top_p=0.95, top_k=20, max_tokens=_wout),
-            )
-            serving.scheduler.run_until_idle()
-        if hasattr(serving.scheduler.radix_cache, "clear"):
-            serving.scheduler.radix_cache.clear()
+        warmup_serve_engine(engine, serving)
         print(f"[flash-next] JIT warmup complete in {time.perf_counter() - t_w0:.1f}s", flush=True)
     stop_requested = threading.Event()
     serving.scheduler.start()
@@ -409,7 +498,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             while not stop_requested.is_set():
                 time.sleep(5.0)
                 st_t = getattr(serving.scheduler, "_step_started_at", None)
-                if st_t is None or (time.perf_counter() - st_t) < 45.0:
+                elapsed_s = (time.perf_counter() - st_t) if st_t is not None else 0.0
+                if st_t is None or elapsed_s <= 35.0:
                     idle_streak = 0
                     continue
                 try:
@@ -419,17 +509,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
                             busy.append(int(f.read().strip()))
                 except Exception:
                     continue
-                if busy and all(b == 0 for b in busy):
-                    idle_streak += 1
-                    if idle_streak >= 3:
-                        print(
-                            f"[flash-next-watchdog] FATAL: scheduler step wedged for {time.perf_counter() - st_t:.1f}s "
-                            f"with GPU busy={busy}% (likely amdgpu reset / hcq_fence hang); exiting for clean restart.",
-                            file=sys.stderr, flush=True,
-                        )
-                        os._exit(2)
-                else:
-                    idle_streak = 0
+                trigger, idle_streak = should_trigger_gpu_watchdog(elapsed_s, busy, idle_streak)
+                if trigger:
+                    print(
+                        f"[flash-next-watchdog] FATAL: scheduler step wedged for {elapsed_s:.1f}s "
+                        f"with GPU busy={busy}% (min={min(busy)}%, likely amdgpu reset / KFD MMU / hcq_fence hang); "
+                        f"exiting for clean restart.",
+                        file=sys.stderr, flush=True,
+                    )
+                    os._exit(2)
         threading.Thread(target=_gpu_hang_watchdog, name="flash-next-gpu-watchdog", daemon=True).start()
     httpd = FlashNextHTTPServer((args.host, args.port), serving, verbose=args.verbose)
     bound_host, bound_port = httpd.server_address

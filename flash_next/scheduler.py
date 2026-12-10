@@ -637,6 +637,13 @@ class ContinuousBatchScheduler:
         if len(batch_states) > max_b:
             batch_states = batch_states[:max_b]
 
+        supports_bd = getattr(self.runner, "supports_batched_decode_for", None)
+        use_batched_no_draft = (
+            len(batch_states) >= 2
+            and callable(supports_bd)
+            and bool(supports_bd(len(batch_states)))
+        )
+
         seq_ids: List[int] = []
         input_tokens_batch: List[List[int]] = []
         positions: List[int] = []
@@ -650,7 +657,11 @@ class ContinuousBatchScheduler:
                 anchor = st.generated_tokens[-1] if st.generated_tokens else (st.prompt_tokens[-1] if st.prompt_tokens else 0)
             pos = st.total_len
             draft_toks: List[int] = []
-            if self.drafter is not None and (len(st.generated_tokens) + 1) < st.sampling.max_tokens:
+            if (
+                not use_batched_no_draft
+                and self.drafter is not None
+                and (len(st.generated_tokens) + 1) < st.sampling.max_tokens
+            ):
                 prop = self.drafter.propose(
                     st.seq_id,
                     anchor,
@@ -722,7 +733,17 @@ class ContinuousBatchScheduler:
                 st.last_tap_hidden = outcome.tap_hiddens[-1]
 
             if self.drafter is not None:
-                self.drafter.commit(st.seq_id, outcome, start_pos)
+                if use_batched_no_draft:
+                    runner_slots = getattr(self.runner, "_seq_slots", None)
+                    if isinstance(runner_slots, dict) and st.seq_id in runner_slots:
+                        new_ctx_pos = int(runner_slots[st.seq_id].model_pos)
+                    else:
+                        new_ctx_pos = max(0, int(start_pos) + len(outcome.accepted_tokens) - 1)
+                    self._sync_drafter_after_batched_step(
+                        self.drafter, st.seq_id, outcome, start_pos, new_ctx_pos
+                    )
+                else:
+                    self.drafter.commit(st.seq_id, outcome, start_pos)
 
             finished = False
             for tok in outcome.accepted_tokens:
@@ -741,6 +762,51 @@ class ContinuousBatchScheduler:
                 self.kv_pool.ensure_capacity_for_tokens(st.seq_id, st.total_len)
 
         self._total_decode_ms += dt_ms
+
+    @staticmethod
+    def _sync_drafter_after_batched_step(
+        drafter: DrafterProtocol,
+        seq_id: int,
+        outcome: VerifyOutcome,
+        start_pos: int,
+        new_ctx_pos: int,
+    ) -> None:
+        """Keep suffix and neural drafter state consistent across B>=2 batched steps."""
+        if getattr(drafter, "name", "") == "none":
+            return
+        if hasattr(drafter, "suffix"):
+            drafter.suffix.commit(seq_id, outcome, start_pos)
+            last_prop = getattr(drafter, "_last_proposal", None)
+            if isinstance(last_prop, dict):
+                last_prop.pop(seq_id, None)
+            last_src = getattr(drafter, "_last_source_kind", None)
+            if isinstance(last_src, dict):
+                last_src.pop(seq_id, None)
+        elif getattr(drafter, "name", "") == "suffix" or hasattr(drafter, "_seqs"):
+            drafter.commit(seq_id, outcome, start_pos)
+
+        neural = getattr(drafter, "neural", drafter)
+        if hasattr(neural, "_seq_slots") and hasattr(neural, "_update_context_gpu"):
+            dslot = neural._seq_slots.get(seq_id)
+            if dslot is not None:
+                dslot.next_ctx_pos = int(new_ctx_pos)
+        if hasattr(neural, "_seq_next_ctx_pos") and isinstance(neural._seq_next_ctx_pos, dict):
+            neural._seq_next_ctx_pos[seq_id] = int(new_ctx_pos)
+            last_prop_n = getattr(neural, "_last_proposal", None)
+            if isinstance(last_prop_n, dict):
+                last_prop_n.pop(seq_id, None)
+        if hasattr(neural, "_seq_slots") and hasattr(neural, "_kv_only_batch"):
+            mslot = neural._seq_slots.get(seq_id)
+            if mslot is not None:
+                mslot.pending_R_bf16 = None
+                mslot.pending_cell = int(new_ctx_pos) - 1
+                mslot.pending_written = True
+        if hasattr(neural, "_last_hidden_by_seq") and isinstance(neural._last_hidden_by_seq, dict):
+            last_prop_m = getattr(neural, "_last_proposal", None)
+            if isinstance(last_prop_m, dict):
+                last_prop_m.pop(seq_id, None)
+            if outcome.last_hidden is not None:
+                neural._last_hidden_by_seq[seq_id] = outcome.last_hidden
 
     def _append_generated_token_unlocked(self, state: SequenceState, token_id: int) -> bool:
         """Append one accepted token, emit stream event, and return True if sequence reached stop."""

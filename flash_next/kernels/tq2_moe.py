@@ -1088,9 +1088,7 @@ KERNEL({name}, 256)(
 
   u32 run = 0u;
   for (u32 b = 0u; b < {n_hist}u; ++b) {{
-    const u32 c = block_cnt[(u64)b * 256ull + t_id];
-    block_off[(u64)b * 256ull + t_id] = run;
-    run += c;
+    run += block_cnt[(u64)b * 256ull + t_id];
   }}
   const u32 c_e = (t_id < {n_local_experts}u) ? run : 0u;
   u32 pc = c_e;
@@ -1110,8 +1108,10 @@ KERNEL({name}, 256)(
   BAR();
   const u32 e_off = s_woff[wave] + (pc - c_e);
   s_start[t_id] = e_off;
+  u32 cur_off = e_off;
   for (u32 b = 0u; b < {n_hist}u; ++b) {{
-    block_off[(u64)b * 256ull + t_id] += e_off;
+    block_off[(u64)b * 256ull + t_id] = cur_off;
+    cur_off += block_cnt[(u64)b * 256ull + t_id];
   }}
   s_key[t_id] = (c_e << 8) | (255u - t_id);
   BAR();
@@ -2210,7 +2210,7 @@ def hadamard128_f16_inplace_src(
   """In-place FP16 Wave32 FWHT-128 over active prefill entries [0, meta_out[1]) of h16 [max_entries, 640]."""
   assert cols % 128 == 0 and max_entries >= 1
   BLK = cols >> 7
-  GRID_X = min(512, (max_entries * BLK + 7) // 8)
+  GRID_X = min(768, (max_entries * BLK + 7) // 8)
   sign_param = ", const float* __restrict__ signs" if has_signs else ""
   return RDNA3_PRELUDE + rf"""
 KERNEL({name}, 256)(
@@ -2243,18 +2243,38 @@ KERNEL({name}, 256)(
 
 
 _NH11P_HELPERS = TQ_LUT_I8_C_DEF + r"""
+#define LDS_BAR() do { \
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+  __builtin_amdgcn_s_barrier(); \
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+} while (0)
+
 DEV f16x16 nh_ld_f16x16(const f16* p) {
   f16x16 v;
   __builtin_memcpy(&v, p, 32);
   return v;
 }
 
+DEV u32 permlanex16_u32(u32 v) {
+  return (u32)__builtin_amdgcn_permlanex16(0, (i32)v, 0x76543210u, 0xfedcba98u, true, false);
+}
+
+DEV u32 u_s(u32 v) {
+  return (u32)__builtin_amdgcn_readfirstlane((i32)v);
+}
+
+DEV float silu_fast_hw(float x) {
+  float e;
+  const float k = -1.4426950408889634f * x;
+  __asm__("v_exp_f32_e32 %0, %1" : "=v"(e) : "v"(k));
+  const float r = __builtin_amdgcn_rcpf(1.0f + e);
+  return (x > 88.0f) ? x : ((x < -88.0f) ? 0.0f : (x * r));
+}
+
 // Decodes 16 weights (4 trellis steps, 32 B into 8 f16x2 words) using 8 KB pre-scaled FP16 LDS LUT.
 DEV void nh_put_32_from_128(
-    u32 w_a, u32 prev_byte, u32 d_raw, const u32* __restrict__ lut32, u32 (&hw)[8]) {
-  const f16 d = __builtin_bit_cast(f16, (u16)(d_raw & 0xffffu));
-  const f16x2 d2 = {d, d};
-    u32 prev = prev_byte;
+    u32 w_a, u32 prev_byte, f16x2 d2, const u32* __restrict__ lut32, u32 (&hw)[8]) {
+  u32 prev = prev_byte;
   #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const u32 b = (w_a >> (8u * (u32)j)) & 0xffu;
@@ -2270,84 +2290,174 @@ DEV void nh_put_32_from_128(
 """
 
 
-def _tq2_moe_wmma_prefill_src(*, is_gu: bool, name: str) -> str:
-  """Persistent WGP work-stealing FP16 WMMA TQ2_T prefill kernel (8-wave M-owned, zero wt LDS, double-buffered bt, 18.25 KB LDS)."""
+def _tq2_moe_wmma_prefill_src(*, is_gu: bool, dm_bf16: bool = True, name: str) -> str:
+  """Persistent WGP work-stealing FP16 WMMA TQ2_T prefill kernel (16 waves/SIMD, half-wave coop dequant, XOR-swizzled 16 KB LDS)."""
   KD = N_EMBD if is_gu else N_FF
   NB = KD // 128
   NS = KD // 32
   NFB = (2 * N_FF // 128) if is_gu else (N_EMBD // 128)
   CTR_IDX = 2 if is_gu else 3
-  HLD = 40
-  out_decl = "f16* __restrict__ h16_out" if is_gu else "float* __restrict__ dm_out"
+  if is_gu:
+    out_decl = "f16* __restrict__ h16_out"
+  else:
+    out_decl = "u16* __restrict__ dm_out" if dm_bf16 else "float* __restrict__ dm_out"
   extra_in = ", const i32* __restrict__ ent_tok" if is_gu else ""
 
   if is_gu:
-    wrow_expr = rf"(blob + ((l16 & 1u) ? {UP_OFF}ull : 0ull) + (u64)(fb * 64u + wave * 8u + (l16 >> 1)) * {GU_ROW_BYTES}ull)"
-    srow_expr = "ent_tok[row0 + ((t_id < nrows) ? t_id : 0u)]"
-    epilogue = rf"""
-      #pragma unroll
-      for (u32 j = 0u; j < 4u; ++j) {{
-        const u32 r = 16u * j + l16;
-        if (r < nrows) {{
-          float hv[8];
-          #pragma unroll
-          for (u32 i = 0u; i < 8u; ++i) {{
-            const float up = permlanex16_f32(acc[j][i]);
-            hv[i] = fast_silu(acc[j][i]) * up;
-          }}
-          if (hi == 0u) {{
-            u32x4 pack4;
-            pack4.x = pack_f16x2((float)f32_to_f16_clamped(hv[0]), (float)f32_to_f16_clamped(hv[1]));
-            pack4.y = pack_f16x2((float)f32_to_f16_clamped(hv[2]), (float)f32_to_f16_clamped(hv[3]));
-            pack4.z = pack_f16x2((float)f32_to_f16_clamped(hv[4]), (float)f32_to_f16_clamped(hv[5]));
-            pack4.w = pack_f16x2((float)f32_to_f16_clamped(hv[6]), (float)f32_to_f16_clamped(hv[7]));
-            __builtin_memcpy(h16_out + (u64)(row0 + r) * {N_FF}ull + fb * 64u + wave * 8u, &pack4, 16);
-          }}
+    woff_expr = rf"(((l16 & 1u) ? {UP_OFF}u : 0u) + (fb * 64u + wave * 8u + (l16 >> 1)) * {GU_ROW_BYTES}u)"
+    srow_load = """
+    if (t_id < 64u) {
+      ((i32*)&bt[1][32][0])[t_id] = ent_tok[row0 + ((t_id < nrows) ? t_id : 0u)];
+    }
+    LDS_BAR();
+    const u32 my_tok = (u32)((const i32*)&bt[1][32][0])[t_id >> 2];"""
+
+    def ep_j(j: int) -> str:
+      return rf"""
+      if ({16 * j}u + lep < nrows) {{
+        u32x4 pack4;
+        {{
+          const float u0 = permlanex16_f32(acc{j}[0]), u1 = permlanex16_f32(acc{j}[1]);
+          pack4.x = pack_f16x2((float)f32_to_f16_clamped(silu_fast_hw(acc{j}[0]) * u0), (float)f32_to_f16_clamped(silu_fast_hw(acc{j}[1]) * u1));
         }}
-      }}"""
-  else:
-    wrow_expr = rf"(blob + {DOWN_OFF}ull + (u64)(fb * 128u + wave * 16u + l16) * {D_ROW_BYTES}ull)"
-    srow_expr = "(i32)(row0 + ((t_id < nrows) ? t_id : 0u))"
-    epilogue = rf"""
-      #pragma unroll
-      for (u32 j = 0u; j < 4u; ++j) {{
-        const u32 r = 16u * j + l16;
-        if (r < nrows) {{
-          f32x4 p;
-          p[0] = shfl_xor_c_f32<16u>((hi == 0u) ? acc[j][4] : acc[j][0]);
-          p[1] = shfl_xor_c_f32<16u>((hi == 0u) ? acc[j][5] : acc[j][1]);
-          p[2] = shfl_xor_c_f32<16u>((hi == 0u) ? acc[j][6] : acc[j][2]);
-          p[3] = shfl_xor_c_f32<16u>((hi == 0u) ? acc[j][7] : acc[j][3]);
-          float* dp = dm_out + (u64)(row0 + r) * {N_EMBD}ull + fb * 128u + wave * 16u + hi * 8u;
-          if (hi == 0u) {{
-            st_f32x4(dp + 0u, (f32x4){{acc[j][0], p[0], acc[j][1], p[1]}});
-            st_f32x4(dp + 4u, (f32x4){{acc[j][2], p[2], acc[j][3], p[3]}});
-          }} else {{
-            st_f32x4(dp + 0u, (f32x4){{p[0], acc[j][4], p[1], acc[j][5]}});
-            st_f32x4(dp + 4u, (f32x4){{p[2], acc[j][6], p[3], acc[j][7]}});
-          }}
+        {{
+          const float u2 = permlanex16_f32(acc{j}[2]), u3 = permlanex16_f32(acc{j}[3]);
+          pack4.y = pack_f16x2((float)f32_to_f16_clamped(silu_fast_hw(acc{j}[2]) * u2), (float)f32_to_f16_clamped(silu_fast_hw(acc{j}[3]) * u3));
         }}
+        {{
+          const float u4 = permlanex16_f32(acc{j}[4]), u5 = permlanex16_f32(acc{j}[5]);
+          pack4.z = pack_f16x2((float)f32_to_f16_clamped(silu_fast_hw(acc{j}[4]) * u4), (float)f32_to_f16_clamped(silu_fast_hw(acc{j}[5]) * u5));
+        }}
+        {{
+          const float u6 = permlanex16_f32(acc{j}[6]), u7 = permlanex16_f32(acc{j}[7]);
+          pack4.w = pack_f16x2((float)f32_to_f16_clamped(silu_fast_hw(acc{j}[6]) * u6), (float)f32_to_f16_clamped(silu_fast_hw(acc{j}[7]) * u7));
+        }}
+        if (hi == 0u) __builtin_memcpy(out_base + ({16 * j}u + lep) * {N_FF}u, &pack4, 16);
       }}"""
 
+    epilogue = rf"""
+      u32 lep = lane & 15u; __asm__("" : "+v"(lep));
+      f16* out_base = h16_out + (u64)row0 * {N_FF}ull + fb * 64u + wave * 8u;
+      {ep_j(0)}{ep_j(1)}{ep_j(2)}{ep_j(3)}"""
+  else:
+    woff_expr = rf"({DOWN_OFF}u + (fb * 128u + wave * 16u + l16) * {D_ROW_BYTES}u)"
+    srow_load = """
+    const u32 my_tok = row0 + (((t_id >> 2) < nrows) ? (t_id >> 2) : 0u);"""
+
+    def ep_j(j: int) -> str:
+      if dm_bf16:
+        store_code = rf"""
+          u32x4 pk;
+          if (hi == 0u) {{
+            pk.x = pack_bf16x2(acc{j}[0], p0); pk.y = pack_bf16x2(acc{j}[1], p1);
+            pk.z = pack_bf16x2(acc{j}[2], p2); pk.w = pack_bf16x2(acc{j}[3], p3);
+          }} else {{
+            pk.x = pack_bf16x2(p0, acc{j}[4]); pk.y = pack_bf16x2(p1, acc{j}[5]);
+            pk.z = pack_bf16x2(p2, acc{j}[6]); pk.w = pack_bf16x2(p3, acc{j}[7]);
+          }}
+          __builtin_memcpy(out_base + ({16 * j}u + lep) * {N_EMBD}u, &pk, 16);"""
+      else:
+        store_code = rf"""
+          float* dp = out_base + ({16 * j}u + lep) * {N_EMBD}u;
+          if (hi == 0u) {{
+            st_f32x4(dp + 0u, (f32x4){{acc{j}[0], p0, acc{j}[1], p1}});
+            st_f32x4(dp + 4u, (f32x4){{acc{j}[2], p2, acc{j}[3], p3}});
+          }} else {{
+            st_f32x4(dp + 0u, (f32x4){{p0, acc{j}[4], p1, acc{j}[5]}});
+            st_f32x4(dp + 4u, (f32x4){{p2, acc{j}[6], p3, acc{j}[7]}});
+          }}"""
+      return rf"""
+      if ({16 * j}u + lep < nrows) {{
+        const float p0 = shfl_xor_c_f32<16u>((hi == 0u) ? acc{j}[4] : acc{j}[0]);
+        const float p1 = shfl_xor_c_f32<16u>((hi == 0u) ? acc{j}[5] : acc{j}[1]);
+        const float p2 = shfl_xor_c_f32<16u>((hi == 0u) ? acc{j}[6] : acc{j}[2]);
+        const float p3 = shfl_xor_c_f32<16u>((hi == 0u) ? acc{j}[7] : acc{j}[3]);
+        {store_code}
+      }}"""
+
+    ptr_ty = "u16*" if dm_bf16 else "float*"
+    epilogue = rf"""
+      u32 lep = lane & 15u; __asm__("" : "+v"(lep));
+      {ptr_ty} out_base = dm_out + (u64)row0 * {N_EMBD}ull + fb * 128u + wave * 16u + hi * 8u;
+      {ep_j(0)}{ep_j(1)}{ep_j(2)}{ep_j(3)}"""
+
+  def q_body(buf_s: str, b_sync_s: str) -> str:
+    return rf"""
+          u32 hw[8];
+          nh_put_32_from_128(w_me, p_me, d2_val, s_lut_f16, hw);
+          u32 other[8];
+          #pragma unroll
+          for (int i = 0; i < 8; ++i) other[i] = permlanex16_u32(hw[i]);
+          f16x16 B0_pre = nh_ld_f16x16(&bt[{buf_s}][0][0] + bt_rd0_off);
+          if (hi) {{
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) __asm__("v_swap_b32 %0, %1" : "+v"(hw[i]), "+v"(other[i]));
+          }}
+          __builtin_amdgcn_sched_barrier(0);
+          {{
+            const f16* bp = &bt[{buf_s}][0][0] + bt_rd0_off;
+            f16x16 A0; __builtin_memcpy(&A0, hw, 32);
+            {{ acc0 = wmma_f16_f32(A0, B0_pre, acc0); __asm__("" : "+v"(acc0)); }}
+            __builtin_amdgcn_sched_barrier(0);
+            if (nrows > 16u) {{ const f16x16 B = nh_ld_f16x16(bp + 512u); acc1 = wmma_f16_f32(A0, B, acc1); }}
+            __builtin_amdgcn_sched_barrier(0);
+            if (nrows > 32u) {{ const f16x16 B = nh_ld_f16x16(bp + 1024u); acc2 = wmma_f16_f32(A0, B, acc2); }}
+            __builtin_amdgcn_sched_barrier(0);
+            if (nrows > 48u) {{ const f16x16 B = nh_ld_f16x16(bp + 1536u); acc3 = wmma_f16_f32(A0, B, acc3); }}
+            __builtin_amdgcn_sched_barrier(0);
+          }}
+          {{
+            const f16* bp = &bt[{buf_s}][0][0] + (bt_rd0_off ^ 16u);
+            f16x16 A1; __builtin_memcpy(&A1, other, 32);
+            {{ const f16x16 B = nh_ld_f16x16(bp); acc0 = wmma_f16_f32(A1, B, acc0); __asm__("" : "+v"(acc0)); }}
+            __builtin_amdgcn_sched_barrier(0);
+            if (nrows > 16u) {{ const f16x16 B = nh_ld_f16x16(bp + 512u); acc1 = wmma_f16_f32(A1, B, acc1); }}
+            __builtin_amdgcn_sched_barrier(0);
+            if (nrows > 32u) {{ const f16x16 B = nh_ld_f16x16(bp + 1024u); acc2 = wmma_f16_f32(A1, B, acc2); }}
+            __builtin_amdgcn_sched_barrier(0);
+            if (nrows > 48u) {{ const f16x16 B = nh_ld_f16x16(bp + 1536u); acc3 = wmma_f16_f32(A1, B, acc3); }}
+            __builtin_amdgcn_sched_barrier(0);
+          }}
+          {b_sync_s}"""
+
+  b0_sync = rf"""
+          {{
+            const u32 br = t_id >> 2, bc_sw = (t_id & 3u) ^ (((br >> 1) & 1u) << 1);
+            if (br < nrows) __builtin_memcpy(&bt[1][br][bc_sw * 8u], &b_cur, 16);
+            const u32 s_abs = kbx * 4u + h * 2u;
+            if ((br < nrows) && (s_abs + 2u < {NS}u)) b_cur = ld_u32x4((const u8*)act + boff + (s_abs + 2u) * 64u);
+            LDS_BAR();
+          }}"""
+  b1_sync = rf"""
+          if (h == 0u || kbx + 1u < {NB}u) {{
+            const u32 br = t_id >> 2, bc_sw = (t_id & 3u) ^ (((br >> 1) & 1u) << 1);
+            if (br < nrows) __builtin_memcpy(&bt[0][br][bc_sw * 8u], &b_cur, 16);
+            const u32 s_abs = kbx * 4u + h * 2u + 1u;
+            if ((br < nrows) && (s_abs + 2u < {NS}u)) b_cur = ld_u32x4((const u8*)act + boff + (s_abs + 2u) * 64u);
+            if (h == 1u) {{
+              const u32 woff_n = woff + (kbx + 1u) * 34u;
+              w_cur = ld_u32x4(blob + woff_n + ((hi == 0u) ? 2u : 18u));
+              if (hi == 0u) d_val = ld_u32(blob + woff_n);
+            }}
+            LDS_BAR();
+          }}"""
+
   return RDNA3_PRELUDE + _NH11P_HELPERS + rf"""
-KERNEL_WPE({name}, 256, 12, 16)(
+KERNEL_WPE({name}, 256, 16, 16)(
     {out_decl},
     const u8* __restrict__ W_experts,
     const f16* __restrict__ act,
     const i32* __restrict__ tiles,
     i32* __restrict__ meta_inout{extra_in}) {{
-  __attribute__((shared)) f16 bt[2][64][{HLD}];
-  __attribute__((shared)) u32 s_lut_f16[2048];
-  __attribute__((shared)) i32 srow[64];
-  __attribute__((shared)) u32 s_work;
+  __attribute__((shared, aligned(16))) f16 bt[2][64][32];
+  __attribute__((shared, aligned(16))) u32 s_lut_f16[2048];
 
   const u32 t_id = tid();
   const u32 lane = lane_id();
-  const u32 wave = __builtin_amdgcn_readfirstlane(t_id >> 5);
+  const u32 wave = u_s(t_id >> 5);
   const u32 l16 = lane & 15u;
   const u32 hi = lane >> 4;
-  const u32 br = t_id >> 2;
-  const u32 bc = t_id & 3u;
+  const u32 bt_rd0_off = (l16 << 5) | ((l16 & 2u) << 3);
 
   for (u32 i = t_id; i < 1024u; i += 256u) {{
     const u32 g = ((const u32*)tq_lut_i8)[i];
@@ -2362,100 +2472,80 @@ KERNEL_WPE({name}, 256, 12, 16)(
     s_lut_f16[2u * i]      = __builtin_bit_cast(u32, lo);
     s_lut_f16[2u * i + 1u] = __builtin_bit_cast(u32, hi2);
   }}
-  BAR();
+  LDS_BAR();
 
-  const u32 n_tiles = (u32)meta_inout[0];
+  const u32 n_tiles = u_s((u32)meta_inout[0]);
   const u32 nwork = n_tiles * {NFB}u;
   u32* work_ctr = (u32*)(meta_inout + {CTR_IDX});
 
   for (;;) {{
-    if (t_id == 0u) s_work = dev_atomic_add_u32(work_ctr, 1u);
-    BAR();
-    const u32 w = s_work;
+    if (t_id == 0u) *(u32*)&bt[1][0][0] = dev_atomic_add_u32(work_ctr, 1u);
+    LDS_BAR();
+    const u32 w = u_s(*(const u32*)&bt[1][0][0]);
     if (w >= nwork) break;
 
     const u32 ti = w / {NFB}u;
     const u32 fb = w - ti * {NFB}u;
-    const u32 e_loc = (u32)tiles[(u64)ti * 4ull + 0ull];
-    const u32 row0  = (u32)tiles[(u64)ti * 4ull + 1ull];
-    const u32 nrows = (u32)tiles[(u64)ti * 4ull + 2ull];
-    if (nrows == 0u) continue;
-
-    if (t_id < 64u) srow[t_id] = {srow_expr};
-    BAR();
+    const u32 e_loc = u_s((u32)tiles[(u64)ti * 4ull + 0ull]);
+    const u32 row0  = u_s((u32)tiles[(u64)ti * 4ull + 1ull]);
+    const u32 nrows = u_s((u32)tiles[(u64)ti * 4ull + 2ull]);
+    if (nrows == 0u) {{ LDS_BAR(); continue; }}
+    {srow_load}
 
     const u8* blob = W_experts + (u64)e_loc * {EXPERT_BLOB_BYTES}ull;
-    const u8* wrow = {wrow_expr};
-    const f16* b_ptr = act + (u64)(u32)srow[br] * {KD}ull + 8u * bc;
+    const u32 woff = {woff_expr};
+    const u32 boff = (my_tok * {KD}u + 8u * (t_id & 3u)) * 2u;
 
-    f32x8 acc[4];
-    acc[0] = acc[1] = acc[2] = acc[3] = (f32x8){{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+    f32x8 acc0 = (f32x8){{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+    f32x8 acc1 = (f32x8){{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+    f32x8 acc2 = (f32x8){{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+    f32x8 acc3 = (f32x8){{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
 
-    const bool j1 = __builtin_amdgcn_readfirstlane((nrows > 16u) ? 1u : 0u) != 0u;
-    const bool j2 = __builtin_amdgcn_readfirstlane((nrows > 32u) ? 1u : 0u) != 0u;
-    const bool j3 = __builtin_amdgcn_readfirstlane((nrows > 48u) ? 1u : 0u) != 0u;
-
-    u32x4 b_cur = ld_u32x4((const u8*)b_ptr);
-    u32x4 w_cur_a = ld_u32x4(wrow + 2u);
-    u32x4 w_cur_b = ld_u32x4(wrow + 18u);
-    u32 d_val = ld_u32(wrow);
-    __builtin_memcpy(&bt[0][br][8u * bc], &b_cur, 16);
-    BAR();
-    if ({NS}u > 1u) b_cur = ld_u32x4((const u8*)(b_ptr + 32u));
+    u32x4 b_cur = {{0u, 0u, 0u, 0u}};
+    if ((t_id >> 2) < nrows) b_cur = ld_u32x4((const u8*)act + boff);
+    u32x4 w_cur = ld_u32x4(blob + woff + ((hi == 0u) ? 2u : 18u));
+    u32 d_val = (hi == 0u) ? ld_u32(blob + woff) : 0u;
+    {{
+      const u32 br = t_id >> 2;
+      const u32 bc_sw = (t_id & 3u) ^ (((br >> 1) & 1u) << 1);
+      if (br < nrows) __builtin_memcpy(&bt[0][br][bc_sw * 8u], &b_cur, 16);
+    }}
+    if (((t_id >> 2) < nrows) && ({NS}u > 1u)) b_cur = ld_u32x4((const u8*)act + boff + 64u);
+    LDS_BAR();
 
     #pragma clang loop unroll(disable)
     for (u32 kbx = 0u; kbx < {NB}u; ++kbx) {{
-      u32x4 w_nxt_a = {{0u, 0u, 0u, 0u}}, w_nxt_b = {{0u, 0u, 0u, 0u}};
-      u32 d_nxt = 0u;
-      if (kbx + 1u < {NB}u) {{
-        const u8* bp_n = wrow + (kbx + 1u) * 34ull;
-        w_nxt_a = ld_u32x4(bp_n + 2u);
-        w_nxt_b = ld_u32x4(bp_n + 18u);
-        d_nxt = ld_u32(bp_n);
-      }}
+      const u32 d_raw = hi ? permlanex16_u32(d_val) : d_val;
+      const f16 d_h = __builtin_bit_cast(f16, (u16)(d_raw & 0xffffu));
+      const f16x2 d2_val = {{d_h, d_h}};
+      u32 prev_end = permlanex16_u32(w_cur.w) >> 24;
 
       #pragma clang loop unroll(disable)
-      for (u32 q32 = 0u; q32 < 4u; ++q32) {{
-        const u32 s_abs = kbx * 4u + q32;
-        const u32 buf = s_abs & 1u;
-        const u32 w0 = (q32 == 0u) ? w_cur_a.x : ((q32 == 1u) ? w_cur_a.z : ((q32 == 2u) ? w_cur_b.x : w_cur_b.z));
-        const u32 w1 = (q32 == 0u) ? w_cur_a.y : ((q32 == 1u) ? w_cur_a.w : ((q32 == 2u) ? w_cur_b.y : w_cur_b.w));
-        const u32 p0 = (q32 == 0u) ? (w_cur_b.w >> 24) : ((q32 == 1u) ? (w_cur_a.y >> 24) : ((q32 == 2u) ? (w_cur_a.w >> 24) : (w_cur_b.y >> 24)));
-        const u32 p1 = w0 >> 24;
-        u32 hw0[8], hw1[8];
-        nh_put_32_from_128(w0, p0, d_val, s_lut_f16, hw0);
-        f16x16 A0;
-        __builtin_memcpy(&A0, hw0, 32);
-        {{ const f16x16 B = nh_ld_f16x16(&bt[buf][l16][0u]); acc[0] = wmma_f16_f32(A0, B, acc[0]); }}
-        __builtin_amdgcn_sched_barrier(0);
-        nh_put_32_from_128(w1, p1, d_val, s_lut_f16, hw1);
-        if (j1) {{ const f16x16 B = nh_ld_f16x16(&bt[buf][16u + l16][0u]); acc[1] = wmma_f16_f32(A0, B, acc[1]); }}
-        __builtin_amdgcn_sched_barrier(0);
-        if (j2) {{ const f16x16 B = nh_ld_f16x16(&bt[buf][32u + l16][0u]); acc[2] = wmma_f16_f32(A0, B, acc[2]); }}
-        __builtin_amdgcn_sched_barrier(0);
-        if (j3) {{ const f16x16 B = nh_ld_f16x16(&bt[buf][48u + l16][0u]); acc[3] = wmma_f16_f32(A0, B, acc[3]); }}
-        __builtin_amdgcn_sched_barrier(0);
-        f16x16 A1;
-        __builtin_memcpy(&A1, hw1, 32);
-        {{ const f16x16 B = nh_ld_f16x16(&bt[buf][l16][16u]); acc[0] = wmma_f16_f32(A1, B, acc[0]); }}
-        __builtin_amdgcn_sched_barrier(0);
-        if (j1) {{ const f16x16 B = nh_ld_f16x16(&bt[buf][16u + l16][16u]); acc[1] = wmma_f16_f32(A1, B, acc[1]); }}
-        __builtin_amdgcn_sched_barrier(0);
-        if (j2) {{ const f16x16 B = nh_ld_f16x16(&bt[buf][32u + l16][16u]); acc[2] = wmma_f16_f32(A1, B, acc[2]); }}
-        __builtin_amdgcn_sched_barrier(0);
-        if (j3) {{ const f16x16 B = nh_ld_f16x16(&bt[buf][48u + l16][16u]); acc[3] = wmma_f16_f32(A1, B, acc[3]); }}
-        __builtin_amdgcn_sched_barrier(0);
-        if (s_abs + 1u < {NS}u) {{
-          __builtin_memcpy(&bt[buf ^ 1u][br][8u * bc], &b_cur, 16);
-          BAR();
-          if (s_abs + 2u < {NS}u) b_cur = ld_u32x4((const u8*)(b_ptr + (s_abs + 2u) * 32u));
+      for (u32 h = 0u; h < 2u; ++h) {{
+        {{
+          const u32 wb_o = permlanex16_u32(w_cur.y);
+          const u32 pb_o = permlanex16_u32(w_cur.x >> 24);
+          const u32 w_me = (hi == 0u) ? w_cur.x : wb_o;
+          const u32 p_me = (hi == 0u) ? prev_end : pb_o;
+          {q_body("0", b0_sync)}
+        }}
+        {{
+          const u32 wb_o = permlanex16_u32(w_cur.w);
+          const u32 pb_o = permlanex16_u32(w_cur.z >> 24);
+          const u32 w_me = (hi == 0u) ? w_cur.z : wb_o;
+          const u32 p_me = (hi == 0u) ? (w_cur.y >> 24) : pb_o;
+          prev_end = w_cur.w >> 24;
+          if (h == 0u) {{
+            w_cur.x = permlanex16_u32(w_cur.x);
+            w_cur.y = permlanex16_u32(w_cur.y);
+            w_cur.z = permlanex16_u32(w_cur.z);
+            w_cur.w = wb_o;
+          }}
+          {q_body("1", b1_sync)}
         }}
       }}
-      w_cur_a = w_nxt_a;
-      w_cur_b = w_nxt_b;
-      d_val = d_nxt;
     }}{epilogue}
-    BAR();
+    LDS_BAR();
   }}
 }}
 """
@@ -2465,36 +2555,93 @@ def tq2_moe_wmma_prefill_gu_src(name: str = "tq2_moe_wmma_prefill_gu") -> str:
   return _tq2_moe_wmma_prefill_src(is_gu=True, name=name)
 
 
-def tq2_moe_wmma_prefill_down_src(name: str = "tq2_moe_wmma_prefill_down") -> str:
-  return _tq2_moe_wmma_prefill_src(is_gu=False, name=name)
+def tq2_moe_wmma_prefill_down_src(
+  name: str = "tq2_moe_wmma_prefill_down",
+  *,
+  dm_bf16: bool = True,
+) -> str:
+  return _tq2_moe_wmma_prefill_src(is_gu=False, dm_bf16=dm_bf16, name=name)
 
 
-def moe_prefill_combine_src(T: int, *, add_shexp: bool = True, name: str = "moe_prefill_combine") -> str:
-  """Zero-atomic 128-bit vectorized gather-combine of local-rank prefill MoE down projections + optional shared expert."""
+def moe_prefill_combine_src(
+  T: int,
+  *,
+  add_shexp: bool = True,
+  dm_bf16: bool = True,
+  name: str = "moe_prefill_combine",
+) -> str:
+  """Zero-atomic coalesced gather-combine of local-rank prefill MoE down projections + optional shared expert.
+
+  Uses 128-thread workgroups caching tok_ent_idx[0..9], top_w[0..9], and sh_logit in LDS once per WG:
+    - T >= 128: (1, T) WGs x 128t (5 chunks/thread = 2560 cols, 10x fewer WGs & metadata loads)
+    - T < 128:  (5, T) WGs x 128t (1 chunk/thread, high CU spread on small prefill)
+  """
+  N_CHUNKS = 1 if T < 128 else 5
+  dm_ty = "const u16* __restrict__ dm" if dm_bf16 else "const float* __restrict__ dm"
   extra_sig = ", const float* __restrict__ shexp_out, const float* __restrict__ sh_logit" if add_shexp else ""
+  sh_lds = "\n  __attribute__((shared)) float s_shg;" if add_shexp else ""
+  sh_init = "\n  if (t_id == 0u) s_shg = fast_sigmoid(sh_logit[tok]);" if add_shexp else ""
+  if dm_bf16:
+    acc_chunk = """
+      const u16* dp = dm + (u64)(u32)ent * {N_EMBD}ull + col0;
+      #pragma unroll
+      for (u32 c = 0u; c < {N_CHUNKS}u; ++c) {{
+        const u32x2 v2 = ld_u32x2((const u8*)(dp + c * 512u));
+        s[c][0] += wk * bf16_to_f32(v2.x);
+        s[c][1] += wk * bf16_to_f32(v2.x >> 16);
+        s[c][2] += wk * bf16_to_f32(v2.y);
+        s[c][3] += wk * bf16_to_f32(v2.y >> 16);
+      }}""".format(N_EMBD=N_EMBD, N_CHUNKS=N_CHUNKS)
+  else:
+    acc_chunk = """
+      const float* dp = dm + (u64)(u32)ent * {N_EMBD}ull + col0;
+      #pragma unroll
+      for (u32 c = 0u; c < {N_CHUNKS}u; ++c) {{
+        s[c] += wk * ld_f32x4(dp + c * 512u);
+      }}""".format(N_EMBD=N_EMBD, N_CHUNKS=N_CHUNKS)
   sh_add = (
-    f"\n  const float shg = fast_sigmoid(sh_logit[tok]);"
-    f"\n  s += shg * ld_f32x4(shexp_out + (u64)tok * {N_EMBD}ull + d);"
+    f"\n  const float shg = s_shg;"
+    f"\n  const float* sp = shexp_out + (u64)tok * {N_EMBD}ull + col0;"
+    f"\n  #pragma unroll"
+    f"\n  for (u32 c = 0u; c < {N_CHUNKS}u; ++c) s[c] += shg * ld_f32x4(sp + c * 512u);"
   ) if add_shexp else ""
   return RDNA3_PRELUDE + rf"""
-KERNEL({name}, 64)(
+KERNEL({name}, 128)(
     float* __restrict__ out,
-    const float* __restrict__ dm,
+    {dm_ty},
     const i32* __restrict__ tok_ent_idx,
     const float* __restrict__ top_w{extra_sig}) {{
+  __attribute__((shared)) i32 s_ent[{TOP_K}];
+  __attribute__((shared)) float s_w[{TOP_K}];{sh_lds}
+  const u32 t_id = tid();
   const u32 tok = wg_id_y();
-  const u32 d = (wg_id() * 64u + tid()) * 4u;
-  if (tok >= {T}u || d >= {N_EMBD}u) return;
+  const u32 col0 = (wg_id() * 128u + t_id) * 4u;
+  if (tok >= {T}u || col0 >= {N_EMBD}u) return;
 
-  f32x4 s = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  if (t_id < {TOP_K}u) {{
+    s_ent[t_id] = tok_ent_idx[(u64)tok * {TOP_K}ull + t_id];
+    s_w[t_id] = top_w[(u64)tok * {TOP_K}ull + t_id];
+  }}{sh_init}
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+
+  f32x4 s[{N_CHUNKS}];
+  #pragma unroll
+  for (u32 c = 0u; c < {N_CHUNKS}u; ++c) s[c] = (f32x4){{0.0f, 0.0f, 0.0f, 0.0f}};
+
   #pragma unroll
   for (u32 k = 0u; k < {TOP_K}u; ++k) {{
-    const i32 ent = tok_ent_idx[(u64)tok * {TOP_K}ull + k];
+    const i32 ent = s_ent[k];
     if (ent >= 0) {{
-      s += top_w[(u64)tok * {TOP_K}ull + k] * ld_f32x4(dm + (u64)(u32)ent * {N_EMBD}ull + d);
+      const float wk = s_w[k];{acc_chunk}
     }}
   }}{sh_add}
-  st_f32x4(out + (u64)tok * {N_EMBD}ull + d, s);
+  float* op = out + (u64)tok * {N_EMBD}ull + col0;
+  #pragma unroll
+  for (u32 c = 0u; c < {N_CHUNKS}u; ++c) {{
+    st_f32x4(op + c * 512u, s[c]);
+  }}
 }}
 """
 
@@ -2596,7 +2743,7 @@ def router_topk_group(
     ent_weight = Tensor.empty(T * TOP_K, dtype=dtypes.float32, device=dev)
     tok_ent_idx = Tensor.empty(T * TOP_K, dtype=dtypes.int32, device=dev)
     if T >= 128:
-      n_hist = 64
+      n_hist = min(32, max(4, 1 << ((T * TOP_K + 639) // 640 - 1).bit_length())) if T < 1024 else (16 if T == 1024 else 32)
       block_cnt = Tensor.empty(n_hist * 256, dtype=dtypes.uint32, device=dev)
       block_off = Tensor.empty(n_hist * 256, dtype=dtypes.uint32, device=dev)
       name_hist = f"moe_prefill_hist_t{T}_e{e_start}"
@@ -2762,6 +2909,7 @@ def tq2_moe_prefill(
   shexp_out: Optional[Tensor] = None,
   sh_logit: Optional[Tensor] = None,
   persistent_wgs: int = 192,
+  dm_bf16: bool = True,
 ) -> Tensor:
   """Full RDNA3 TQ2_T FP16 WMMA Prefill MoE (T=64..4096): FWHT-128 -> WMMA GU -> FWHT-128 -> WMMA Down -> Combine."""
   dev, arch = x.device, get_device_arch(x.device)
@@ -2777,7 +2925,7 @@ def tq2_moe_prefill(
   name_gu = "tq2_moe_wmma_prefill_gu"
   src_gu = tq2_moe_wmma_prefill_gu_src(name=name_gu)
   h16 = Tensor.empty(max_entries * N_FF, dtype=dtypes.float16, device=dev)
-  n_wgs = 288 if persistent_wgs == 192 else persistent_wgs
+  n_wgs = 384 if persistent_wgs == 192 else persistent_wgs
   gu_outs = h16.custom_kernel(
     w_experts.reshape(-1), x16_t, route["tiles"].reshape(-1), route["meta_out"], route["ent_tok"],
     fxn=make_program_fxn(name_gu, src_gu, n_wgs, 256, Estimates(ops=4 * max_entries * N_EMBD * N_FF, mem=max_entries * N_EMBD * 2), arch),
@@ -2788,27 +2936,29 @@ def tq2_moe_prefill(
   name_h2 = f"hadamard128_f16_inplace_e{max_entries}" + ("_s" if has_ds else "")
   src_h2 = hadamard128_f16_inplace_src(max_entries, N_FF, has_signs=has_ds, name=name_h2)
   h2_args = [meta_after_gu] + ([d_signs.reshape(-1)] if has_ds else [])
-  grid_h2 = min(512, (max_entries * (N_FF >> 7) + 7) // 8)
+  grid_h2 = min(768, (max_entries * (N_FF >> 7) + 7) // 8)
   h16_rot = h16_t.custom_kernel(*h2_args, fxn=make_program_fxn(name_h2, src_h2, grid_h2, 256, Estimates(ops=max_entries * N_FF * 10, mem=max_entries * N_FF * 4), arch))[0]
 
-  name_dn = "tq2_moe_wmma_prefill_down"
-  src_dn = tq2_moe_wmma_prefill_down_src(name=name_dn)
-  dm = Tensor.empty(max_entries * N_EMBD, dtype=dtypes.float32, device=dev)
+  name_dn = "tq2_moe_wmma_prefill_down" + ("" if dm_bf16 else "_f32")
+  src_dn = tq2_moe_wmma_prefill_down_src(name=name_dn, dm_bf16=dm_bf16)
+  dm = Tensor.empty(max_entries * N_EMBD, dtype=(dtypes.uint16 if dm_bf16 else dtypes.float32), device=dev)
+  dm_bytes = 2 if dm_bf16 else 4
   dm_t = dm.custom_kernel(
     w_experts.reshape(-1), h16_rot, route["tiles"].reshape(-1), meta_after_gu,
-    fxn=make_program_fxn(name_dn, src_dn, n_wgs, 256, Estimates(ops=2 * max_entries * N_FF * N_EMBD, mem=max_entries * N_EMBD * 4), arch),
+    fxn=make_program_fxn(name_dn, src_dn, n_wgs, 256, Estimates(ops=2 * max_entries * N_FF * N_EMBD, mem=max_entries * N_EMBD * dm_bytes), arch),
   )[0]
 
   add_sh = (shexp_out is not None) and (sh_logit is not None)
-  name_cb = f"moe_prefill_combine_t{T}" + ("_sh" if add_sh else "")
-  src_cb = moe_prefill_combine_src(T, add_shexp=add_sh, name=name_cb)
+  name_cb = f"moe_prefill_combine_t{T}" + ("_sh" if add_sh else "") + ("" if dm_bf16 else "_f32")
+  src_cb = moe_prefill_combine_src(T, add_shexp=add_sh, dm_bf16=dm_bf16, name=name_cb)
   out = Tensor.empty(T * N_EMBD, dtype=dtypes.float32, device=dev)
   cb_args = [dm_t, route["tok_ent_idx"].reshape(-1), route["top_w"].reshape(-1)]
   if add_sh:
     cb_args.extend([shexp_out.reshape(-1), sh_logit.reshape(-1)])
+  cb_grid = (5 if T < 128 else 1, T)
   return out.custom_kernel(
     *cb_args,
-    fxn=make_program_fxn(name_cb, src_cb, ((N_EMBD // 4 + 63) // 64, T), 64, Estimates(ops=T * N_EMBD * TOP_K * 2, mem=T * N_EMBD * 24), arch),
+    fxn=make_program_fxn(name_cb, src_cb, cb_grid, 128, Estimates(ops=T * N_EMBD * TOP_K * 2, mem=T * N_EMBD * (12 if dm_bf16 else 24)), arch),
   )[0].reshape(T, N_EMBD)
 
 
@@ -2833,7 +2983,12 @@ def get_tq2_moe_verification_kernels() -> Dict[str, str]:
     "shexp_down_f32_t8": shexp_down_f32_src(8, 320, apply_gate=True, name="shexp_down_f32_t8"),
     "hadamard128_f32_to_f16_t2048": hadamard128_f32_to_f16_src(2048, N_EMBD, has_signs=True, name="hadamard128_f32_to_f16_t2048"),
     "hadamard128_f16_inplace_e20480": hadamard128_f16_inplace_src(20480, N_FF, has_signs=True, name="hadamard128_f16_inplace_e20480"),
+    "moe_prefill_hist_t2048": moe_prefill_hist_src(2048, e_start=0, n_hist=32, name="moe_prefill_hist_t2048"),
+    "moe_prefill_scan_e0": moe_prefill_scan_sort_tiles_src(n_hist=32, name="moe_prefill_scan_e0"),
+    "moe_prefill_scatter_t2048": moe_prefill_scatter_src(2048, e_start=0, n_hist=32, name="moe_prefill_scatter_t2048"),
     "tq2_moe_wmma_prefill_gu": tq2_moe_wmma_prefill_gu_src(name="tq2_moe_wmma_prefill_gu"),
     "tq2_moe_wmma_prefill_down": tq2_moe_wmma_prefill_down_src(name="tq2_moe_wmma_prefill_down"),
+    "tq2_moe_wmma_prefill_down_f32": tq2_moe_wmma_prefill_down_src(name="tq2_moe_wmma_prefill_down_f32", dm_bf16=False),
+    "moe_prefill_combine_t64_sh": moe_prefill_combine_src(64, add_shexp=True, name="moe_prefill_combine_t64_sh"),
     "moe_prefill_combine_t2048_sh": moe_prefill_combine_src(2048, add_shexp=True, name="moe_prefill_combine_t2048_sh"),
   }

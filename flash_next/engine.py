@@ -1626,36 +1626,51 @@ class SequenceSlotState:
                     ]
         return full_s, full_c
 
-    def _scatter_full_gdn_state(self, full_s: np.ndarray, full_c: np.ndarray) -> None:
-        """Scatter sharding-invariant host GDN + conv arrays back across ranks."""
+    def _scatter_full_gdn_state(
+        self,
+        full_s: np.ndarray,
+        full_c: np.ndarray,
+        *,
+        ops_out: Optional[List[Tensor]] = None,
+        keepalive_out: Optional[List[Any]] = None,
+    ) -> None:
+        """Scatter sharding-invariant host GDN + conv arrays back across ranks in one batched realize."""
         tg_dt = dtypes.float32 if self.gdn_dtype == "fp32" else dtypes.float16
         np_dt = np.float32 if self.gdn_dtype == "fp32" else np.float16
-        qk_full = self.cfg.ssm_k_heads * self.S
+        d_conv_m1 = self.cfg.ssm_d_conv - 1
+        n_heads_c = 2 * self.cfg.ssm_k_heads + self.cfg.ssm_v_heads
+        full_s_arr = np.asarray(full_s, dtype=np_dt)
+        full_c_heads = np.asarray(full_c, dtype=np.float32).reshape(self.n_gdn, n_heads_c, self.S, d_conv_m1)
+        ops: List[Tensor] = [] if ops_out is None else ops_out
+        keep: List[Any] = [] if keepalive_out is None else keepalive_out
+
         for r, dev in enumerate(self.devices):
             spec = self.specs[r]
-            hk_l = len(spec.gdn_k_heads)
-            hv_l = len(spec.gdn_v_heads)
-            qk_l = hk_l * self.S
-            for g in range(self.n_gdn):
-                sr = np.empty((hv_l, self.S, self.S), dtype=np_dt)
-                for li, vh in enumerate(spec.gdn_v_heads):
-                    sr[li] = full_s[g, vh]
-                cr = np.empty((self.c_local, self.cfg.ssm_d_conv - 1), dtype=np.float32)
-                for li, kh in enumerate(spec.gdn_k_heads):
-                    cr[li * self.S : (li + 1) * self.S] = full_c[g, kh * self.S : (kh + 1) * self.S]
-                    cr[qk_l + li * self.S : qk_l + (li + 1) * self.S] = full_c[
-                        g, qk_full + kh * self.S : qk_full + (kh + 1) * self.S
-                    ]
-                for li, vh in enumerate(spec.gdn_v_heads):
-                    cr[2 * qk_l + li * self.S : 2 * qk_l + (li + 1) * self.S] = full_c[
-                        g, 2 * qk_full + vh * self.S : 2 * qk_full + (vh + 1) * self.S
-                    ]
-                if self.mode == "gfx1100":
-                    self.gdn_states[r][g].assign(Tensor(sr, dtype=tg_dt, device=dev)).realize()
-                    self.gdn_conv_states[r][g].assign(Tensor(cr, dtype=dtypes.float32, device=dev)).realize()
-                else:
-                    self.gdn_states[r][g] = sr
-                    self.gdn_conv_states[r][g] = cr
+            vh_idx = np.asarray(spec.gdn_v_heads, dtype=np.intp)
+            kh_idx = np.asarray(spec.gdn_k_heads, dtype=np.intp)
+            sr_all = np.ascontiguousarray(full_s_arr[:, vh_idx], dtype=np_dt)
+            q_all = full_c_heads[:, kh_idx]
+            k_all = full_c_heads[:, self.cfg.ssm_k_heads + kh_idx]
+            v_all = full_c_heads[:, 2 * self.cfg.ssm_k_heads + vh_idx]
+            cr_all = np.ascontiguousarray(
+                np.concatenate([q_all, k_all, v_all], axis=1).reshape(self.n_gdn, self.c_local, d_conv_m1),
+                dtype=np.float32,
+            )
+            if self.mode == "gfx1100":
+                keep.extend([sr_all, cr_all])
+                for g in range(self.n_gdn):
+                    ops.append(self.gdn_states[r][g].assign(Tensor(sr_all[g], dtype=tg_dt, device=dev)))
+                    ops.append(self.gdn_conv_states[r][g].assign(Tensor(cr_all[g], dtype=dtypes.float32, device=dev)))
+            else:
+                for g in range(self.n_gdn):
+                    self.gdn_states[r][g] = sr_all[g].copy()
+                    self.gdn_conv_states[r][g] = cr_all[g].copy()
+
+        if ops_out is None and ops:
+            Tensor.realize(*ops)
+            for dev in self.devices:
+                Device[dev].synchronize()
+            keep.clear()
 
     def snapshot_to_checkpoint(
         self,
@@ -1706,15 +1721,25 @@ class SequenceSlotState:
         )
 
     def restore_from_checkpoint(self, ckpt: RecurrentCheckpoint) -> None:
-        """Restore recurrent state from a host RecurrentCheckpoint onto all ranks."""
+        """Restore recurrent state from a host RecurrentCheckpoint onto all ranks in a single batched realize."""
+        ops_r: List[Tensor] = []
+        keep_r: List[Any] = []
         if ckpt.gdn_state is not None and ckpt.gdn_conv is not None:
-            self._scatter_full_gdn_state(ckpt.gdn_state, ckpt.gdn_conv)
+            self._scatter_full_gdn_state(
+                ckpt.gdn_state,
+                ckpt.gdn_conv,
+                ops_out=(ops_r if self.mode == "gfx1100" else None),
+                keepalive_out=(keep_r if self.mode == "gfx1100" else None),
+            )
         if ckpt.ple_hist is not None:
+            ple_arr = np.ascontiguousarray(ckpt.ple_hist, dtype=np.float32)
+            if self.mode == "gfx1100":
+                keep_r.append(ple_arr)
             for r, dev in enumerate(self.devices):
                 if self.mode == "gfx1100":
-                    self.ple_hist[r].assign(Tensor(ckpt.ple_hist.astype(np.float32), dtype=dtypes.float32, device=dev)).realize()
+                    ops_r.append(self.ple_hist[r].assign(Tensor(ple_arr, dtype=dtypes.float32, device=dev)))
                 else:
-                    self.ple_hist[r] = ckpt.ple_hist.astype(np.float32).copy()
+                    self.ple_hist[r] = ple_arr.copy()
 
         meta = _decode_ckpt_meta(ckpt.dflash2_ring)
         if meta is not None:
@@ -1723,20 +1748,26 @@ class SequenceSlotState:
             deads = meta["idx_deads"]
             qsa_pack = meta["qsa_kv_pack"]
             if self.mode == "gfx1100":
-                ops_r: List[Tensor] = []
+                tails_arr = np.ascontiguousarray(tails, dtype=np.float32) if tails is not None else None
+                deads_arr = np.ascontiguousarray(deads, dtype=np.float32) if deads is not None else None
+                p_u16: Optional[np.ndarray] = None
+                n_blk = 0
+                if qsa_pack is not None:
+                    _, _, p_full = qsa_pack
+                    n_blk = min(self.max_idx_blocks, int(p_full.shape[1]))
+                    if n_blk > 0:
+                        p_u16 = np.ascontiguousarray(p_full[:, :n_blk], dtype=np.uint16)
+                for arr in (tails_arr, deads_arr, p_u16):
+                    if arr is not None:
+                        keep_r.append(arr)
                 for r, dev in enumerate(self.devices):
                     for q in range(self.n_qsa):
-                        if tails is not None:
-                            ops_r.append(self.idx_tail[r][q].assign(Tensor(tails[q], dtype=dtypes.float32, device=dev)))
-                        if deads is not None:
-                            ops_r.append(self.idx_dead[r][q].assign(Tensor(deads[q], dtype=dtypes.float32, device=dev)))
-                        if qsa_pack is not None:
-                            _, _, p_full = qsa_pack
-                            n_blk = min(self.max_idx_blocks, int(p_full.shape[1]))
-                            if n_blk > 0:
-                                ops_r.append(self.idx_pooled_bf16[r][q][:n_blk].assign(Tensor(p_full[q, :n_blk].astype(np.uint16), dtype=dtypes.uint16, device=dev)))
-                if ops_r:
-                    Tensor.realize(*ops_r)
+                        if tails_arr is not None:
+                            ops_r.append(self.idx_tail[r][q].assign(Tensor(tails_arr[q], dtype=dtypes.float32, device=dev)))
+                        if deads_arr is not None:
+                            ops_r.append(self.idx_dead[r][q].assign(Tensor(deads_arr[q], dtype=dtypes.float32, device=dev)))
+                        if p_u16 is not None and n_blk > 0:
+                            ops_r.append(self.idx_pooled_bf16[r][q][:n_blk].assign(Tensor(p_u16[q], dtype=dtypes.uint16, device=dev)))
             else:
                 self.ensure_generic_capacity(ckpt.pos + 64)
                 qsa_pack = meta["qsa_kv_pack"]
@@ -1755,6 +1786,11 @@ class SequenceSlotState:
                             self.qsa_k_cache[r][q][: ckpt.pos] = k_full[q, :, kv_lo:kv_hi, :]
                             self.qsa_v_cache[r][q][: ckpt.pos] = v_full[q, :, kv_lo:kv_hi, :]
                             idx_st.pooled[: p_full.shape[1]] = p_full[q]
+        if self.mode == "gfx1100" and ops_r:
+            Tensor.realize(*ops_r)
+            for dev in self.devices:
+                Device[dev].synchronize()
+            keep_r.clear()
         self.model_pos = int(ckpt.pos)
         self.token_history = self.token_history[: self.model_pos]
         if len(self.token_history) < self.model_pos:
@@ -2890,6 +2926,13 @@ class FlashNextEngine(BackendRunner):
             from flash_next.prefill_jit import PrefillJitExecutor
             self._prefill_jit = PrefillJitExecutor(self, max_chunk_t=1024)
         return self._prefill_jit
+
+    def supports_batched_decode_for(self, batch_size: int) -> bool:
+        """Return True when a decode batch of size `batch_size` routes to BatchedDecodeExecutor."""
+        if self.mode != "gfx1100" or not self.use_jit or int(batch_size) < 2:
+            return False
+        bd = self._get_or_create_batched_decode()
+        return bd is not None and int(batch_size) <= bd.max_slots
 
     def _get_or_create_batched_decode(self) -> Optional[Any]:
         if self.mode != "gfx1100" or not self.use_jit:
@@ -4726,10 +4769,12 @@ class FlashNextEngine(BackendRunner):
             and self.use_jit
             and len(seq_ids) > 1
             and all(len(ts) == 1 for ts in input_tokens)
-            and (self.drafter is None or getattr(self.drafter, "name", "") in ("none", "suffix"))
         ):
             bd = self._get_or_create_batched_decode()
             if bd is not None and len(seq_ids) <= bd.max_slots:
+                for sid in seq_ids:
+                    self._last_R_final_bf16_by_seq.pop(int(sid), None)
+                self._last_R_final_bf16 = None
                 return bd.decode_batch(
                     seq_ids,
                     [int(ts[0]) for ts in input_tokens],
