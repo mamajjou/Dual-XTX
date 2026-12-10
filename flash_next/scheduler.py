@@ -253,6 +253,7 @@ class ContinuousBatchScheduler:
 
         self._lock = threading.RLock()
         self._wakeup = threading.Condition(self._lock)
+        self._stats_snapshot: Optional[Dict[str, Any]] = None
         self._next_seq_id = 1
         self._next_req_num = 1
 
@@ -755,6 +756,7 @@ class ContinuousBatchScheduler:
 
             self._steps += 1
             report.step_ms = (time.perf_counter() - t0) * 1000.0
+            self._stats_snapshot = self._build_stats_unlocked()
             if not (self._active_decode or self._active_prefill or self._channel_rr):
                 self._wakeup.notify_all()
         return report
@@ -856,48 +858,80 @@ class ContinuousBatchScheduler:
     # ------------------------------------------------------------------
     # Telemetry
     # ------------------------------------------------------------------
-    def stats(self) -> Dict[str, Any]:
-        with self._lock:
-            queued_total = sum(len(q) for q in self._channel_queues.values())
-            active_channels = {
-                *(st.channel_id for st in self._active_decode.values()),
-                *(st.channel_id for st in self._active_prefill.values()),
-                *self._channel_queues.keys(),
-            }
-            accept_rate = (
-                self._total_drafts_accepted / self._total_drafts_proposed
-                if self._total_drafts_proposed > 0
-                else 0.0
-            )
-            prefill_tps = (
-                self._total_prefill_tokens / (self._total_prefill_ms / 1000.0)
-                if self._total_prefill_ms > 0
-                else 0.0
-            )
-            decode_tps = (
-                self._total_decode_tokens / (self._total_decode_ms / 1000.0)
-                if self._total_decode_ms > 0
-                else 0.0
-            )
-            return {
-                "steps": self._steps,
-                "worker_alive": bool(self._worker_thread is None or self._worker_thread.is_alive()),
-                "active_decode_seqs": len(self._active_decode),
-                "active_prefill_seqs": len(self._active_prefill),
-                "queued_seqs": queued_total,
-                "active_channels": len(active_channels),
+    def _build_stats_unlocked(self) -> Dict[str, Any]:
+        queued_total = sum(len(q) for q in self._channel_queues.values())
+        active_channels = {
+            *(st.channel_id for st in self._active_decode.values()),
+            *(st.channel_id for st in self._active_prefill.values()),
+            *self._channel_queues.keys(),
+        }
+        accept_rate = (
+            self._total_drafts_accepted / self._total_drafts_proposed
+            if self._total_drafts_proposed > 0
+            else 0.0
+        )
+        prefill_tps = (
+            self._total_prefill_tokens / (self._total_prefill_ms / 1000.0)
+            if self._total_prefill_ms > 0
+            else 0.0
+        )
+        decode_tps = (
+            self._total_decode_tokens / (self._total_decode_ms / 1000.0)
+            if self._total_decode_ms > 0
+            else 0.0
+        )
+        return {
+            "steps": self._steps,
+            "worker_alive": bool(self._worker_thread is None or self._worker_thread.is_alive()),
+            "active_decode_seqs": len(self._active_decode),
+            "active_prefill_seqs": len(self._active_prefill),
+            "queued_seqs": queued_total,
+            "active_channels": len(active_channels),
                 "completed_requests": self._completed,
                 "cancelled_requests": self._cancelled,
-                "total_prefill_tokens": self._total_prefill_tokens,
-                "total_decode_tokens": self._total_decode_tokens,
+            "total_prefill_tokens": self._total_prefill_tokens,
+            "total_decode_tokens": self._total_decode_tokens,
                 "prompt_tokens_per_second": round(prefill_tps, 1),
                 "decode_tokens_per_second": round(decode_tps, 1),
                 "drafts_proposed": self._total_drafts_proposed,
                 "drafts_accepted": self._total_drafts_accepted,
-                "drafter_acceptance_rate": round(accept_rate, 4),
-                "decode_bucket_hist": dict(self._decode_bucket_hist),
-                "prefill_bucket_hist": dict(self._prefill_bucket_hist),
-            }
+            "drafter_acceptance_rate": round(accept_rate, 4),
+            "decode_bucket_hist": dict(self._decode_bucket_hist),
+            "prefill_bucket_hist": dict(self._prefill_bucket_hist),
+        }
+
+    def stats(self) -> Dict[str, Any]:
+        if self._lock.acquire(blocking=False):
+            try:
+                snap = self._build_stats_unlocked()
+                self._stats_snapshot = snap
+                return dict(snap)
+            finally:
+                self._lock.release()
+        snap = self._stats_snapshot
+        if snap is not None:
+            out = dict(snap)
+            out["worker_alive"] = bool(self._worker_thread is None or self._worker_thread.is_alive())
+            return out
+        return {
+            "steps": self._steps,
+            "worker_alive": bool(self._worker_thread is None or self._worker_thread.is_alive()),
+            "active_decode_seqs": 0,
+            "active_prefill_seqs": 0,
+            "queued_seqs": 0,
+            "active_channels": 0,
+            "completed_reqs": self._completed,
+            "cancelled_reqs": self._cancelled,
+            "total_prefill_tokens": self._total_prefill_tokens,
+            "total_decode_tokens": self._total_decode_tokens,
+            "total_drafts_proposed": self._total_drafts_proposed,
+            "total_drafts_accepted": self._total_drafts_accepted,
+            "drafter_acceptance_rate": 0.0,
+            "prompt_tokens_per_second": 0.0,
+            "decode_tokens_per_second": 0.0,
+            "decode_bucket_hist": {},
+            "prefill_bucket_hist": {},
+        }
 
 
 # ----------------------------------------------------------------------

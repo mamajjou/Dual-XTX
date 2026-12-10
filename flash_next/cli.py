@@ -12,6 +12,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
 import math
 import os
@@ -406,6 +407,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
             print(f"[flash-next] signal {signum} received; shutting down cleanly...", flush=True)
             threading.Thread(target=httpd.shutdown, name="flash-next-shutdown", daemon=True).start()
 
+    try:
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+    except Exception:
+        pass
     prev_term = signal.signal(signal.SIGTERM, _on_signal)
     prev_int = signal.signal(signal.SIGINT, _on_signal)
     try:
