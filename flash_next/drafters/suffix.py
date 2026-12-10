@@ -434,6 +434,22 @@ class HybridDrafter(BaseDrafter):
             self._last_source_kind[seq_id] = "suffix"
             return prop
 
+        # Case A2: Break-even adaptive bypass — if neural EWMA acceptance drops below T=8 vs T=1 break-even (~22%)
+        # and no suffix match exists, skip neural drafting (falling back to ~95-98 tok/s raw T=1) except on periodic probes.
+        self._bypass_steps = getattr(self, "_bypass_steps", 0)
+        if (
+            self.controller.total_rounds >= 16
+            and self.controller._ema_step_accept < 0.22
+            and not sm.tokens
+        ):
+            self._bypass_steps += 1
+            if (self._bypass_steps % max(16, self.controller.probe_interval)) != 0:
+                draft_ms = (time.perf_counter() - t0) * 1e3
+                prop = DraftProposal(tokens=[], confidences=[], source="bypass_t1", draft_ms=draft_ms)
+                self._last_proposal[seq_id] = prop
+                self._last_source_kind[seq_id] = "bypass"
+                return prop
+
         # Case B: Run neural drafter
         n_prop = self.neural.propose(
             seq_id,

@@ -874,6 +874,7 @@ class PrefillJitExecutor:
         greedy_lm: bool = True,
         microbatch_idx: int = 0,
         multimodal_embeds: Optional[np.ndarray] = None,
+        want_taps: bool = True,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
         """Execute full 48-layer prefill chunk using cached layer-reusable @TinyJit graphs."""
         eng = self.engine
@@ -921,6 +922,8 @@ class PrefillJitExecutor:
                 is_last_sub = (mb_idx == n_subs - 1)
                 sub_toks = tokens[off : off + sub_t]
                 sub_mm = multimodal_embeds[off : off + sub_t] if multimodal_embeds is not None else None
+                # DFlash2 ring buffer holds only the last 512 tokens; skip tap D2H copies on earlier sub-chunks!
+                sub_want_taps = bool(want_taps) and ((T - off) <= 1024 or is_last_sub)
                 if sub_t in canonical_prefill_buckets:
                     sv, si, slh, staps = self.run_prefill_forward(
                         slot,
@@ -929,6 +932,7 @@ class PrefillJitExecutor:
                         greedy_lm=(False if self.max_chunk_t <= 1024 else (greedy_lm if is_last_sub else True)),
                         microbatch_idx=(microbatch_idx + mb_idx) & 1,
                         multimodal_embeds=sub_mm,
+                        want_taps=sub_want_taps,
                     )
                 elif sub_t in (8, 1) and sub_mm is None:
                     # Reuse the exact cached T=8 / T=1 decode @TinyJit graphs (~19.5ms / ~9.6ms)!
@@ -961,7 +965,7 @@ class PrefillJitExecutor:
                 off += sub_t
 
             lh_cat = np.concatenate(lh_parts, axis=0) if lh_parts else np.zeros((0, c.n_embd), dtype=np.float32)
-            taps_cat = np.concatenate(tap_parts, axis=0) if len(tap_parts) == len(sub_sizes) else (tap_parts[-1] if tap_parts else None)
+            taps_cat = np.concatenate(tap_parts, axis=0)[-512:] if tap_parts else None
             if len(rfin_parts) == len(sub_sizes):
                 eng._last_R_final_bf16 = np.concatenate(rfin_parts, axis=0)
             elif rfin_parts:
@@ -999,7 +1003,8 @@ class PrefillJitExecutor:
 
         cap_r_fin = bool(getattr(eng, "_capture_R_final", False))
         need_taps = (
-            bool(eng._effective_tap_layers)
+            bool(want_taps)
+            and bool(eng._effective_tap_layers)
             and (eng.drafter is not None)
             and (getattr(eng.drafter, "name", "") not in ("none", "suffix"))
             and (not cap_r_fin)
@@ -1202,7 +1207,7 @@ class PrefillJitExecutor:
             first_tok: Optional[int] = None
 
             top_v, top_i, last_h_seq, taps = self.run_prefill_forward(
-                slot, chunk, pos, greedy_lm=greedy, multimodal_embeds=mm_arr,
+                slot, chunk, pos, greedy_lm=greedy, multimodal_embeds=mm_arr, want_taps=is_final,
             )
             if eng._last_R_final_bf16 is not None:
                 eng._last_R_final_bf16_by_seq[sid] = eng._last_R_final_bf16

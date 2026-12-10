@@ -587,7 +587,8 @@ class ContinuousBatchScheduler:
             self.kv_pool.promote_sparse_cells(state.seq_id, res.selected_cells, pin=False)
 
         if self.drafter is not None:
-            self.drafter.on_prefill_taps(state.seq_id, token_chunk, res.tap_hiddens, start_pos)
+            tap_start = (end_pos - len(res.tap_hiddens)) if (res.tap_hiddens is not None and len(res.tap_hiddens) > 0) else start_pos
+            self.drafter.on_prefill_taps(state.seq_id, token_chunk, res.tap_hiddens, tap_start)
         if res.last_hidden is not None:
             state.last_hidden = res.last_hidden
         if res.tap_hiddens is not None and len(res.tap_hiddens) > 0:

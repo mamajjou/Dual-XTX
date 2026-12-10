@@ -4000,8 +4000,11 @@ class FlashNextEngine(BackendRunner):
         jit_key: Optional[Any] = None
         if use_pinned_decode_io:
             jit_cache = self._jit_decode_runners
-            # Slot-independent key: ALL concurrent slots share the exact same 48L decode JIT!
-            jit_key = (T, int(emit_snap), int(greedy_lm), microbatch_idx & 1, idx_max_blocks, int(need_taps_hp), int(cap_r_fin))
+            # Zero-arg fast path for slot 0 (~0.05ms dispatch vs ~25ms for 220 dynamic args);
+            # slot-independent dynamic-arg JIT shared by all concurrent slots > 0!
+            use_zero_arg = (slot.slot_idx == 0)
+            slot_mode = 0 if use_zero_arg else 1
+            jit_key = (T, int(emit_snap), int(greedy_lm), microbatch_idx & 1, idx_max_blocks, int(need_taps_hp), int(cap_r_fin), slot_mode)
             if jit_key not in jit_cache:
                 # Synchronize BOTH GPUs before evicting any JIT buffers or calling free_cache()
                 for d in self.devices:
@@ -4009,7 +4012,7 @@ class FlashNextEngine(BackendRunner):
                 stale_dk = [
                     k for k in list(jit_cache.keys())
                     if k[0] == T and k[1] == int(emit_snap) and k[2] == int(greedy_lm)
-                    and k[3] == (microbatch_idx & 1) and k != jit_key
+                    and k[3] == (microbatch_idx & 1) and k[7] == slot_mode and k != jit_key
                 ]
                 for sk in stale_dk:
                     jit_cache.pop(sk, None)
@@ -4061,30 +4064,54 @@ class FlashNextEngine(BackendRunner):
                 self._jit_decode_io[jit_key] = io_entry
                 mm_none: List[Optional[Tensor]] = [None] * self.tp_size
 
-                @TinyJit
-                def _jitted_hp(*s_args: Tensor):
-                    s_bufs = _unpack_slot_args(s_args)
-                    rr, fl = _graph_body(
-                        hp_toks[0].tensor, hp_pos[0].tensor, hp_seq[0].tensor, hp_ple[0].tensor, hp_tb[0].tensor,
-                        hp_toks[1].tensor if self.tp_size == 2 else None,
-                        hp_pos[1].tensor if self.tp_size == 2 else None,
-                        hp_seq[1].tensor if self.tp_size == 2 else None,
-                        hp_ple[1].tensor if self.tp_size == 2 else None,
-                        hp_tb[1].tensor if self.tp_size == 2 else None,
-                        mm_none,
-                        slot_bufs_per_rank=s_bufs,
-                    )
-                    for r_i in range(self.tp_size):
-                        fl.append(hp_lm_v[r_i].tensor.assign(rr[r_i]["lm_v"].reshape(hp_lm_v[r_i].shape)))
-                        fl.append(hp_lm_i[r_i].tensor.assign(rr[r_i]["lm_i"].reshape(hp_lm_i[r_i].shape)))
-                    fl.append(hp_lh.tensor.assign(rr[0]["last_hidden"].reshape(hp_lh.shape)))
-                    if hp_taps is not None and rr[0]["taps"] is not None:
-                        fl.append(hp_taps.tensor.assign(rr[0]["taps"].reshape(hp_taps.shape)))
-                    if hp_rfin is not None and rr[0]["R_final"] is not None:
-                        fl.append(hp_rfin.tensor.assign(rr[0]["R_final"].reshape(hp_rfin.shape)))
-                    Tensor.realize(*fl)
-                    return rr
-                jit_cache[jit_key] = _jitted_hp
+                if use_zero_arg:
+                    @TinyJit
+                    def _jitted_hp0():
+                        rr, fl = _graph_body(
+                            hp_toks[0].tensor, hp_pos[0].tensor, hp_seq[0].tensor, hp_ple[0].tensor, hp_tb[0].tensor,
+                            hp_toks[1].tensor if self.tp_size == 2 else None,
+                            hp_pos[1].tensor if self.tp_size == 2 else None,
+                            hp_seq[1].tensor if self.tp_size == 2 else None,
+                            hp_ple[1].tensor if self.tp_size == 2 else None,
+                            hp_tb[1].tensor if self.tp_size == 2 else None,
+                            mm_none,
+                        )
+                        for r_i in range(self.tp_size):
+                            fl.append(hp_lm_v[r_i].tensor.assign(rr[r_i]["lm_v"].reshape(hp_lm_v[r_i].shape)))
+                            fl.append(hp_lm_i[r_i].tensor.assign(rr[r_i]["lm_i"].reshape(hp_lm_i[r_i].shape)))
+                        fl.append(hp_lh.tensor.assign(rr[0]["last_hidden"].reshape(hp_lh.shape)))
+                        if hp_taps is not None and rr[0]["taps"] is not None:
+                            fl.append(hp_taps.tensor.assign(rr[0]["taps"].reshape(hp_taps.shape)))
+                        if hp_rfin is not None and rr[0]["R_final"] is not None:
+                            fl.append(hp_rfin.tensor.assign(rr[0]["R_final"].reshape(hp_rfin.shape)))
+                        Tensor.realize(*fl)
+                        return rr
+                    jit_cache[jit_key] = _jitted_hp0
+                else:
+                    @TinyJit
+                    def _jitted_hp(*s_args: Tensor):
+                        s_bufs = _unpack_slot_args(s_args)
+                        rr, fl = _graph_body(
+                            hp_toks[0].tensor, hp_pos[0].tensor, hp_seq[0].tensor, hp_ple[0].tensor, hp_tb[0].tensor,
+                            hp_toks[1].tensor if self.tp_size == 2 else None,
+                            hp_pos[1].tensor if self.tp_size == 2 else None,
+                            hp_seq[1].tensor if self.tp_size == 2 else None,
+                            hp_ple[1].tensor if self.tp_size == 2 else None,
+                            hp_tb[1].tensor if self.tp_size == 2 else None,
+                            mm_none,
+                            slot_bufs_per_rank=s_bufs,
+                        )
+                        for r_i in range(self.tp_size):
+                            fl.append(hp_lm_v[r_i].tensor.assign(rr[r_i]["lm_v"].reshape(hp_lm_v[r_i].shape)))
+                            fl.append(hp_lm_i[r_i].tensor.assign(rr[r_i]["lm_i"].reshape(hp_lm_i[r_i].shape)))
+                        fl.append(hp_lh.tensor.assign(rr[0]["last_hidden"].reshape(hp_lh.shape)))
+                        if hp_taps is not None and rr[0]["taps"] is not None:
+                            fl.append(hp_taps.tensor.assign(rr[0]["taps"].reshape(hp_taps.shape)))
+                        if hp_rfin is not None and rr[0]["R_final"] is not None:
+                            fl.append(hp_rfin.tensor.assign(rr[0]["R_final"].reshape(hp_rfin.shape)))
+                        Tensor.realize(*fl)
+                        return rr
+                    jit_cache[jit_key] = _jitted_hp
             else:
                 io_entry = self._jit_decode_io[jit_key]
 
@@ -4094,8 +4121,11 @@ class FlashNextEngine(BackendRunner):
                 io_entry["pos"][r_i].write(pos_np)
                 io_entry["ple"][r_i].write(ple_raw_np)
                 io_entry["tb"][r_i].write(total_blks_np)
-            slot_args = _pack_slot_args(slot)
-            res_ranks = jit_cache[jit_key](*slot_args)
+            if use_zero_arg:
+                res_ranks = jit_cache[jit_key]()
+            else:
+                slot_args = _pack_slot_args(slot)
+                res_ranks = jit_cache[jit_key](*slot_args)
             for d in self.devices:
                 Device[d].synchronize()
         else:
@@ -4298,20 +4328,30 @@ class FlashNextEngine(BackendRunner):
             return to_realize[0] if to_realize else accs[0]
 
         if self.use_jit and slot._last_snap_jit_key is not None:
+            use_zero_arg_rb = (slot.slot_idx == 0)
             rb_key = slot._last_snap_jit_key
             if rb_key not in self._jit_rollback_runners:
                 hp_acc = [_HostPinnedArray(d, (1,), dtypes.int32, np.int32) for d in self.devices]
                 hp_prm = [_HostPinnedArray(d, (2,), dtypes.int32, np.int32) for d in self.devices]
                 self._jit_rollback_io[rb_key] = {"acc": hp_acc, "prm": hp_prm, "_all": hp_acc + hp_prm}
-                @TinyJit
-                def _rb_jit(*s_args: Tensor):
-                    return _rb_body_tensors([a.tensor for a in hp_acc], [p.tensor for p in hp_prm], _unpack_rb_args(s_args))
-                self._jit_rollback_runners[rb_key] = _rb_jit
+                if use_zero_arg_rb:
+                    @TinyJit
+                    def _rb_jit0():
+                        return _rb_body_tensors([a.tensor for a in hp_acc], [p.tensor for p in hp_prm])
+                    self._jit_rollback_runners[rb_key] = _rb_jit0
+                else:
+                    @TinyJit
+                    def _rb_jit(*s_args: Tensor):
+                        return _rb_body_tensors([a.tensor for a in hp_acc], [p.tensor for p in hp_prm], _unpack_rb_args(s_args))
+                    self._jit_rollback_runners[rb_key] = _rb_jit
             rb_io = self._jit_rollback_io[rb_key]
             for r in range(self.tp_size):
                 rb_io["acc"][r].write(acc_np)
                 rb_io["prm"][r].write(prm_np)
-            self._jit_rollback_runners[rb_key](*_pack_rb_args(slot))
+            if use_zero_arg_rb:
+                self._jit_rollback_runners[rb_key]()
+            else:
+                self._jit_rollback_runners[rb_key](*_pack_rb_args(slot))
         else:
             acc_devs = [Tensor(acc_np, dtype=dtypes.int32, device=dev) for dev in self.devices]
             prm_devs = [Tensor(prm_np, dtype=dtypes.int32, device=dev) for dev in self.devices]
@@ -4619,7 +4659,7 @@ class FlashNextEngine(BackendRunner):
                 pf_exec = self._get_or_create_prefill_jit() if (self.use_jit and len(chunk) >= 1) else None
                 if pf_exec is not None and pf_exec._gfx1100_ready:
                     top_v, top_i, last_h_seq, taps = pf_exec.run_prefill_forward(
-                        slot, chunk, pos, greedy_lm=False, multimodal_embeds=mm_arr,
+                        slot, chunk, pos, greedy_lm=False, multimodal_embeds=mm_arr, want_taps=is_final,
                     )
                 else:
                     top_v, top_i, last_h_seq, taps = self._run_gfx1100_forward(
