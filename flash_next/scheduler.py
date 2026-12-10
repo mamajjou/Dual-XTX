@@ -273,6 +273,7 @@ class ContinuousBatchScheduler:
         # Background serving loop state
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
+        self._step_started_at: Optional[float] = None
 
         # Aggregate telemetry
         self._steps = 0
@@ -775,7 +776,14 @@ class ContinuousBatchScheduler:
     def step(self) -> StepReport:
         """Advance scheduler by one continuous-batching step (admit + decode + interleaved prefill)."""
         t0 = time.perf_counter()
+        self._step_started_at = t0
         report = StepReport()
+        try:
+            return self._step_inner(t0, report)
+        finally:
+            self._step_started_at = None
+
+    def _step_inner(self, t0: float, report: StepReport) -> StepReport:
         with self._lock:
             self._drain_ingress_unlocked()
             report.admitted_req_ids = self._admit_waiting_unlocked()

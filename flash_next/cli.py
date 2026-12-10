@@ -401,7 +401,36 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if hasattr(serving.scheduler.radix_cache, "clear"):
             serving.scheduler.radix_cache.clear()
         print(f"[flash-next] JIT warmup complete in {time.perf_counter() - t_w0:.1f}s", flush=True)
+    stop_requested = threading.Event()
     serving.scheduler.start()
+    if engine.mode == "gfx1100":
+        def _gpu_hang_watchdog() -> None:
+            idle_streak = 0
+            while not stop_requested.is_set():
+                time.sleep(5.0)
+                st_t = getattr(serving.scheduler, "_step_started_at", None)
+                if st_t is None or (time.perf_counter() - st_t) < 45.0:
+                    idle_streak = 0
+                    continue
+                try:
+                    busy = []
+                    for c_i in range(engine.tp_size):
+                        with open(f"/sys/class/drm/card{c_i}/device/gpu_busy_percent") as f:
+                            busy.append(int(f.read().strip()))
+                except Exception:
+                    continue
+                if busy and all(b == 0 for b in busy):
+                    idle_streak += 1
+                    if idle_streak >= 3:
+                        print(
+                            f"[flash-next-watchdog] FATAL: scheduler step wedged for {time.perf_counter() - st_t:.1f}s "
+                            f"with GPU busy={busy}% (likely amdgpu reset / hcq_fence hang); exiting for clean restart.",
+                            file=sys.stderr, flush=True,
+                        )
+                        os._exit(2)
+                else:
+                    idle_streak = 0
+        threading.Thread(target=_gpu_hang_watchdog, name="flash-next-gpu-watchdog", daemon=True).start()
     httpd = FlashNextHTTPServer((args.host, args.port), serving, verbose=args.verbose)
     bound_host, bound_port = httpd.server_address
 
@@ -412,8 +441,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
         f"jit={engine.use_jit})",
         flush=True,
     )
-    stop_requested = threading.Event()
-
     def _on_signal(signum: int, _frame: Any) -> None:
         if not stop_requested.is_set():
             stop_requested.set()
