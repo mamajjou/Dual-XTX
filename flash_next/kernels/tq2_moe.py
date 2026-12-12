@@ -610,8 +610,19 @@ KERNEL({name}, 256)(
 """
 
 
-def router_topk_src(T: int, *, name: str = "router_topk") -> str:
-  """0-LDS Wave32 in-register softmax over 512 experts -> top-10 -> re-normalize weights (8 tokens/WG)."""
+def router_topk_src(
+  T: int,
+  *,
+  top_k: int = TOP_K,
+  k_train: int = TOP_K,
+  norm_calibration: str = "none",
+  name: str = "router_topk",
+) -> str:
+  """0-LDS Wave32 in-register softmax over 512 experts -> top-K -> re-normalize (or token_alpha) weights (8 tokens/WG)."""
+  assert 1 <= top_k <= 32 and 1 <= k_train <= 32
+  use_ta = (norm_calibration == "token_alpha") and (top_k != k_train)
+  sel_iters = max(top_k, k_train) if use_ta else top_k
+  denom_k = k_train if use_ta else top_k
   return RDNA3_PRELUDE + rf"""
 KERNEL({name}, 256)(
     i32* __restrict__ top_idx,
@@ -648,7 +659,7 @@ KERNEL({name}, 256)(
   float sel_w = 0.0f;
   i32 sel_id = 0;
   #pragma clang loop unroll(disable)
-  for (u32 k = 0u; k < {TOP_K}u; ++k) {{
+  for (u32 k = 0u; k < {sel_iters}u; ++k) {{
     float bv = vals[0];
     i32 bi = (i32)lane;
     #pragma unroll
@@ -671,11 +682,11 @@ KERNEL({name}, 256)(
     if ((u32)(bi & 31) == lane) vals[bi >> 5] = -1e38f;
     if (lane == k) {{ sel_w = bv; sel_id = bi; }}
   }}
-  const float sel_sum = wave_sum(sel_w);
+  const float sel_sum = wave_sum((lane < {denom_k}u) ? sel_w : 0.0f);
   const float inv_sel = (sel_sum > 0.0f) ? (1.0f / sel_sum) : 0.0f;
-  if (lane < {TOP_K}u) {{
-    top_idx[(u64)tok * {TOP_K}ull + lane] = sel_id;
-    top_w[(u64)tok * {TOP_K}ull + lane] = sel_w * inv_sel;
+  if (lane < {top_k}u) {{
+    top_idx[(u64)tok * {top_k}ull + lane] = sel_id;
+    top_w[(u64)tok * {top_k}ull + lane] = sel_w * inv_sel;
   }}
 }}
 """
@@ -754,11 +765,17 @@ def router_topk_group_decode_fused_src(
   *,
   e_start: int = 0,
   n_local_experts: int = N_EXPERT_LOCAL,
+  top_k: int = TOP_K,
+  k_train: int = TOP_K,
+  norm_calibration: str = "none",
   name: str = "router_topk_group_decode_fused",
 ) -> str:
-  """Single-WG fused Wave32 Softmax + Top-10 + parallel EP=2 local-rank grouping for T <= 16 decode."""
-  assert 1 <= T <= 16 and n_local_experts <= 256
-  MAX_PAIRS = T * TOP_K
+  """Single-WG fused Wave32 Softmax + Top-K (+ optional token_alpha) + parallel EP=2 local-rank grouping for T <= 16 decode."""
+  assert 1 <= T <= 16 and n_local_experts <= 256 and 1 <= top_k <= 32 and 1 <= k_train <= 32
+  use_ta = (norm_calibration == "token_alpha") and (top_k != k_train)
+  sel_iters = max(top_k, k_train) if use_ta else top_k
+  denom_k = k_train if use_ta else top_k
+  MAX_PAIRS = T * top_k
   return RDNA3_PRELUDE + rf"""
 KERNEL({name}, 256)(
     i32* __restrict__ top_idx,
@@ -811,7 +828,7 @@ KERNEL({name}, 256)(
     float sel_w = 0.0f;
     i32 sel_id = 0;
     #pragma clang loop unroll(disable)
-    for (u32 k = 0u; k < {TOP_K}u; ++k) {{
+    for (u32 k = 0u; k < {sel_iters}u; ++k) {{
       float bv = vals[0];
       i32 bi = (i32)lane;
       #pragma unroll
@@ -834,11 +851,11 @@ KERNEL({name}, 256)(
       if ((u32)(bi & 31) == lane) vals[bi >> 5] = -1e38f;
       if (lane == k) {{ sel_w = bv; sel_id = bi; }}
     }}
-    const float sel_sum = wave_sum(sel_w);
+    const float sel_sum = wave_sum((lane < {denom_k}u) ? sel_w : 0.0f);
     const float inv_sel = (sel_sum > 0.0f) ? (1.0f / sel_sum) : 0.0f;
-    if (lane < {TOP_K}u) {{
+    if (lane < {top_k}u) {{
       const float wn = sel_w * inv_sel;
-      const u32 slot = tok * {TOP_K}u + lane;
+      const u32 slot = tok * {top_k}u + lane;
       top_idx[slot] = sel_id;
       top_w[slot] = wn;
       s_tid[slot] = sel_id;
@@ -888,13 +905,13 @@ KERNEL({name}, 256)(
   }}
   BAR();
 
-  if (t_id < {MAX_PAIRS}u) {{
-    const i32 loc = s_tid[t_id] - {e_start};
+  for (u32 idx = t_id; idx < {MAX_PAIRS}u; idx += 256u) {{
+    const i32 loc = s_tid[idx] - {e_start};
     if (loc >= 0 && loc < {n_local_experts}) {{
       const u32 dst = __atomic_fetch_add(&s_off[loc], 1u, __ATOMIC_RELAXED);
-      ent_tok[dst] = (i32)(t_id / {TOP_K}u);
-      ent_slot[dst] = (i32)t_id;
-      ent_weight[dst] = s_tw[t_id];
+      ent_tok[dst] = (i32)(idx / {top_k}u);
+      ent_slot[dst] = (i32)idx;
+      ent_weight[dst] = s_tw[idx];
     }}
   }}
 }}
@@ -907,11 +924,12 @@ def moe_prefill_group_tiles_src(
   e_start: int = 0,
   n_local_experts: int = N_EXPERT_LOCAL,
   tile_rows: int = 128,
+  top_k: int = TOP_K,
   name: str = "moe_prefill_group_tiles",
 ) -> str:
   """EP=2 prefill grouping + parallel bitonic Zipf-balanced tile builder."""
-  assert T >= 1 and n_local_experts <= 256
-  TOTAL_PAIRS = T * TOP_K
+  assert T >= 1 and n_local_experts <= 256 and 1 <= top_k <= 32
+  TOTAL_PAIRS = T * top_k
   return RDNA3_PRELUDE + rf"""
 KERNEL({name}, 256)(
     i32* __restrict__ tiles,
@@ -1019,7 +1037,7 @@ KERNEL({name}, 256)(
     const i32 loc = top_idx[idx] - {e_start};
     if (loc >= 0 && loc < {n_local_experts}) {{
       const u32 dst = __atomic_fetch_add(&s_off[loc], 1u, __ATOMIC_RELAXED);
-      ent_tok[dst] = (i32)(idx / {TOP_K}u);
+      ent_tok[dst] = (i32)(idx / {top_k}u);
       ent_weight[dst] = top_w[idx];
       tok_ent_idx[idx] = (i32)dst;
     }} else {{
@@ -1036,10 +1054,12 @@ def moe_prefill_hist_src(
   e_start: int = 0,
   n_local_experts: int = N_EXPERT_LOCAL,
   n_hist: int = 64,
+  top_k: int = TOP_K,
   name: str = "moe_prefill_hist",
 ) -> str:
   """Multi-WG histogram for EP=2 prefill expert counts (n_hist WGs x 256t)."""
-  TOTAL_PAIRS = T * TOP_K
+  assert 1 <= top_k <= 32
+  TOTAL_PAIRS = T * top_k
   CHUNK = (TOTAL_PAIRS + n_hist - 1) // n_hist
   return RDNA3_PRELUDE + rf"""
 KERNEL({name}, 256)(
@@ -1174,10 +1194,12 @@ def moe_prefill_scatter_src(
   e_start: int = 0,
   n_local_experts: int = N_EXPERT_LOCAL,
   n_hist: int = 64,
+  top_k: int = TOP_K,
   name: str = "moe_prefill_scatter",
 ) -> str:
   """Multi-WG parallel scatter of (ent_tok, ent_weight, tok_ent_idx) using per-WG offsets."""
-  TOTAL_PAIRS = T * TOP_K
+  assert 1 <= top_k <= 32
+  TOTAL_PAIRS = T * top_k
   CHUNK = (TOTAL_PAIRS + n_hist - 1) // n_hist
   return RDNA3_PRELUDE + rf"""
 KERNEL({name}, 256)(
@@ -1198,7 +1220,7 @@ KERNEL({name}, 256)(
     const i32 loc = top_idx[idx] - {e_start};
     if (loc >= 0 && loc < {n_local_experts}) {{
       const u32 dst = __atomic_fetch_add(&s_off[loc], 1u, __ATOMIC_RELAXED);
-      ent_tok[dst] = (i32)(idx / {TOP_K}u);
+      ent_tok[dst] = (i32)(idx / {top_k}u);
       ent_weight[dst] = top_w[idx];
       tok_ent_idx[idx] = (i32)dst;
     }} else {{
@@ -2568,6 +2590,7 @@ def moe_prefill_combine_src(
   *,
   add_shexp: bool = True,
   dm_bf16: bool = True,
+  top_k: int = TOP_K,
   name: str = "moe_prefill_combine",
 ) -> str:
   """Zero-atomic coalesced gather-combine of local-rank prefill MoE down projections + optional shared expert.
@@ -2611,16 +2634,16 @@ KERNEL({name}, 128)(
     {dm_ty},
     const i32* __restrict__ tok_ent_idx,
     const float* __restrict__ top_w{extra_sig}) {{
-  __attribute__((shared)) i32 s_ent[{TOP_K}];
-  __attribute__((shared)) float s_w[{TOP_K}];{sh_lds}
+  __attribute__((shared)) i32 s_ent[{top_k}];
+  __attribute__((shared)) float s_w[{top_k}];{sh_lds}
   const u32 t_id = tid();
   const u32 tok = wg_id_y();
   const u32 col0 = (wg_id() * 128u + t_id) * 4u;
   if (tok >= {T}u || col0 >= {N_EMBD}u) return;
 
-  if (t_id < {TOP_K}u) {{
-    s_ent[t_id] = tok_ent_idx[(u64)tok * {TOP_K}ull + t_id];
-    s_w[t_id] = top_w[(u64)tok * {TOP_K}ull + t_id];
+  if (t_id < {top_k}u) {{
+    s_ent[t_id] = tok_ent_idx[(u64)tok * {top_k}ull + t_id];
+    s_w[t_id] = top_w[(u64)tok * {top_k}ull + t_id];
   }}{sh_init}
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
   __builtin_amdgcn_s_barrier();
@@ -2631,7 +2654,7 @@ KERNEL({name}, 128)(
   for (u32 c = 0u; c < {N_CHUNKS}u; ++c) s[c] = (f32x4){{0.0f, 0.0f, 0.0f, 0.0f}};
 
   #pragma unroll
-  for (u32 k = 0u; k < {TOP_K}u; ++k) {{
+  for (u32 k = 0u; k < {top_k}u; ++k) {{
     const i32 ent = s_ent[k];
     if (ent >= 0) {{
       const float wk = s_w[k];{acc_chunk}
@@ -2658,6 +2681,9 @@ def router_topk_group(
   e_start: int = 0,
   n_local_experts: int = N_EXPERT_LOCAL,
   w_sh_gate: Optional[Tensor] = None,
+  top_k: int = TOP_K,
+  k_train: int = TOP_K,
+  norm_calibration: str = "none",
 ) -> Dict[str, Tensor]:
   """Compute F32 router logits, exact softmax top-10, and EP=2 local-rank grouping."""
   dev, arch = x.device, get_device_arch(x.device)
@@ -2697,24 +2723,29 @@ def router_topk_group(
   if sh_logit is not None:
     out["sh_logit"] = sh_logit.reshape(T)
 
+  k_sfx = (f"_k{top_k}" if top_k != TOP_K else "")
+  ta_sfx = (f"_ta{k_train}" if (norm_calibration == "token_alpha" and top_k != k_train) else "")
   if T <= 16:
-    name_fused = f"router_topk_group_dec_t{T}_e{e_start}"
-    src_fused = router_topk_group_decode_fused_src(T, e_start=e_start, n_local_experts=n_local_experts, name=name_fused)
-    top_idx = Tensor.empty(T * TOP_K, dtype=dtypes.int32, device=dev)
-    top_w = Tensor.empty(T * TOP_K, dtype=dtypes.float32, device=dev)
+    name_fused = f"router_topk_group_dec_t{T}_e{e_start}{k_sfx}{ta_sfx}"
+    src_fused = router_topk_group_decode_fused_src(
+      T, e_start=e_start, n_local_experts=n_local_experts,
+      top_k=top_k, k_train=k_train, norm_calibration=norm_calibration, name=name_fused,
+    )
+    top_idx = Tensor.empty(T * top_k, dtype=dtypes.int32, device=dev)
+    top_w = Tensor.empty(T * top_k, dtype=dtypes.float32, device=dev)
     grp_exp = Tensor.empty(n_local_experts, dtype=dtypes.int32, device=dev)
     grp_start = Tensor.empty(n_local_experts + 1, dtype=dtypes.int32, device=dev)
     n_groups = Tensor.empty(1, dtype=dtypes.int32, device=dev)
-    ent_tok = Tensor.empty(T * TOP_K, dtype=dtypes.int32, device=dev)
-    ent_slot = Tensor.empty(T * TOP_K, dtype=dtypes.int32, device=dev)
-    ent_weight = Tensor.empty(T * TOP_K, dtype=dtypes.float32, device=dev)
+    ent_tok = Tensor.empty(T * top_k, dtype=dtypes.int32, device=dev)
+    ent_slot = Tensor.empty(T * top_k, dtype=dtypes.int32, device=dev)
+    ent_weight = Tensor.empty(T * top_k, dtype=dtypes.float32, device=dev)
     f_outs = top_idx.custom_kernel(
       top_w, grp_exp, grp_start, n_groups, ent_tok, ent_slot, ent_weight, logits_t,
       fxn=make_program_fxn(name_fused, src_fused, 1, 256, Estimates(ops=T * N_EXPERT * 16, mem=T * N_EXPERT * 4), arch),
     )
     out.update({
-      "top_idx": f_outs[0].reshape(T, TOP_K),
-      "top_w": f_outs[1].reshape(T, TOP_K),
+      "top_idx": f_outs[0].reshape(T, top_k),
+      "top_w": f_outs[1].reshape(T, top_k),
       "grp_exp": f_outs[2],
       "grp_start": f_outs[3],
       "n_groups": f_outs[4],
@@ -2723,61 +2754,61 @@ def router_topk_group(
       "ent_weight": f_outs[7],
     })
   else:
-    name_tk = f"router_topk_t{T}"
-    src_tk = router_topk_src(T, name=name_tk)
-    top_idx = Tensor.empty(T * TOP_K, dtype=dtypes.int32, device=dev)
-    top_w = Tensor.empty(T * TOP_K, dtype=dtypes.float32, device=dev)
+    name_tk = f"router_topk_t{T}{k_sfx}{ta_sfx}"
+    src_tk = router_topk_src(T, top_k=top_k, k_train=k_train, norm_calibration=norm_calibration, name=name_tk)
+    top_idx = Tensor.empty(T * top_k, dtype=dtypes.int32, device=dev)
+    top_w = Tensor.empty(T * top_k, dtype=dtypes.float32, device=dev)
     tk_outs = top_idx.custom_kernel(
       top_w, logits_t,
       fxn=make_program_fxn(name_tk, src_tk, (T + 7) // 8, 256, Estimates(ops=T * N_EXPERT * 16, mem=T * N_EXPERT * 4), arch),
     )
     top_idx_t, top_w_t = tk_outs[0], tk_outs[1]
-    out["top_idx"] = top_idx_t.reshape(T, TOP_K)
-    out["top_w"] = top_w_t.reshape(T, TOP_K)
+    out["top_idx"] = top_idx_t.reshape(T, top_k)
+    out["top_w"] = top_w_t.reshape(T, top_k)
 
     tile_rows = 64
-    max_tiles = (T * TOP_K) // tile_rows + n_local_experts + 1
+    max_tiles = (T * top_k) // tile_rows + n_local_experts + 1
     tiles = Tensor.empty(max_tiles * 4, dtype=dtypes.int32, device=dev)
     meta_out = Tensor.empty(4, dtype=dtypes.int32, device=dev)
-    ent_tok = Tensor.empty(T * TOP_K, dtype=dtypes.int32, device=dev)
-    ent_weight = Tensor.empty(T * TOP_K, dtype=dtypes.float32, device=dev)
-    tok_ent_idx = Tensor.empty(T * TOP_K, dtype=dtypes.int32, device=dev)
+    ent_tok = Tensor.empty(T * top_k, dtype=dtypes.int32, device=dev)
+    ent_weight = Tensor.empty(T * top_k, dtype=dtypes.float32, device=dev)
+    tok_ent_idx = Tensor.empty(T * top_k, dtype=dtypes.int32, device=dev)
     if T >= 128:
-      n_hist = min(32, max(4, 1 << ((T * TOP_K + 639) // 640 - 1).bit_length())) if T < 1024 else (16 if T == 1024 else 32)
+      n_hist = min(32, max(4, 1 << ((T * top_k + 639) // 640 - 1).bit_length())) if T < 1024 else (16 if T == 1024 else 32)
       block_cnt = Tensor.empty(n_hist * 256, dtype=dtypes.uint32, device=dev)
       block_off = Tensor.empty(n_hist * 256, dtype=dtypes.uint32, device=dev)
-      name_hist = f"moe_prefill_hist_t{T}_e{e_start}"
-      src_hist = moe_prefill_hist_src(T, e_start=e_start, n_local_experts=n_local_experts, n_hist=n_hist, name=name_hist)
+      name_hist = f"moe_prefill_hist_t{T}_e{e_start}{k_sfx}"
+      src_hist = moe_prefill_hist_src(T, e_start=e_start, n_local_experts=n_local_experts, n_hist=n_hist, top_k=top_k, name=name_hist)
       block_cnt_t = block_cnt.custom_kernel(
-        top_idx_t, fxn=make_program_fxn(name_hist, src_hist, n_hist, 256, Estimates(ops=T * TOP_K * 4, mem=T * TOP_K * 4), arch),
+        top_idx_t, fxn=make_program_fxn(name_hist, src_hist, n_hist, 256, Estimates(ops=T * top_k * 4, mem=T * top_k * 4), arch),
       )[0]
-      name_scan = f"moe_prefill_scan_e{e_start}"
+      name_scan = f"moe_prefill_scan_e{e_start}_h{n_hist}" if n_hist != (16 if T == 1024 else 32) else f"moe_prefill_scan_e{e_start}"
       src_scan = moe_prefill_scan_sort_tiles_src(n_local_experts=n_local_experts, tile_rows=tile_rows, n_hist=n_hist, name=name_scan)
       s_outs = tiles.custom_kernel(
         meta_out, block_off, block_cnt_t,
         fxn=make_program_fxn(name_scan, src_scan, 1, 256, Estimates(ops=4096, mem=n_hist * 256 * 8), arch),
       )
       tiles_t, meta_out_t, block_off_t = s_outs[0], s_outs[1], s_outs[2]
-      name_scat = f"moe_prefill_scatter_t{T}_e{e_start}"
-      src_scat = moe_prefill_scatter_src(T, e_start=e_start, n_local_experts=n_local_experts, n_hist=n_hist, name=name_scat)
+      name_scat = f"moe_prefill_scatter_t{T}_e{e_start}{k_sfx}"
+      src_scat = moe_prefill_scatter_src(T, e_start=e_start, n_local_experts=n_local_experts, n_hist=n_hist, top_k=top_k, name=name_scat)
       sc_outs = ent_tok.custom_kernel(
         ent_weight, tok_ent_idx, block_off_t, top_idx_t, top_w_t,
-        fxn=make_program_fxn(name_scat, src_scat, n_hist, 256, Estimates(ops=T * TOP_K * 4, mem=T * TOP_K * 20), arch),
+        fxn=make_program_fxn(name_scat, src_scat, n_hist, 256, Estimates(ops=T * top_k * 4, mem=T * top_k * 20), arch),
       )
       out.update({
         "tiles": tiles_t.reshape(max_tiles, 4), "meta_out": meta_out_t,
-        "ent_tok": sc_outs[0], "ent_weight": sc_outs[1], "tok_ent_idx": sc_outs[2].reshape(T, TOP_K),
+        "ent_tok": sc_outs[0], "ent_weight": sc_outs[1], "tok_ent_idx": sc_outs[2].reshape(T, top_k),
       })
     else:
-      name_grp = f"moe_prefill_group_t{T}_e{e_start}"
-      src_grp = moe_prefill_group_tiles_src(T, e_start=e_start, n_local_experts=n_local_experts, tile_rows=tile_rows, name=name_grp)
+      name_grp = f"moe_prefill_group_t{T}_e{e_start}{k_sfx}"
+      src_grp = moe_prefill_group_tiles_src(T, e_start=e_start, n_local_experts=n_local_experts, tile_rows=tile_rows, top_k=top_k, name=name_grp)
       g = tiles.custom_kernel(
         meta_out, ent_tok, ent_weight, tok_ent_idx, top_idx_t, top_w_t,
-        fxn=make_program_fxn(name_grp, src_grp, 1, 256, Estimates(ops=T * TOP_K * 8, mem=T * TOP_K * 20), arch),
+        fxn=make_program_fxn(name_grp, src_grp, 1, 256, Estimates(ops=T * top_k * 8, mem=T * top_k * 20), arch),
       )
       out.update({
         "tiles": g[0].reshape(max_tiles, 4), "meta_out": g[1],
-        "ent_tok": g[2], "ent_weight": g[3], "tok_ent_idx": g[4].reshape(T, TOP_K),
+        "ent_tok": g[2], "ent_weight": g[3], "tok_ent_idx": g[4].reshape(T, top_k),
       })
   return out
 
@@ -2813,7 +2844,8 @@ def tq2_moe_decode(
   dev, arch = x.device, get_device_arch(x.device)
   xq = hadamard128_q8_1(x, T, N_EMBD, signs=gu_signs)
 
-  max_entries = T * TOP_K
+  top_k = int(route["top_idx"].shape[1])
+  max_entries = T * top_k
   gy = min(128, max_entries)
   has_ds = d_signs is not None
   if T <= 2:
@@ -2913,7 +2945,8 @@ def tq2_moe_prefill(
 ) -> Tensor:
   """Full RDNA3 TQ2_T FP16 WMMA Prefill MoE (T=64..4096): FWHT-128 -> WMMA GU -> FWHT-128 -> WMMA Down -> Combine."""
   dev, arch = x.device, get_device_arch(x.device)
-  max_entries = T * TOP_K
+  top_k = int(route["top_idx"].shape[1])
+  max_entries = T * top_k
 
   has_gs = gu_signs is not None
   name_h1 = f"hadamard128_f32_to_f16_t{T}" + ("_s" if has_gs else "")
@@ -2949,8 +2982,9 @@ def tq2_moe_prefill(
   )[0]
 
   add_sh = (shexp_out is not None) and (sh_logit is not None)
-  name_cb = f"moe_prefill_combine_t{T}" + ("_sh" if add_sh else "") + ("" if dm_bf16 else "_f32")
-  src_cb = moe_prefill_combine_src(T, add_shexp=add_sh, dm_bf16=dm_bf16, name=name_cb)
+  k_sfx = f"_k{top_k}" if top_k != TOP_K else ""
+  name_cb = f"moe_prefill_combine_t{T}{k_sfx}" + ("_sh" if add_sh else "") + ("" if dm_bf16 else "_f32")
+  src_cb = moe_prefill_combine_src(T, add_shexp=add_sh, dm_bf16=dm_bf16, top_k=top_k, name=name_cb)
   out = Tensor.empty(T * N_EMBD, dtype=dtypes.float32, device=dev)
   cb_args = [dm_t, route["tok_ent_idx"].reshape(-1), route["top_w"].reshape(-1)]
   if add_sh:
@@ -2958,7 +2992,7 @@ def tq2_moe_prefill(
   cb_grid = (5 if T < 128 else 1, T)
   return out.custom_kernel(
     *cb_args,
-    fxn=make_program_fxn(name_cb, src_cb, cb_grid, 128, Estimates(ops=T * N_EMBD * TOP_K * 2, mem=T * N_EMBD * (12 if dm_bf16 else 24)), arch),
+    fxn=make_program_fxn(name_cb, src_cb, cb_grid, 128, Estimates(ops=T * N_EMBD * top_k * 2, mem=T * N_EMBD * (12 if dm_bf16 else 24)), arch),
   )[0].reshape(T, N_EMBD)
 
 

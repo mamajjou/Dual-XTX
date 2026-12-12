@@ -223,3 +223,5 @@ class EngineConfig:
     prefill_buckets: Tuple[int, ...] = (64, 256, 1024, 2048, 4096)
     host: str = "127.0.0.1"
     port: int = 7101
+    moe_top_k: int = 10
+    moe_topk_norm_calibration: str = "none"  # "none" | "token_alpha" (arXiv:2612.13386 Eq. 4)

@@ -558,6 +558,9 @@ class PrefillJitExecutor:
             e_start=spec.expert_lo,
             n_local_experts=spec.expert_hi - spec.expert_lo,
             w_sh_gate=w_gate_sh,
+            top_k=int(self.engine.cfg.moe_top_k),
+            k_train=int(c.n_expert_used),
+            norm_calibration=str(self.engine.cfg.moe_topk_norm_calibration),
         )
         sh_g, sh_u = self._proj_shexp_gu(w_sh_g, w_sh_u, xq_ffn, n_ff_sh_l, c.n_embd, T)
         sh_h = (sh_g.silu() * sh_u).contiguous()

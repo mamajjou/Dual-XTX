@@ -2309,6 +2309,9 @@ class BatchedDecodeExecutor:
         e_start=spec.expert_lo,
         n_local_experts=spec.expert_hi - spec.expert_lo,
         w_sh_gate=eng._w_tensor(rank, f"{p}.ffn_gate_inp_shexp.weight"),
+        top_k=int(eng.cfg.moe_top_k),
+        k_train=int(eng.mcfg.n_expert_used),
+        norm_calibration=str(eng.cfg.moe_topk_norm_calibration),
       )
       shexp_local = shexp_decode(
         xq_ffn,

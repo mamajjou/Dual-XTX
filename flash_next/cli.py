@@ -127,6 +127,8 @@ def _build_engine_config(args: argparse.Namespace) -> EngineConfig:
         hw=hw_cfg,
         kv=kv_cfg,
         drafter=drafter_cfg,
+        moe_top_k=int(getattr(args, "moe_top_k", 10)),
+        moe_topk_norm_calibration=str(getattr(args, "moe_topk_norm_calibration", "none")),
         host=getattr(args, "host", "127.0.0.1"),
         port=int(getattr(args, "port", 7101)),
     )
@@ -780,6 +782,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=7101)
     p_serve.add_argument("--model-id", default="qwen3.8-flash-next-tinygrad")
+    p_serve.add_argument("--moe-top-k", type=int, default=10, help="Active routed MoE experts per token (1..32, default 10).")
+    p_serve.add_argument("--moe-topk-norm-calibration", choices=["none", "token_alpha"], default="none", help="Test-time MoE TopK norm calibration (arXiv:2612.13386 Eq. 4).")
     p_serve.add_argument("--drafter", default="hybrid_dflash2", choices=DRAFTER_CHOICES)
     p_serve.add_argument("--kv-codec", default="k8v4", choices=KV_CODEC_CHOICES)
     p_serve.add_argument("--vram-kv-gib", type=float, default=2.90)

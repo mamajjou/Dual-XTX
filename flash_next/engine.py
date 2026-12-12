@@ -3567,6 +3567,9 @@ class FlashNextEngine(BackendRunner):
                 e_start=spec.expert_lo,
                 n_local_experts=spec.expert_hi - spec.expert_lo,
                 w_sh_gate=self._w_tensor(rank, f"{p}.ffn_gate_inp_shexp.weight"),
+                top_k=int(self.cfg.moe_top_k),
+                k_train=int(c.n_expert_used),
+                norm_calibration=str(self.cfg.moe_topk_norm_calibration),
             )
             sh_logit = route["sh_logit"]
             if T > 16:
