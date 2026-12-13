@@ -1560,38 +1560,59 @@ class SequenceSlotState:
                     idx_st.pooled = npool
         self.max_seq_generic = new_cap
 
-    def ensure_idx_capacity(self, target_pos: int) -> bool:
-        """Dynamically grow `idx_pooled_bf16` in power-of-2 buckets (32K->128K->512K->1M) on demand.
+    def needed_idx_bucket(self, target_pos: int) -> int:
+        if self.mode != "gfx1100":
+            return self.max_idx_blocks
+        needed = min(self._raw_idx_blocks, max(1, (int(target_pos) // self.cfg.idx_block) + 4))
+        if needed <= self.max_idx_blocks:
+            return self.max_idx_blocks
+        buckets = (8194, 32770, 65538, 131074, 262146)
+        for b in buckets:
+            if b >= needed:
+                return min(b, self._raw_idx_blocks)
+        return self._raw_idx_blocks
 
-        Uses direct Buffer.view().copy_from() on gfx1100 (zero LLVM compile) so short turns stay
-        at 24 MiB/card while long-context agents seamlessly scale up to 1M tokens without MMU faults.
+    def ensure_idx_capacity(self, target_pos: int) -> bool:
+        """Dynamically grow `idx_pooled_bf16` with ZERO double-buffering VRAM peak.
+
+        Buckets: 32K (24M) -> 128K (96M) -> 256K (192M) -> 512K (384M) -> 1M (768M).
+        Copies only the active prefix to host RAM, releases old GPU tensors and allocator cache
+        BEFORE allocating the larger tensors, then copies the prefix back via direct Buffer DMA.
         """
         if self.mode != "gfx1100":
             self.ensure_generic_capacity(int(target_pos) + 64)
             return False
-        needed = min(self._raw_idx_blocks, max(1, (int(target_pos) // self.cfg.idx_block) + 4))
-        if needed <= self.max_idx_blocks:
-            return False
-        buckets = (8194, 32770, 131074, 262146)
-        new_cap = self._raw_idx_blocks
-        for b in buckets:
-            if b >= needed:
-                new_cap = min(b, self._raw_idx_blocks)
-                break
+        new_cap = self.needed_idx_bucket(target_pos)
         if new_cap <= self.max_idx_blocks:
             return False
         old_blocks = self.max_idx_blocks
-        old_elems = old_blocks * self.cfg.idx_key_dim
+        n_copy = min(old_blocks, max(0, (int(self.model_pos) // self.cfg.idx_block) + 4))
         for dev in self.devices:
             Device[dev].synchronize()
+        # 1. Stage only valid prefix to host RAM (idx_pooled is replicated across ranks, so rank 0 suffices)
+        staged: Optional[List[np.ndarray]] = None
+        if n_copy > 0 and self.idx_pooled_bf16 and self.idx_pooled_bf16[0]:
+            staged = [
+                _tg_buf_copyout(self.idx_pooled_bf16[0][q], (n_copy, self.cfg.idx_key_dim))
+                for q in range(self.n_qsa)
+            ]
+        # 2. Release ALL old GPU idx_pooled tensors & reclaim VRAM cache BEFORE allocating larger bucket!
+        for r in range(len(self.devices)):
+            self.idx_pooled_bf16[r] = []
+        gc.collect()
+        for dev in self.devices:
+            alloc = getattr(Device[dev], "allocator", None)
+            if alloc is not None and hasattr(alloc, "free_cache"):
+                alloc.free_cache()
+        # 3. Allocate new bucket tensors and restore valid prefix with direct Buffer DMA
         for r, dev in enumerate(self.devices):
+            r_new: List[Tensor] = []
             for q in range(self.n_qsa):
-                old_t = self.idx_pooled_bf16[r][q]
                 new_t = Tensor.zeros(new_cap, self.cfg.idx_key_dim, dtype=dtypes.uint16, device=dev).realize()
-                if old_elems > 0:
-                    dst_v = new_t.uop.buffer.view(old_elems, dtypes.uint16, 0).allocate()
-                    dst_v.copy_from(old_t.uop.buffer)
-                self.idx_pooled_bf16[r][q] = new_t
+                if staged is not None and n_copy > 0:
+                    _tg_buf_copyin(new_t, staged[q])
+                r_new.append(new_t)
+            self.idx_pooled_bf16[r] = r_new
         for dev in self.devices:
             Device[dev].synchronize()
         self.max_idx_blocks = new_cap
@@ -2990,7 +3011,7 @@ class FlashNextEngine(BackendRunner):
             return None
         if self._prefill_jit is None:
             from flash_next.prefill_jit import PrefillJitExecutor
-            self._prefill_jit = PrefillJitExecutor(self, max_chunk_t=1024)
+            self._prefill_jit = PrefillJitExecutor(self, max_chunk_t=int(os.environ.get("FLASH_NEXT_PREFILL_MAX_CHUNK_T", "1024")))
         return self._prefill_jit
 
     def supports_batched_decode_for(self, batch_size: int) -> bool:
@@ -3063,17 +3084,25 @@ class FlashNextEngine(BackendRunner):
             return slot.snapshot_to_checkpoint(pos, boundary_kind)
 
     def _ensure_slot_idx_capacity(self, slot: SequenceSlotState, target_pos: int) -> bool:
-        """Grow slot idx_pooled_bf16 if needed and immediately reclaim stale decode JITs & VRAM cache."""
-        grew = slot.ensure_idx_capacity(target_pos)
-        if grew and self.mode == "gfx1100":
-            if slot.max_idx_blocks > self._highwater_idx_blocks:
-                self._highwater_idx_blocks = slot.max_idx_blocks
+        """Grow slot idx_pooled_bf16 if needed, pre-evicting stale decode/QSA JITs & idle slots BEFORE allocating."""
+        if self.mode == "gfx1100" and slot.needed_idx_bucket(target_pos) > slot.max_idx_blocks:
+            # Pre-evict stale decode JITs, stale QSA prefill JITs, and idle free slots BEFORE allocating larger idx buffers!
             self._clear_decode_jit_caches()
+            if self._prefill_jit is not None and hasattr(self._prefill_jit, "_qsa_jits"):
+                self._prefill_jit._qsa_jits.clear()
+            if self._free_slots:
+                self._free_slots.clear()
+            for dev in self.devices:
+                Device[dev].synchronize()
             gc.collect()
             for dev in self.devices:
                 alloc = getattr(Device[dev], "allocator", None)
                 if alloc is not None and hasattr(alloc, "free_cache"):
                     alloc.free_cache()
+        grew = slot.ensure_idx_capacity(target_pos)
+        if grew and self.mode == "gfx1100":
+            if slot.max_idx_blocks > self._highwater_idx_blocks:
+                self._highwater_idx_blocks = slot.max_idx_blocks
         return grew
 
     def restore_recurrent(self, seq_id: int, checkpoint: RecurrentCheckpoint) -> None:
@@ -4785,7 +4814,7 @@ class FlashNextEngine(BackendRunner):
                 pf_exec = self._get_or_create_prefill_jit() if (self.use_jit and len(chunk) >= 1) else None
                 if pf_exec is not None and pf_exec._gfx1100_ready:
                     top_v, top_i, last_h_seq, taps = pf_exec.run_prefill_forward(
-                        slot, chunk, pos, greedy_lm=False, multimodal_embeds=mm_arr, want_taps=is_final,
+                        slot, chunk, pos, greedy_lm=False, multimodal_embeds=mm_arr, want_taps=is_final, want_logits=is_final,
                     )
                 else:
                     top_v, top_i, last_h_seq, taps = self._run_gfx1100_forward(

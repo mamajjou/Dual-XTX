@@ -923,6 +923,7 @@ class PrefillJitExecutor:
         microbatch_idx: int = 0,
         multimodal_embeds: Optional[np.ndarray] = None,
         want_taps: bool = True,
+        want_logits: bool = True,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
         """Execute full 48-layer prefill chunk using cached layer-reusable @TinyJit graphs."""
         eng = self.engine
@@ -981,6 +982,7 @@ class PrefillJitExecutor:
                         microbatch_idx=(microbatch_idx + mb_idx) & 1,
                         multimodal_embeds=sub_mm,
                         want_taps=sub_want_taps,
+                        want_logits=(bool(want_logits) and is_last_sub),
                     )
                 elif sub_t in (8, 1) and sub_mm is None:
                     # Reuse the exact cached T=8 / T=1 decode @TinyJit graphs (~19.5ms / ~9.6ms)!
@@ -1176,24 +1178,26 @@ class PrefillJitExecutor:
             for s_idx in tap_slots_map[n_layers_done - 1]:
                 taps_captured_slots[s_idx] = tap_bufs[first_slot]
 
-        # 3. Epilogue
-        epi_jit = self._get_epilogue_jit(T, greedy_lm, cap_r_fin)
-        if epi_jit.cnt < 2:
-            ran_capture_or_eager = True
-        epi_args: List[Tensor] = []
-        for r in range(tp):
-            ow = self._out_weights[r]
-            epi_args.append(r_final[r])
-            if use_ar:
-                epi_args.extend([mbox_lms[r], tag_bs[r]])
-            epi_args.extend([
-                ow["hc_norm"][0], ow["hc_down"][0], ow["hc_up"][0], ow["output"][0],
-                io["lm_v"][r].flat, io["lm_i"][r].flat,
-            ])
-        epi_args.append(io["lh"].flat)
-        if cap_r_fin and io["rfin"] is not None:
-            epi_args.append(io["rfin"].flat)
-        epi_jit(*epi_args)
+        # 3. Epilogue (skip completely on non-final prefill chunks when logits/r_fin are unused -> saves 338MB/card LM head!)
+        run_epi = bool(want_logits) or bool(cap_r_fin)
+        if run_epi:
+            epi_jit = self._get_epilogue_jit(T, greedy_lm, cap_r_fin)
+            if epi_jit.cnt < 2:
+                ran_capture_or_eager = True
+            epi_args: List[Tensor] = []
+            for r in range(tp):
+                ow = self._out_weights[r]
+                epi_args.append(r_final[r])
+                if use_ar:
+                    epi_args.extend([mbox_lms[r], tag_bs[r]])
+                epi_args.extend([
+                    ow["hc_norm"][0], ow["hc_down"][0], ow["hc_up"][0], ow["output"][0],
+                    io["lm_v"][r].flat, io["lm_i"][r].flat,
+                ])
+            epi_args.append(io["lh"].flat)
+            if cap_r_fin and io["rfin"] is not None:
+                epi_args.append(io["rfin"].flat)
+            epi_jit(*epi_args)
 
         for d in eng.devices:
             Device[d].synchronize()
@@ -1212,16 +1216,20 @@ class PrefillJitExecutor:
         slot._last_snap_jit_key = None
         eng._jit_hits += 1
 
-        v0_np = io["lm_v"][0].read_copy()
-        i0_np = io["lm_i"][0].read_copy()
-        if tp == 2:
-            v1_np = io["lm_v"][1].read_copy()
-            i1_np = io["lm_i"][1].read_copy()
-            top_v, top_i = merge_topk_two_ranks(v0_np, i0_np, v1_np, i1_np, k=(1 if greedy_lm else 64))
+        if run_epi:
+            v0_np = io["lm_v"][0].read_copy()
+            i0_np = io["lm_i"][0].read_copy()
+            if tp == 2:
+                v1_np = io["lm_v"][1].read_copy()
+                i1_np = io["lm_i"][1].read_copy()
+                top_v, top_i = merge_topk_two_ranks(v0_np, i0_np, v1_np, i1_np, k=(1 if greedy_lm else 64))
+            else:
+                top_v, top_i = v0_np, i0_np
+            last_hidden = io["lh"].read_copy()
         else:
-            top_v, top_i = v0_np, i0_np
-
-        last_hidden = io["lh"].read_copy()
+            top_v = np.empty((0, 1), dtype=np.float32)
+            top_i = np.empty((0, 1), dtype=np.int32)
+            last_hidden = np.empty((0, c.n_embd), dtype=np.float32)
         taps: Optional[np.ndarray] = None
         if need_taps and taps_captured_slots:
             t_list = [taps_captured_slots[i].numpy().reshape(T, c.n_embd) for i in range(len(eng._effective_tap_layers)) if i in taps_captured_slots]
@@ -1261,6 +1269,7 @@ class PrefillJitExecutor:
             if eng._batched_decode is not None:
                 eng._batched_decode._synced_epoch.pop(int(sid), None)
             slot = eng._get_or_create_slot(sid)
+            eng._ensure_slot_idx_capacity(slot, int(pos) + len(chunk) + 16)
             if step_ctrl.kv_page_tables is not None and idx < len(step_ctrl.kv_page_tables):
                 slot.sync_page_table(step_ctrl.kv_page_tables[idx])
 
@@ -1275,7 +1284,7 @@ class PrefillJitExecutor:
             first_tok: Optional[int] = None
 
             top_v, top_i, last_h_seq, taps = self.run_prefill_forward(
-                slot, chunk, pos, greedy_lm=greedy, multimodal_embeds=mm_arr, want_taps=is_final,
+                slot, chunk, pos, greedy_lm=greedy, multimodal_embeds=mm_arr, want_taps=is_final, want_logits=is_final,
             )
             if eng._last_R_final_bf16 is not None:
                 eng._last_R_final_bf16_by_seq[sid] = eng._last_R_final_bf16
