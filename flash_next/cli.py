@@ -405,9 +405,10 @@ def warmup_serve_engine(engine: FlashNextEngine, serving: ServingEngine) -> List
     small_chunk_t = 128 if active_chunk_t <= 1024 else 256
     # Use 2x chunk lengths so TinyJit captures (cnt==2) AND both want_taps=False (chunk 0)
     # and want_taps=True (chunk 1) paths are warmed for active prefill buckets.
+    # Fast critical-path warmup before ready: (T=1, 8 + active_chunk_t only);
+    # B=2, 4 batched decode warm asynchronously in background while idle!
     warmup_plan: List[Tuple[int, int]] = [
         (9, 6),
-        (2 * small_chunk_t, 2),
         (2 * active_chunk_t, 2),
     ]
     print(
@@ -445,36 +446,56 @@ def warmup_serve_engine(engine: FlashNextEngine, serving: ServingEngine) -> List
             serving.scheduler.kv_pool.free_sequence(warm_sid)
             engine.release_sequence(warm_sid)
 
-    supports_batched = getattr(engine, "supports_batched_decode_for", None)
-    if callable(supports_batched):
-        max_active = int(getattr(serving.scheduler, "max_active_seqs", 4))
-        submit_kwargs: Dict[str, Any] = {}
-        try:
-            _sub_params = inspect.signature(serving.scheduler.submit).parameters.values()
-            if any(p.name == "eos_token_ids" or p.kind == inspect.Parameter.VAR_KEYWORD for p in _sub_params):
-                submit_kwargs["eos_token_ids"] = ()
-        except (TypeError, ValueError):
-            pass
-        warm_batches = [b for b in (2, 4) if b <= max_active and supports_batched(b)]
-        if warm_batches:
-            print(
-                f"[flash-next] warming batched decode JIT graphs (B={chr(44).join(str(b) for b in warm_batches)})...",
-                flush=True,
-            )
-        for b_warm in warm_batches:
-            for s_i in range(b_warm):
-                base_tok = 14950 + b_warm * 10 + s_i
-                serving.scheduler.submit(
-                    [151644, 872, 198, base_tok, 198, 151645, 198, 151644, 77091],
-                    _WarmSP(temperature=0.6, top_p=0.95, top_k=20, max_tokens=b_warm + 4),
-                    **submit_kwargs,
-                )
-            serving.scheduler.run_until_idle()
-            if hasattr(serving.scheduler.radix_cache, "clear"):
-                serving.scheduler.radix_cache.clear()
-
     return warmup_plan
 
+
+
+def start_background_idle_warmup(engine: FlashNextEngine, serving: ServingEngine, stop_requested: threading.Event) -> None:
+    """Warm B=2,4 batched decode JIT graphs asynchronously when the scheduler is idle after ready:."""
+    supports_batched = getattr(engine, "supports_batched_decode_for", None)
+    if not (callable(supports_batched) and getattr(engine, "mode", None) == "gfx1100" and getattr(engine, "use_jit", False)):
+        return
+    max_active = int(getattr(serving.scheduler, "max_active_seqs", 4))
+    warm_batches = [b for b in (2, 4) if b <= max_active and supports_batched(b)]
+    if not warm_batches:
+        return
+
+    def _bg_worker() -> None:
+        from flash_next.scheduler import SamplingParams as _WarmSP
+        for b_warm in warm_batches:
+            while not stop_requested.is_set():
+                st = serving.scheduler.stats()
+                if st.get("active_prefill", 0) == 0 and st.get("active_decode", 0) == 0 and st.get("waiting_requests", 0) == 0:
+                    break
+                time.sleep(2.0)
+            if stop_requested.is_set():
+                return
+            try:
+                engine._jit_compiling_depth = int(getattr(engine, "_jit_compiling_depth", 0)) + 1
+                handles = []
+                for s_i in range(b_warm):
+                    base_tok = 14950 + b_warm * 10 + s_i
+                    handles.append(
+                        serving.scheduler.submit(
+                            [151644, 872, 198, base_tok, 198, 151645, 198, 151644, 77091],
+                            _WarmSP(temperature=0.6, top_p=0.95, top_k=20, max_tokens=b_warm + 4),
+                            eos_token_ids=(),
+                        )
+                    )
+                for h in handles:
+                    while h.state.status not in ("done", "cancelled", "error") and not stop_requested.is_set():
+                        time.sleep(0.05)
+                if hasattr(serving.scheduler.radix_cache, "clear"):
+                    st2 = serving.scheduler.stats()
+                    if st2.get("active_prefill", 0) == 0 and st2.get("active_decode", 0) == 0:
+                        serving.scheduler.radix_cache.clear()
+                print(f"[flash-next] background idle warmup complete for B={b_warm}", flush=True)
+            except Exception as exc:
+                print(f"[flash-next] background warmup B={b_warm} skipped: {exc}", flush=True)
+            finally:
+                engine._jit_compiling_depth = max(0, int(getattr(engine, "_jit_compiling_depth", 1)) - 1)
+
+    threading.Thread(target=_bg_worker, name="flash-next-bg-warmup", daemon=True).start()
 
 def cmd_serve(args: argparse.Namespace) -> int:
     toml_snippet = generate_router_toml_entry(
@@ -501,7 +522,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 time.sleep(5.0)
                 st_t = getattr(serving.scheduler, "_step_started_at", None)
                 elapsed_s = (time.perf_counter() - st_t) if st_t is not None else 0.0
-                if st_t is None or elapsed_s <= 35.0:
+                if st_t is None or elapsed_s <= 35.0 or int(getattr(engine, "_jit_compiling_depth", 0)) > 0:
                     idle_streak = 0
                     continue
                 try:
@@ -531,11 +552,43 @@ def cmd_serve(args: argparse.Namespace) -> int:
         f"jit={engine.use_jit})",
         flush=True,
     )
+    if engine.mode == "gfx1100" and engine.use_jit and not getattr(args, "no_warmup", False):
+        start_background_idle_warmup(engine, serving, stop_requested)
+
+    def _fast_unload_exit(signum: int) -> None:
+        try:
+            httpd.server_close()
+        except Exception:
+            pass
+        try:
+            stop_ev = getattr(serving.scheduler, "_stop_event", None)
+            if stop_ev is not None:
+                stop_ev.set()
+        except Exception:
+            pass
+        try:
+            import multiprocessing as _mp
+            for _child in _mp.active_children():
+                try:
+                    _child.terminate()
+                except Exception:
+                    pass
+            time.sleep(0.15)
+            for _child in _mp.active_children():
+                try:
+                    _child.kill()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        print(f"[flash-next] fast unload complete (signal {signum}); exiting.", flush=True)
+        os._exit(0)
+
     def _on_signal(signum: int, _frame: Any) -> None:
         if not stop_requested.is_set():
             stop_requested.set()
-            print(f"[flash-next] signal {signum} received; shutting down cleanly...", flush=True)
-            threading.Thread(target=httpd.shutdown, name="flash-next-shutdown", daemon=True).start()
+            print(f"[flash-next] signal {signum} received; fast-unloading...", flush=True)
+            threading.Thread(target=_fast_unload_exit, args=(signum,), name="flash-next-fast-unload", daemon=True).start()
 
     try:
         faulthandler.register(signal.SIGUSR1, all_threads=True)

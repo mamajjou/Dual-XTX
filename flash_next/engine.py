@@ -1421,7 +1421,8 @@ class SequenceSlotState:
         self.c_local: int = (2 * self.h_k_local + self.h_v_local) * self.S
         self.max_pages: int = max(1, math.ceil(kv_cfg.max_context / kv_cfg.page_tokens))
         raw_idx_blocks = max(1, math.ceil(kv_cfg.max_context / model_cfg.idx_block) + 2)
-        self.max_idx_blocks: int = min(raw_idx_blocks, 32768) if mode == "gfx1100" else raw_idx_blocks
+        idx_cap = 131074 if int(seq_id) == 0 else 32768
+        self.max_idx_blocks: int = min(raw_idx_blocks, idx_cap) if mode == "gfx1100" else raw_idx_blocks
 
         # Device / host containers
         self.gdn_states: List[List[Any]] = []
@@ -2487,10 +2488,10 @@ class FlashNextEngine(BackendRunner):
             _ = Device[dev]
 
         loader = ShardedModelLoader.from_engine_config(cfg)
-        device_shards: List[DeviceWeightShard] = []
-        hc_shards: List[DeviceWeightShard] = []
-        for rank, dev in enumerate(devices):
-            # Upload TP=2/EP=2 sharded weights with router kept F32 (matches tq2_moe.py router_logits_src)
+        from concurrent.futures import ThreadPoolExecutor as _TPE
+
+        def _upload_one_rank(rank_dev: Tuple[int, str]) -> Tuple[DeviceWeightShard, DeviceWeightShard]:
+            rank, dev = rank_dev
             sh = loader.upload_shard_to_device(
                 rank,
                 dev,
@@ -2501,8 +2502,6 @@ class FlashNextEngine(BackendRunner):
                 shard_router=False,
                 tensor_filter=lambda n: not _is_hc_lr_tensor(n),
             )
-            device_shards.append(sh)
-            # Upload replicated full HC_LR=320 down/up weights (matches gtt_hc.py single-launch zero-AR HC)
             hc_sh = loader.upload_shard_to_device(
                 0,
                 dev,
@@ -2512,7 +2511,15 @@ class FlashNextEngine(BackendRunner):
                 router_bf16=False,
                 tensor_filter=_is_hc_lr_tensor,
             )
-            hc_shards.append(hc_sh)
+            return sh, hc_sh
+
+        if len(devices) > 1:
+            with _TPE(max_workers=len(devices), thread_name_prefix="flash-next-upload") as _ex:
+                uploaded = list(_ex.map(_upload_one_rank, enumerate(devices)))
+        else:
+            uploaded = [_upload_one_rank((0, devices[0]))]
+        device_shards = [u[0] for u in uploaded]
+        hc_shards = [u[1] for u in uploaded]
 
         hadamard = loader.hadamard
         if hadamard is None and cfg.hadamard_txt and os.path.isfile(cfg.hadamard_txt):
@@ -3765,11 +3772,7 @@ class FlashNextEngine(BackendRunner):
         seq_np = np.zeros((T,), dtype=np.int32)
         cur_blocks = (start_pos + T + IDX_BLOCK - 1) // IDX_BLOCK
         needed_blocks = max(8192, ((cur_blocks + 4095) // 4096) * 4096)
-        hw = getattr(self, "_idx_high_water", 8192)
-        if needed_blocks > hw:
-            hw = needed_blocks
-            self._idx_high_water = hw
-        idx_max_blocks = min(slot.max_idx_blocks, hw)
+        idx_max_blocks = slot.max_idx_blocks
         total_blks_np = np.asarray([cur_blocks], dtype=np.int32)
 
         # For small decode T<=16, gather PLE IQ4_NL directly in-thread (~15 us) to avoid thread/queue wakeup overhead

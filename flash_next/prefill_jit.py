@@ -1032,13 +1032,7 @@ class PrefillJitExecutor:
         toks_np = np.asarray(tokens, dtype=np.int32)
         pos_np = np.arange(start_pos, start_pos + T, dtype=np.int32)
         cur_blocks = (start_pos + T + IDX_BLOCK - 1) // IDX_BLOCK
-        needed_blocks = max(8192, ((cur_blocks + 4095) // 4096) * 4096)
-        hw = getattr(eng, "_idx_high_water", 8192)
-        if needed_blocks > hw:
-            hw = needed_blocks
-            eng._idx_high_water = hw
-        idx_max_blocks = min(slot.max_idx_blocks, hw)
-        eff_max_blocks = min(slot.max_idx_blocks, idx_max_blocks)
+        eff_max_blocks = slot.max_idx_blocks
         total_blks_np = np.asarray([cur_blocks], dtype=np.int32)
 
         if eng.ple_prefetcher is not None:

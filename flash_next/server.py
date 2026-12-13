@@ -1095,12 +1095,56 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
         channel_id = str(req.get("channel_id") or req.get("user") or "default")
         is_tool_res = bool(messages and messages[-1].get("role") == "tool")
 
+        client_ip = str(self.client_address[0]) if getattr(self, "client_address", None) else "unknown"
+        max_per_ip = int(os.environ.get("FLASH_NEXT_MAX_CONCURRENT_PER_IP", "8"))
+        ip_lock = getattr(self.server, "_ip_inflight_lock", None)
+        if ip_lock is None:
+            ip_lock = threading.Lock()
+            self.server._ip_inflight_lock = ip_lock
+            self.server._ip_inflight = {}
+        with ip_lock:
+            cur_ip = int(self.server._ip_inflight.get(client_ip, 0))
+            if max_per_ip > 0 and cur_ip >= max_per_ip:
+                self._send_json(429, {"error": {"message": f"Too many concurrent requests from {client_ip} (limit={max_per_ip})", "type": "rate_limit_error"}})
+                return
+            self.server._ip_inflight[client_ip] = cur_ip + 1
+        try:
+            self._handle_openai_chat_inner(req, eng, model, messages, tools, stream, enable_thinking, effort, sampling, channel_id, is_tool_res)
+        finally:
+            with ip_lock:
+                rem = int(self.server._ip_inflight.get(client_ip, 1)) - 1
+                if rem <= 0:
+                    self.server._ip_inflight.pop(client_ip, None)
+                else:
+                    self.server._ip_inflight[client_ip] = rem
+
+    def _handle_openai_chat_inner(
+        self, req, eng, model, messages, tools, stream, enable_thinking, effort, sampling, channel_id, is_tool_res
+    ) -> None:
         prompt_tokens, mm_embeds, mrope_pos = eng.prepare_prompt(
             messages,
             tools=tools,
             enable_thinking=enable_thinking,
             reasoning_effort=effort,
         )
+        max_ctx = int(getattr(getattr(eng, "scheduler", None), "kv_pool", None).kv_cfg.max_context) if hasattr(getattr(eng, "scheduler", None), "kv_pool") else 524288
+        if len(prompt_tokens) >= max_ctx:
+            self._send_json(400, {"error": {"message": f"Prompt length ({len(prompt_tokens)}) exceeds max context ({max_ctx})", "type": "invalid_request_error"}})
+            return
+        if len(prompt_tokens) + sampling.max_tokens > max_ctx:
+            orig_mt = sampling.max_tokens
+            sampling = SamplingParams(
+                temperature=sampling.temperature,
+                top_p=sampling.top_p,
+                top_k=sampling.top_k,
+                min_p=sampling.min_p,
+                presence_penalty=sampling.presence_penalty,
+                repetition_penalty=sampling.repetition_penalty,
+                max_tokens=max(1, max_ctx - len(prompt_tokens)),
+                stop=sampling.stop,
+                seed=sampling.seed,
+            )
+            print(f"[req] clamped max_tokens {orig_mt} -> {sampling.max_tokens} for prompt={len(prompt_tokens)}t (max_ctx={max_ctx})", file=sys.stderr, flush=True)
 
         cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
         created = int(time.time())
