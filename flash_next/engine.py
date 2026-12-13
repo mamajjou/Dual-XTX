@@ -3060,11 +3060,24 @@ class FlashNextEngine(BackendRunner):
             slot = self._get_or_create_slot(seq_id)
             return slot.snapshot_to_checkpoint(pos, boundary_kind)
 
+    def _ensure_slot_idx_capacity(self, slot: SequenceSlotState, target_pos: int) -> bool:
+        """Grow slot idx_pooled_bf16 if needed and immediately reclaim stale decode JITs & VRAM cache."""
+        grew = slot.ensure_idx_capacity(target_pos)
+        if grew and self.mode == "gfx1100":
+            self._clear_decode_jit_caches()
+            gc.collect()
+            for dev in self.devices:
+                alloc = getattr(Device[dev], "allocator", None)
+                if alloc is not None and hasattr(alloc, "free_cache"):
+                    alloc.free_cache()
+        return grew
+
     def restore_recurrent(self, seq_id: int, checkpoint: RecurrentCheckpoint) -> None:
         with self._lock:
             if self._batched_decode is not None:
                 self._batched_decode._synced_epoch.pop(int(seq_id), None)
             slot = self._get_or_create_slot(seq_id)
+            self._ensure_slot_idx_capacity(slot, int(checkpoint.pos) + 64)
             slot.restore_from_checkpoint(checkpoint)
 
     # ------------------------------------------------------------------
@@ -4747,7 +4760,7 @@ class FlashNextEngine(BackendRunner):
 
         for idx, (sid, chunk, pos, is_final) in enumerate(zip(seq_ids, token_chunks, start_positions, is_final_chunk)):
             slot = self._get_or_create_slot(sid)
-            slot.ensure_idx_capacity(int(pos) + len(chunk) + 16)
+            self._ensure_slot_idx_capacity(slot, int(pos) + len(chunk) + 16)
             if step_ctrl.kv_page_tables is not None and idx < len(step_ctrl.kv_page_tables):
                 slot.sync_page_table(step_ctrl.kv_page_tables[idx])
 
@@ -4853,7 +4866,7 @@ class FlashNextEngine(BackendRunner):
 
         for idx, (sid, step_toks, sched_pos) in enumerate(zip(seq_ids, input_tokens, positions)):
             slot = self._get_or_create_slot(sid)
-            slot.ensure_idx_capacity(int(sched_pos) + len(step_toks) + 16)
+            self._ensure_slot_idx_capacity(slot, int(sched_pos) + len(step_toks) + 16)
             if step_ctrl.kv_page_tables is not None and idx < len(step_ctrl.kv_page_tables):
                 slot.sync_page_table(step_ctrl.kv_page_tables[idx])
 
