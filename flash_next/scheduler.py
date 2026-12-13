@@ -970,6 +970,11 @@ class ContinuousBatchScheduler:
                 print(f"[flash-next-scheduler] ERROR in step(): {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
                 traceback.print_exc(file=sys.stderr)
                 self._fail_active_sequences_on_error(exc)
+                msg = str(exc)
+                if any(k in msg for k in ("MMU fault", "HW fault", "device hang", "AMD hang", "memory_lost", "failed with 1")):
+                    import os as _os
+                    print(f"[flash-next-fatal] Unrecoverable GPU fault ({msg}); exiting for clean auto-restart.", file=sys.stderr, flush=True)
+                    _os._exit(2)
 
     # ------------------------------------------------------------------
     # Telemetry
