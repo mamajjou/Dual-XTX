@@ -515,7 +515,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if engine.mode == "gfx1100" and engine.use_jit and not getattr(args, "no_warmup", False):
         t_w0 = time.perf_counter()
         warmup_serve_engine(engine, serving)
-        print(f"[flash-next] JIT warmup complete in {time.perf_counter() - t_w0:.1f}s", flush=True)
+        vram_msg = ""
+        try:
+            from tinygrad.helpers import GlobalCounters
+            devs = [f"{d}={GlobalCounters.mem_used_per_device.get(d, 0) / (1024**3):.2f}GiB" for d in engine.devices]
+            vram_msg = " (" + ", ".join(devs) + ")"
+        except Exception:
+            pass
+        print(f"[flash-next] JIT warmup complete in {time.perf_counter() - t_w0:.1f}s{vram_msg}", flush=True)
     stop_requested = threading.Event()
     serving.scheduler.start()
     if engine.mode == "gfx1100":

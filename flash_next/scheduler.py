@@ -486,21 +486,33 @@ class ContinuousBatchScheduler:
         # Ensure at least 1 suffix token remains when prompt is non-empty so runner produces initial logits
         # unless checkpoint matches exact prompt (handled gracefully by feeding last token if possible,
         # or if exact match on single-token/checkpoint boundary, jumping to decode with anchor token).
-        if match.matched_tokens > 0 and match.checkpoint is not None:
-            self.kv_pool.create_sequence(
-                state.seq_id,
-                shared_pages=match.page_ids,
-                n_tokens=match.matched_tokens,
-            )
-            self.runner.restore_recurrent(state.seq_id, match.checkpoint)
-            state.cached_tokens = match.matched_tokens
-            state.prefill_cursor = match.matched_tokens
-            state.last_checkpoint_pos = match.matched_tokens
-        else:
-            self.kv_pool.create_sequence(state.seq_id, shared_pages=None, n_tokens=0)
-            state.cached_tokens = 0
-            state.prefill_cursor = 0
-            state.last_checkpoint_pos = 0
+        try:
+            if match.matched_tokens > 0 and match.checkpoint is not None:
+                self.kv_pool.create_sequence(
+                    state.seq_id,
+                    shared_pages=match.page_ids,
+                    n_tokens=match.matched_tokens,
+                )
+                self.runner.restore_recurrent(state.seq_id, match.checkpoint)
+                state.cached_tokens = match.matched_tokens
+                state.prefill_cursor = match.matched_tokens
+                state.last_checkpoint_pos = match.matched_tokens
+            else:
+                self.kv_pool.create_sequence(state.seq_id, shared_pages=None, n_tokens=0)
+                state.cached_tokens = 0
+                state.prefill_cursor = 0
+                state.last_checkpoint_pos = 0
+        except Exception as exc:
+            state.status = "error"
+            state.finish_reason = "error"
+            state.error = f"{type(exc).__name__}: {exc}"
+            state.finished_at = time.perf_counter()
+            try:
+                self._release_seq_resources_unlocked(state.seq_id)
+            except Exception:
+                pass
+            self._emit_done_event(state)
+            raise
 
         if self.drafter is not None:
             self.drafter.reset_sequence(state.seq_id)
@@ -600,6 +612,17 @@ class ContinuousBatchScheduler:
         report.prefill_tokens = chunk_len
         report.prefill_bucket = bucket_tokens
 
+        # On final chunk, emit first_token BEFORE taking the checkpoint snapshot so TTFT is not delayed!
+        first_tok_done = False
+        if is_final:
+            state.prefill_done_at = time.perf_counter()
+            self._active_prefill.pop(state.seq_id, None)
+            if res.first_token is not None:
+                first_tok_done = self._append_generated_token_unlocked(state, res.first_token)
+                report.decode_tokens_emitted += 1
+                if not first_tok_done:
+                    state.pending_anchor_token = res.first_token
+
         # Snapshot GDN+PLE recurrent checkpoint at periodic strides OR end of prompt (turn boundary)
         boundary = self.radix_cache.should_checkpoint(
             end_pos,
@@ -614,15 +637,9 @@ class ContinuousBatchScheduler:
             state.last_checkpoint_pos = end_pos
 
         if is_final:
-            state.prefill_done_at = time.perf_counter()
-            self._active_prefill.pop(state.seq_id, None)
-            if res.first_token is not None:
-                done = self._append_generated_token_unlocked(state, res.first_token)
-                report.decode_tokens_emitted += 1
-                if done:
-                    self._finish_sequence_unlocked(state, report)
-                    return
-                state.pending_anchor_token = res.first_token
+            if first_tok_done:
+                self._finish_sequence_unlocked(state, report)
+                return
             else:
                 state.pending_anchor_token = state.prompt_tokens[-1] if state.prompt_tokens else 0
             state.status = "decode"

@@ -1623,31 +1623,25 @@ class SequenceSlotState:
     def _assemble_full_gdn_state(self) -> Tuple[np.ndarray, np.ndarray]:
         """Interleave per-rank GDN states and conv states into sharding-invariant host arrays."""
         np_dt = np.float32 if self.gdn_dtype == "fp32" else np.float16
+        d_conv_m1 = self.cfg.ssm_d_conv - 1
+        n_heads_c = 2 * self.cfg.ssm_k_heads + self.cfg.ssm_v_heads
         full_s = np.zeros((self.n_gdn, self.cfg.ssm_v_heads, self.S, self.S), dtype=np_dt)
-        full_c = np.zeros((self.n_gdn, self.cfg.ssm_conv_channels, self.cfg.ssm_d_conv - 1), dtype=np.float32)
-        qk_full = self.cfg.ssm_k_heads * self.S
+        full_c_heads = np.zeros((self.n_gdn, n_heads_c, self.S, d_conv_m1), dtype=np.float32)
         for r in range(self.tp_size):
             spec = self.specs[r]
             hk_l = len(spec.gdn_k_heads)
             hv_l = len(spec.gdn_v_heads)
-            qk_l = hk_l * self.S
+            vh_idx = np.asarray(spec.gdn_v_heads, dtype=np.intp)
+            kh_idx = np.asarray(spec.gdn_k_heads, dtype=np.intp)
             for g in range(self.n_gdn):
                 sr = self.gdn_states[r][g].numpy() if self.mode == "gfx1100" else self.gdn_states[r][g]
                 cr = self.gdn_conv_states[r][g].numpy() if self.mode == "gfx1100" else self.gdn_conv_states[r][g]
-                for li, vh in enumerate(spec.gdn_v_heads):
-                    full_s[g, vh] = sr[li]
-                # Q channels
-                for li, kh in enumerate(spec.gdn_k_heads):
-                    full_c[g, kh * self.S : (kh + 1) * self.S] = cr[li * self.S : (li + 1) * self.S]
-                    full_c[g, qk_full + kh * self.S : qk_full + (kh + 1) * self.S] = cr[
-                        qk_l + li * self.S : qk_l + (li + 1) * self.S
-                    ]
-                # V channels
-                for li, vh in enumerate(spec.gdn_v_heads):
-                    full_c[g, 2 * qk_full + vh * self.S : 2 * qk_full + (vh + 1) * self.S] = cr[
-                        2 * qk_l + li * self.S : 2 * qk_l + (li + 1) * self.S
-                    ]
-        return full_s, full_c
+                full_s[g, vh_idx] = sr
+                cr_h = cr.reshape(2 * hk_l + hv_l, self.S, d_conv_m1)
+                full_c_heads[g, kh_idx] = cr_h[:hk_l]
+                full_c_heads[g, self.cfg.ssm_k_heads + kh_idx] = cr_h[hk_l : 2 * hk_l]
+                full_c_heads[g, 2 * self.cfg.ssm_k_heads + vh_idx] = cr_h[2 * hk_l :]
+        return full_s, full_c_heads.reshape(self.n_gdn, self.cfg.ssm_conv_channels, d_conv_m1)
 
     def _scatter_full_gdn_state(
         self,
