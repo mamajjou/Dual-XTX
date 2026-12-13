@@ -38,6 +38,8 @@ from flash_next.engine import (
 from flash_next.kernels.compiler import Estimates, get_device_arch, make_program_fxn
 from flash_next.kernels.gdn_kernels import gdn_chunk64_wy_prefill, gdn_pre_prefill
 from flash_next.kernels.gtt_hc import (
+    gtt_allreduce_q8_fd,
+    gtt_allreduce_q8_hc_write_fd,
     gtt_allreduce_q8_pack,
     gtt_allreduce_q8_unpack_add,
     hc_read_prefill,
@@ -409,8 +411,11 @@ class PrefillJitExecutor:
                 )[0].reshape(T, c.n_embd)
                 if use_ar and mbox_pf is not None and tb is not None:
                     # Use call_id=1 -> set=0 so Layer 0's AR#1 (call_id=0 -> set=1) strictly alternates!
-                    pk = gtt_allreduce_q8_pack(emb_local, mbox_pf, tb, T, c.n_embd, call_id=1)
-                    emb = gtt_allreduce_q8_unpack_add(pk, mbox_pf, tb, T, c.n_embd, call_id=1)
+                    if T >= 128:
+                        emb = gtt_allreduce_q8_fd(emb_local, mbox_pf, tb, T, c.n_embd, call_id=1)
+                    else:
+                        pk = gtt_allreduce_q8_pack(emb_local, mbox_pf, tb, T, c.n_embd, call_id=1)
+                        emb = gtt_allreduce_q8_unpack_add(pk, mbox_pf, tb, T, c.n_embd, call_id=1)
                 else:
                     emb = emb_local
                 if mm_e is not None:
@@ -575,6 +580,10 @@ class PrefillJitExecutor:
             shexp_out=shexp_local, sh_logit=route["sh_logit"],
         )
         if use_ar and mbox_pf is not None and tb is not None:
+            if T >= 128:
+                return gtt_allreduce_q8_hc_write_fd(
+                    r_mid, moe_local, inj_ffn, mbox_pf, tb, T, call_id=1, r_bf16=r_bf16,
+                )
             pk = gtt_allreduce_q8_pack(moe_local, mbox_pf, tb, T, c.n_embd, call_id=1)
             moe_sum = gtt_allreduce_q8_unpack_add(pk, mbox_pf, tb, T, c.n_embd, call_id=1)
         else:
@@ -655,11 +664,17 @@ class PrefillJitExecutor:
                 mixer_local = q8_wmma_prefill(ws[12], y_q8, c.n_embd, v_local_dim, T)
 
                 if use_ar and mbox_pf is not None and tb is not None:
-                    pk = gtt_allreduce_q8_pack(mixer_local, mbox_pf, tb, T, c.n_embd, call_id=0)
-                    mixer_sum = gtt_allreduce_q8_unpack_add(pk, mbox_pf, tb, T, c.n_embd, call_id=0)
+                    if T >= 128:
+                        r_mid = gtt_allreduce_q8_hc_write_fd(
+                            r_in.reshape(T, c.hc, c.n_embd), mixer_local, inj_attn, mbox_pf, tb, T,
+                            call_id=0, r_bf16=r_bf16, r_out=r_out,
+                        )
+                    else:
+                        pk = gtt_allreduce_q8_pack(mixer_local, mbox_pf, tb, T, c.n_embd, call_id=0)
+                        mixer_sum = gtt_allreduce_q8_unpack_add(pk, mbox_pf, tb, T, c.n_embd, call_id=0)
+                        r_mid = hc_write_prefill(r_in.reshape(T, c.hc, c.n_embd), mixer_sum, inj_attn, T, r_bf16=r_bf16, r_out=r_out)
                 else:
-                    mixer_sum = mixer_local
-                r_mid = hc_write_prefill(r_in.reshape(T, c.hc, c.n_embd), mixer_sum, inj_attn, T, r_bf16=r_bf16, r_out=r_out)
+                    r_mid = hc_write_prefill(r_in.reshape(T, c.hc, c.n_embd), mixer_local, inj_attn, T, r_bf16=r_bf16, r_out=r_out)
 
                 r_end = self._run_hc_ffn_moe_tail(
                     r, T, r_mid, inj_attn,
@@ -799,11 +814,17 @@ class PrefillJitExecutor:
                 mixer_local = q8_wmma_prefill(ws[7], ctx_q8, c.n_embd, q_heads_l * c.head_dim, T)
 
                 if use_ar and mbox_pf is not None and tb is not None:
-                    pk = gtt_allreduce_q8_pack(mixer_local, mbox_pf, tb, T, c.n_embd, call_id=0)
-                    mixer_sum = gtt_allreduce_q8_unpack_add(pk, mbox_pf, tb, T, c.n_embd, call_id=0)
+                    if T >= 128:
+                        r_mid = gtt_allreduce_q8_hc_write_fd(
+                            r_in.reshape(T, c.hc, c.n_embd), mixer_local, inj_attn, mbox_pf, tb, T,
+                            call_id=0, r_bf16=r_bf16, r_out=r_out,
+                        )
+                    else:
+                        pk = gtt_allreduce_q8_pack(mixer_local, mbox_pf, tb, T, c.n_embd, call_id=0)
+                        mixer_sum = gtt_allreduce_q8_unpack_add(pk, mbox_pf, tb, T, c.n_embd, call_id=0)
+                        r_mid = hc_write_prefill(r_in.reshape(T, c.hc, c.n_embd), mixer_sum, inj_attn, T, r_bf16=r_bf16, r_out=r_out)
                 else:
-                    mixer_sum = mixer_local
-                r_mid = hc_write_prefill(r_in.reshape(T, c.hc, c.n_embd), mixer_sum, inj_attn, T, r_bf16=r_bf16, r_out=r_out)
+                    r_mid = hc_write_prefill(r_in.reshape(T, c.hc, c.n_embd), mixer_local, inj_attn, T, r_bf16=r_bf16, r_out=r_out)
 
                 r_end = self._run_hc_ffn_moe_tail(
                     r, T, r_mid, inj_attn,

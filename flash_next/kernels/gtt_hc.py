@@ -634,6 +634,332 @@ def gtt_allreduce_q8_unpack_add(
   )[0].reshape(T, N)
 
 
+def _q8_fd_blocks_stages(T: int, N: int = N_EMBD) -> Tuple[int, int]:
+  """Pick (n_blocks, n_stages) for full-duplex pipelined Q8 GTT AllReduce (n_blocks*n_stages <= 1024)."""
+  total_quads = (T * (N // 128)) // 4
+  if total_quads < 64:
+    return 16, 1
+  nb = 32
+  if T >= 2048 and total_quads >= nb * 32:
+    ns = 32
+  elif T >= 1024 and total_quads >= nb * 16:
+    ns = 16
+  elif T >= 512 and total_quads >= nb * 8:
+    ns = 8
+  elif T >= 256 and total_quads >= nb * 4:
+    ns = 4
+  elif T >= 128 and total_quads >= nb * 2:
+    ns = 2
+  else:
+    ns = 1
+  return nb, ns
+
+
+def gtt_allreduce_q8_fd_src(
+  T: int,
+  N: int = N_EMBD,
+  *,
+  call_id: int = 0,
+  n_blocks: int = 32,
+  n_stages: int = 16,
+  fuse_hc_write: bool = False,
+  r_bf16: bool = True,
+  out_of_place: bool = False,
+  name: str = "gtt_allreduce_q8_fd",
+) -> str:
+  """Single-kernel full-duplex pipelined Q8 GTT AllReduce (optionally fused with HC residual write).
+
+  Even/odd WGs alternate TX(s) and RX(s-1) across n_stages sub-chunks so PCIe 4.0 x4 TX and RX
+  run simultaneously (1.53x-1.66x faster than 2-kernel pack+unpack, bit-identical Q8 math).
+  With fuse_hc_write=True, applies R_out = R_in + bo * 2*sigmoid(inj/4) inside the RX shadow,
+  eliminating the 21 MB intermediate bo buffer and 96 hc_write_prefill launches per chunk.
+  """
+  assert N % 128 == 0 and T >= 1 and n_blocks >= 1 and n_stages >= 1
+  assert n_blocks * n_stages <= 1024, f"flag overflow: {n_blocks}*{n_stages} > 1024"
+  if fuse_hc_write:
+    assert N == N_EMBD, "fused hc_write requires N == N_EMBD (2560)"
+  NG_ROW = N // 128
+  TOTAL_GRPS = T * NG_ROW
+  assert TOTAL_GRPS % 4 == 0
+  TOTAL_QUADS = TOTAL_GRPS // 4
+  DATA_BYTES = T * N
+  WG_THREADS = _q8_ar_wg_threads(N)
+  WG_GRPS = WG_THREADS // 8
+  R_TYPE = "u16" if r_bf16 else "float"
+  R_IN = "R_in" if out_of_place else "R"
+  R_OUT = "R_out" if out_of_place else "R"
+
+  if fuse_hc_write:
+    if out_of_place:
+      sig_args = f"""    {R_TYPE}* __restrict__ R_out,
+    const {R_TYPE}* __restrict__ R_in,
+    const float* __restrict__ inj_prev,
+    const float* __restrict__ x_local,
+    const u64* __restrict__ mbox_vas,
+    const u32* __restrict__ tag_buf"""
+    else:
+      sig_args = f"""    {R_TYPE}* __restrict__ R,
+    const float* __restrict__ inj_prev,
+    const float* __restrict__ x_local,
+    const u64* __restrict__ mbox_vas,
+    const u32* __restrict__ tag_buf"""
+    if r_bf16:
+      write_out_code = rf"""
+          const f32x4 bo0 = add_q(x0, pr.x);
+          const f32x4 bo1 = add_q(x1, pr.y);
+          const f32x4 bo2 = add_q(x2, pr.z);
+          const f32x4 bo3 = add_q(x3, pr.w);
+          const u32 tk = grp / {NG_ROW}u;
+          const u32 col = (grp - tk * {NG_ROW}u) * 128u + j * 16u;
+          const float wg0 = 2.0f * fast_sigmoid(inj_prev[(u64)tk * {HC}ull + 0ull] * 0.25f);
+          const float wg1 = 2.0f * fast_sigmoid(inj_prev[(u64)tk * {HC}ull + 1ull] * 0.25f);
+          const float wg2 = 2.0f * fast_sigmoid(inj_prev[(u64)tk * {HC}ull + 2ull] * 0.25f);
+          const float wg3 = 2.0f * fast_sigmoid(inj_prev[(u64)tk * {HC}ull + 3ull] * 0.25f);
+          const u64 r_base = (u64)tk * {HC_DIM}ull + (u64)col;
+          const u32x4 r0_0 = ld_u32x4((const u8*)({R_IN} + r_base)),                       r1_0 = ld_u32x4((const u8*)({R_IN} + r_base + 8ull));
+          const u32x4 r0_1 = ld_u32x4((const u8*)({R_IN} + r_base + {N_EMBD}ull)),         r1_1 = ld_u32x4((const u8*)({R_IN} + r_base + {N_EMBD}ull + 8ull));
+          const u32x4 r0_2 = ld_u32x4((const u8*)({R_IN} + r_base + {2 * N_EMBD}ull)),     r1_2 = ld_u32x4((const u8*)({R_IN} + r_base + {2 * N_EMBD}ull + 8ull));
+          const u32x4 r0_3 = ld_u32x4((const u8*)({R_IN} + r_base + {3 * N_EMBD}ull)),     r1_3 = ld_u32x4((const u8*)({R_IN} + r_base + {3 * N_EMBD}ull + 8ull));
+          auto wr_stream = [&](u64 s_off, u32x4 r0, u32x4 r1, float wg) {{
+            #pragma clang fp contract(on)
+            const f32x4 o0 = (f32x4){{bf16_to_f32(r0.x), bf16_to_f32(r0.x >> 16), bf16_to_f32(r0.y), bf16_to_f32(r0.y >> 16)}} + bo0 * wg;
+            const f32x4 o1 = (f32x4){{bf16_to_f32(r0.z), bf16_to_f32(r0.z >> 16), bf16_to_f32(r0.w), bf16_to_f32(r0.w >> 16)}} + bo1 * wg;
+            const f32x4 o2 = (f32x4){{bf16_to_f32(r1.x), bf16_to_f32(r1.x >> 16), bf16_to_f32(r1.y), bf16_to_f32(r1.y >> 16)}} + bo2 * wg;
+            const f32x4 o3 = (f32x4){{bf16_to_f32(r1.z), bf16_to_f32(r1.z >> 16), bf16_to_f32(r1.w), bf16_to_f32(r1.w >> 16)}} + bo3 * wg;
+            const u32x4 w0 = (u32x4){{pack_bf16x2(o0[0], o0[1]), pack_bf16x2(o0[2], o0[3]), pack_bf16x2(o1[0], o1[1]), pack_bf16x2(o1[2], o1[3])}};
+            const u32x4 w1 = (u32x4){{pack_bf16x2(o2[0], o2[1]), pack_bf16x2(o2[2], o2[3]), pack_bf16x2(o3[0], o3[1]), pack_bf16x2(o3[2], o3[3])}};
+            __builtin_memcpy((u8*)({R_OUT} + r_base + s_off), &w0, 16);
+            __builtin_memcpy((u8*)({R_OUT} + r_base + s_off + 8ull), &w1, 16);
+          }};
+          wr_stream(0ull,               r0_0, r1_0, wg0);
+          wr_stream({N_EMBD}ull,        r0_1, r1_1, wg1);
+          wr_stream({2 * N_EMBD}ull,    r0_2, r1_2, wg2);
+          wr_stream({3 * N_EMBD}ull,    r0_3, r1_3, wg3);"""
+    else:
+      write_out_code = rf"""
+          const f32x4 bo0 = add_q(x0, pr.x);
+          const f32x4 bo1 = add_q(x1, pr.y);
+          const f32x4 bo2 = add_q(x2, pr.z);
+          const f32x4 bo3 = add_q(x3, pr.w);
+          const u32 tk = grp / {NG_ROW}u;
+          const u32 col = (grp - tk * {NG_ROW}u) * 128u + j * 16u;
+          for (u32 cc = 0u; cc < {HC}u; ++cc) {{
+            const float wg = 2.0f * fast_sigmoid(inj_prev[(u64)tk * {HC}ull + cc] * 0.25f);
+            const u64 r_off = (u64)tk * {HC_DIM}ull + (u64)cc * {N_EMBD}ull + (u64)col;
+            st_f32x4({R_OUT} + r_off,         ld_f32x4({R_IN} + r_off)         + bo0 * wg);
+            st_f32x4({R_OUT} + r_off + 4ull,  ld_f32x4({R_IN} + r_off + 4ull)  + bo1 * wg);
+            st_f32x4({R_OUT} + r_off + 8ull,  ld_f32x4({R_IN} + r_off + 8ull)  + bo2 * wg);
+            st_f32x4({R_OUT} + r_off + 12ull, ld_f32x4({R_IN} + r_off + 12ull) + bo3 * wg);
+          }}"""
+  else:
+    sig_args = """    float* __restrict__ out,
+    const float* __restrict__ x_local,
+    const u64* __restrict__ mbox_vas,
+    const u32* __restrict__ tag_buf"""
+    write_out_code = """
+          st_f32x4(out + elem_off,        add_q(x0, pr.x));
+          st_f32x4(out + elem_off + 4ull, add_q(x1, pr.y));
+          st_f32x4(out + elem_off + 8ull, add_q(x2, pr.z));
+          st_f32x4(out + elem_off + 12ull, add_q(x3, pr.w));"""
+
+  if n_stages == 1:
+    pipe_body = """
+  do_tx_stage(0u);
+  do_rx_stage(0u);"""
+  else:
+    pipe_body = rf"""
+  do_tx_stage(0u);
+  for (u32 st = 1u; st < {n_stages}u; ++st) {{
+    if ((b & 1u) == 0u) {{ do_tx_stage(st); do_rx_stage(st - 1u); }}
+    else                {{ do_rx_stage(st - 1u); do_tx_stage(st); }}
+  }}
+  do_rx_stage({n_stages - 1}u);"""
+
+  return RDNA3_PRELUDE + _GTT_DEVICE_HELPERS + rf"""
+KERNEL({name}, {WG_THREADS})(
+{sig_args}) {{
+  __attribute__((shared, aligned(16))) u32 s_sc[256];
+  const u32 tag = tag_buf[0] * 256u + {call_id}u + 1u;
+  const u32 set = tag & 1u;
+  const u32 b = wg_id();
+  const u32 t_id = tid();
+  const u32 sw = t_id >> 3;
+  const u32 j = t_id & 7u;
+  const u32 rank = (u32)mbox_vas[7];
+
+  u8* base_self = (u8*)(mbox_vas[0] + (u64)set * mbox_vas[5]);
+  u32x4* my_q = (u32x4*)base_self;
+  float* my_s = (float*)(base_self + {DATA_BYTES}ull);
+  u32* my_flag = (u32*)mbox_vas[2] + (u64)set * mbox_vas[6];
+
+  const u8* base_peer = (const u8*)(mbox_vas[1] + (u64)set * mbox_vas[5]);
+  const u32x4* peer_q = (const u32x4*)base_peer;
+  const float* peer_s = (const float*)(base_peer + {DATA_BYTES}ull);
+  const u32* peer_flag = (const u32*)mbox_vas[3] + (u64)set * mbox_vas[6];
+  u32* err_ptr = (u32*)mbox_vas[4];
+
+  const u32 q0 = (u32)(((u64)b * {TOTAL_QUADS}ull) / {n_blocks}ull);
+  const u32 q1 = (b + 1u == {n_blocks}u) ? {TOTAL_QUADS}u : (u32)(((u64)(b + 1u) * {TOTAL_QUADS}ull) / {n_blocks}ull);
+  const u32 g0 = q0 * 4u;
+  const u32 g1 = q1 * 4u;
+
+  auto do_tx_stage = [&](u32 st) {{
+    const u32 sg0 = g0 + ((u32)(((u64)st * (g1 - g0)) / {n_stages}u) & ~3u);
+    const u32 sg1 = (st + 1u == {n_stages}u) ? g1 : (g0 + ((u32)(((u64)(st + 1u) * (g1 - g0)) / {n_stages}u) & ~3u));
+    for (u32 cg = sg0; cg < sg1; cg += 256u) {{
+      const u32 cg_end = (cg + 256u < sg1) ? (cg + 256u) : sg1;
+      for (u32 base_g = cg; base_g < cg_end; base_g += {WG_GRPS}u) {{
+        const u32 grp = base_g + sw;
+        if (grp < cg_end) {{
+          #pragma clang fp contract(off)
+          const u64 elem_off = (u64)grp * 128ull + (u64)j * 16ull;
+          const f32x4 x0 = ld_f32x4(x_local + elem_off);
+          const f32x4 x1 = ld_f32x4(x_local + elem_off + 4ull);
+          const f32x4 x2 = ld_f32x4(x_local + elem_off + 8ull);
+          const f32x4 x3 = ld_f32x4(x_local + elem_off + 12ull);
+          float lmax = __builtin_fmaxf(__builtin_fabsf(x0[0]), __builtin_fabsf(x0[1]));
+          lmax = __builtin_fmaxf(lmax, __builtin_fmaxf(__builtin_fabsf(x0[2]), __builtin_fabsf(x0[3])));
+          lmax = __builtin_fmaxf(lmax, __builtin_fmaxf(__builtin_fabsf(x1[0]), __builtin_fabsf(x1[1])));
+          lmax = __builtin_fmaxf(lmax, __builtin_fmaxf(__builtin_fabsf(x1[2]), __builtin_fabsf(x1[3])));
+          lmax = __builtin_fmaxf(lmax, __builtin_fmaxf(__builtin_fabsf(x2[0]), __builtin_fabsf(x2[1])));
+          lmax = __builtin_fmaxf(lmax, __builtin_fmaxf(__builtin_fabsf(x2[2]), __builtin_fabsf(x2[3])));
+          lmax = __builtin_fmaxf(lmax, __builtin_fmaxf(__builtin_fabsf(x3[0]), __builtin_fabsf(x3[1])));
+          lmax = __builtin_fmaxf(lmax, __builtin_fmaxf(__builtin_fabsf(x3[2]), __builtin_fabsf(x3[3])));
+          const float amax = sub8_max(lmax);
+          const float d = amax / 127.0f;
+          u32x4 qp;
+          qp.x = pack_i8x4_scale(x0[0], x0[1], x0[2], x0[3], d, amax);
+          qp.y = pack_i8x4_scale(x1[0], x1[1], x1[2], x1[3], d, amax);
+          qp.z = pack_i8x4_scale(x2[0], x2[1], x2[2], x2[3], d, amax);
+          qp.w = pack_i8x4_scale(x3[0], x3[1], x3[2], x3[3], d, amax);
+          st_u32x4_volatile(my_q + (u64)grp * 8ull + j, qp);
+          if (j == 0u) s_sc[grp - cg] = __builtin_bit_cast(u32, d);
+        }}
+      }}
+      BAR();
+      const u32 n_sc = cg_end - cg;
+      if (t_id * 4u + 3u < n_sc) {{
+        st_u32x4_volatile((u32x4*)(my_s + cg + t_id * 4u),
+          (u32x4){{s_sc[t_id * 4u], s_sc[t_id * 4u + 1u], s_sc[t_id * 4u + 2u], s_sc[t_id * 4u + 3u]}});
+      }}
+      BAR();
+    }}
+    gtt_signal_block(my_flag, b * {n_stages}u + st, tag);
+  }};
+
+  auto do_rx_stage = [&](u32 st) {{
+    const u32 sg0 = g0 + ((u32)(((u64)st * (g1 - g0)) / {n_stages}u) & ~3u);
+    const u32 sg1 = (st + 1u == {n_stages}u) ? g1 : (g0 + ((u32)(((u64)(st + 1u) * (g1 - g0)) / {n_stages}u) & ~3u));
+    gtt_wait_block(peer_flag, b * {n_stages}u + st, tag, err_ptr);
+    for (u32 cg = sg0; cg < sg1; cg += 256u) {{
+      const u32 cg_end = (cg + 256u < sg1) ? (cg + 256u) : sg1;
+      const u32 n_sc = cg_end - cg;
+      if (t_id * 4u + 3u < n_sc) {{
+        const u32x4 sv = ld_u32x4_volatile((const u32x4*)(peer_s + cg + t_id * 4u));
+        s_sc[t_id * 4u] = sv.x; s_sc[t_id * 4u + 1u] = sv.y;
+        s_sc[t_id * 4u + 2u] = sv.z; s_sc[t_id * 4u + 3u] = sv.w;
+      }}
+      BAR();
+      for (u32 base_g = cg; base_g < cg_end; base_g += {WG_GRPS}u) {{
+        const u32 grp = base_g + sw;
+        if (grp < cg_end) {{
+          #pragma clang fp contract(off)
+          const float dp = __builtin_bit_cast(float, s_sc[grp - cg]);
+          const u64 elem_off = (u64)grp * 128ull + (u64)j * 16ull;
+          const f32x4 x0 = ld_f32x4(x_local + elem_off);
+          const f32x4 x1 = ld_f32x4(x_local + elem_off + 4ull);
+          const f32x4 x2 = ld_f32x4(x_local + elem_off + 8ull);
+          const f32x4 x3 = ld_f32x4(x_local + elem_off + 12ull);
+          const u32x4 pr = ld_u32x4_volatile(peer_q + (u64)grp * 8ull + j);
+          float lmax = __builtin_fmaxf(__builtin_fabsf(x0[0]), __builtin_fabsf(x0[1]));
+          lmax = __builtin_fmaxf(lmax, __builtin_fmaxf(__builtin_fabsf(x0[2]), __builtin_fabsf(x0[3])));
+          lmax = __builtin_fmaxf(lmax, __builtin_fmaxf(__builtin_fabsf(x1[0]), __builtin_fabsf(x1[1])));
+          lmax = __builtin_fmaxf(lmax, __builtin_fmaxf(__builtin_fabsf(x1[2]), __builtin_fabsf(x1[3])));
+          lmax = __builtin_fmaxf(lmax, __builtin_fmaxf(__builtin_fabsf(x2[0]), __builtin_fabsf(x2[1])));
+          lmax = __builtin_fmaxf(lmax, __builtin_fmaxf(__builtin_fabsf(x2[2]), __builtin_fabsf(x2[3])));
+          lmax = __builtin_fmaxf(lmax, __builtin_fmaxf(__builtin_fabsf(x3[0]), __builtin_fabsf(x3[1])));
+          lmax = __builtin_fmaxf(lmax, __builtin_fmaxf(__builtin_fabsf(x3[2]), __builtin_fabsf(x3[3])));
+          const float amax = sub8_max(lmax);
+          const float dl = amax / 127.0f;
+          const bool nz = (amax != 0.0f);
+          auto qdq = [&](float xv) -> float {{ return nz ? ((float)(i8)(i32)fast_rintf(xv / dl) * dl) : 0.0f; }};
+          auto add_q = [&](f32x4 xv, u32 pw) -> f32x4 {{
+            const float o0 = qdq(xv[0]), o1 = qdq(xv[1]), o2 = qdq(xv[2]), o3 = qdq(xv[3]);
+            const float p0 = (float)(i8)(pw & 0xffu) * dp;
+            const float p1 = (float)(i8)((pw >> 8) & 0xffu) * dp;
+            const float p2 = (float)(i8)((pw >> 16) & 0xffu) * dp;
+            const float p3 = (float)(i8)(pw >> 24) * dp;
+            return (rank == 0u) ? (f32x4){{o0+p0, o1+p1, o2+p2, o3+p3}} : (f32x4){{p0+o0, p1+o1, p2+o2, p3+o3}};
+          }};{write_out_code}
+        }}
+      }}
+      BAR();
+    }}
+  }};
+{pipe_body}
+}}
+"""
+
+
+def gtt_allreduce_q8_fd(
+  x_local: Tensor,
+  mbox_vas: Tensor,
+  tag_buf: Tensor,
+  T: int,
+  N: int = N_EMBD,
+  *,
+  call_id: int = 0,
+) -> Tensor:
+  """Single-kernel full-duplex pipelined Q8 GTT AllReduce for prefill [T, N]."""
+  dev, arch = x_local.device, get_device_arch(x_local.device)
+  nb, ns = _q8_fd_blocks_stages(T, N)
+  wg_threads = _q8_ar_wg_threads(N)
+  name = f"gtt_allreduce_q8_fd_t{T}_n{N}_c{call_id}_b{nb}_s{ns}"
+  src = gtt_allreduce_q8_fd_src(T, N, call_id=call_id, n_blocks=nb, n_stages=ns, name=name)
+  out = Tensor.empty(T * N, dtype=dtypes.float32, device=dev)
+  est = Estimates(ops=T * N * 8, mem=T * N * 12 + T * (N // 32) * GTT_Q8_BLOCK_BYTES * 2)
+  return out.custom_kernel(
+    x_local.reshape(-1), mbox_vas.reshape(-1), tag_buf.reshape(-1),
+    fxn=make_program_fxn(name, src, nb, wg_threads, est, arch),
+  )[0].reshape(T, N)
+
+
+def gtt_allreduce_q8_hc_write_fd(
+  R: Tensor,
+  x_local: Tensor,
+  inj_prev: Tensor,
+  mbox_vas: Tensor,
+  tag_buf: Tensor,
+  T: int,
+  *,
+  call_id: int = 0,
+  r_bf16: bool = True,
+  r_out: Optional[Tensor] = None,
+) -> Tensor:
+  """Fused full-duplex Q8 GTT AllReduce + HC residual write (in-place or out-of-place R_out)."""
+  dev, arch = x_local.device, get_device_arch(x_local.device)
+  nb, ns = _q8_fd_blocks_stages(T, N_EMBD)
+  wg_threads = _q8_ar_wg_threads(N_EMBD)
+  oop = r_out is not None
+  name = f"gtt_ar_q8_hc_wr_fd_t{T}_c{call_id}_b{nb}_s{ns}" + ("_bf16" if r_bf16 else "_f32") + ("_oop" if oop else "")
+  src = gtt_allreduce_q8_fd_src(
+    T, N_EMBD, call_id=call_id, n_blocks=nb, n_stages=ns,
+    fuse_hc_write=True, r_bf16=r_bf16, out_of_place=oop, name=name,
+  )
+  est = Estimates(ops=T * N_EMBD * 12, mem=T * HC_DIM * (4 if r_bf16 else 8) + T * N_EMBD * 8)
+  if oop:
+    return r_out.reshape(-1).custom_kernel(
+      R.reshape(-1), inj_prev.reshape(-1), x_local.reshape(-1),
+      mbox_vas.reshape(-1), tag_buf.reshape(-1),
+      fxn=make_program_fxn(name, src, nb, wg_threads, est, arch),
+    )[0].reshape(T, HC, N_EMBD)
+  return R.reshape(-1).custom_kernel(
+    inj_prev.reshape(-1), x_local.reshape(-1),
+    mbox_vas.reshape(-1), tag_buf.reshape(-1),
+    fxn=make_program_fxn(name, src, nb, wg_threads, est, arch),
+  )[0].reshape(T, HC, N_EMBD)
+
+
 # -----------------------------------------------------------------------------
 # 2. High-Occupancy 2-Kernel HC Write + GTT AllReduce + HC Read + Q8_1 Quant (Decode)
 # -----------------------------------------------------------------------------

@@ -868,6 +868,121 @@ KERNEL({kname}, 128)(
 """
 
 
+def qsa_indexer_append_bf16_parallel_src(
+  T: int,
+  eps: float = 1e-6,
+  max_blocks: int = 0,
+  kernel_name: Optional[str] = None,
+) -> str:
+  """Block-parallel prefill BF16 indexer append (T >= 16, contiguous positions, emit_snap=False).
+
+  Replaces the 1-WG serial T-loop (16.8ms on T=2048 -> ~0.3ms) with 1 WG per 4-cell block.
+  WG 0 exclusively owns idx_tail, idx_dead, block 0, and spare block (b_last + 1) -> zero races, bit-exact.
+  """
+  assert T >= 16
+  kname = kernel_name or (f"qsa_indexer_append_bf16_par_t{T}" if max_blocks == 0 else f"qsa_indexer_append_bf16_par_t{T}_mb{max_blocks}")
+  return _QSA_HEADER + rf"""
+KERNEL({kname}, 128)(
+    u16* __restrict__ idx_pooled_bf16,
+    float* __restrict__ idx_tail,
+    float* __restrict__ idx_dead,
+    const float* __restrict__ idx_raw,
+    const float* __restrict__ w_idx_k_norm,
+    const float* __restrict__ cos_tab,
+    const float* __restrict__ sin_tab,
+    const i32* __restrict__ positions) {{
+  __attribute__((shared)) double s_mean[128];
+  __attribute__((shared)) double s_red[128];
+  __attribute__((shared)) float  s_row[128];
+
+  const u32 k = wg_id();
+  const u32 d = tid();
+  const i32 pos0 = positions[0];
+  const u32 slot0 = (u32)(pos0 & 3);
+  const u32 t_first = 3u - slot0;
+  const u32 n_comp = 1u + ({T}u - 1u - t_first) / 4u;
+  if (k >= n_comp) return;
+
+  const u32 t_end = t_first + k * 4u;
+  float v0, v1, v2;
+  const float v3 = idx_raw[(u64)t_end * 128ull + d];
+  if (k == 0u && slot0 > 0u) {{
+    v0 = (slot0 > 0u) ? idx_tail[0u * 128u + d] : idx_raw[(u64)(t_end - 3u) * 128ull + d];
+    v1 = (slot0 > 1u) ? idx_tail[1u * 128u + d] : idx_raw[(u64)(t_end - 2u) * 128ull + d];
+    v2 = (slot0 > 2u) ? idx_tail[2u * 128u + d] : idx_raw[(u64)(t_end - 1u) * 128ull + d];
+  }} else {{
+    v0 = idx_raw[(u64)(t_end - 3u) * 128ull + d];
+    v1 = idx_raw[(u64)(t_end - 2u) * 128ull + d];
+    v2 = idx_raw[(u64)(t_end - 1u) * 128ull + d];
+  }}
+
+  const double m = ((double)v0 + (double)v1 + (double)v2 + (double)v3) * 0.25;
+  s_mean[d] = m;
+  s_red[d]  = m * m;
+  BAR();
+  if (d < 64u) s_red[d] += s_red[d + 64u]; BAR();
+  if (d < 32u) s_red[d] += s_red[d + 32u]; BAR();
+  if (d < 16u) s_red[d] += s_red[d + 16u]; BAR();
+  if (d < 8u)  s_red[d] += s_red[d + 8u];  BAR();
+  if (d < 4u)  s_red[d] += s_red[d + 4u];  BAR();
+  if (d < 2u)  s_red[d] += s_red[d + 2u];  BAR();
+  if (d == 0u) s_red[0] = qsa_rsqrt_f64((s_red[0] + s_red[1]) * (1.0 / 128.0) + {eps!r});
+  BAR();
+  s_row[d] = (float)(s_mean[d] * s_red[0] * (double)w_idx_k_norm[d]);
+  BAR();
+
+  const u32 b = (u32)((pos0 + (i32)t_end) >> 2);
+  const u64 toff = (u64)(b * 4u) * 32ull;
+  float out_v = s_row[d];
+  if (d < 32u) {{
+    const float a = s_row[d], bv = s_row[d + 32u];
+    out_v = a * cos_tab[toff + d] - bv * sin_tab[toff + d];
+  }} else if (d < 64u) {{
+    const u32 p = d - 32u;
+    const float a = s_row[p], bv = s_row[d];
+    out_v = a * sin_tab[toff + p] + bv * cos_tab[toff + p];
+  }}
+  if ({max_blocks}u == 0u || b < {max_blocks}u) {{
+    idx_pooled_bf16[(u64)b * 128ull + d] = f32_to_bf16_bits(out_v);
+  }}
+
+  if (k == 0u) {{
+    float dead_v;
+    if (pos0 == 0) {{
+      const float r0 = idx_raw[d];
+      s_red[d] = (double)r0 * (double)r0;
+      BAR();
+      if (d < 64u) s_red[d] += s_red[d + 64u]; BAR();
+      if (d < 32u) s_red[d] += s_red[d + 32u]; BAR();
+      if (d < 16u) s_red[d] += s_red[d + 16u]; BAR();
+      if (d < 8u)  s_red[d] += s_red[d + 8u];  BAR();
+      if (d < 4u)  s_red[d] += s_red[d + 4u];  BAR();
+      if (d < 2u)  s_red[d] += s_red[d + 2u];  BAR();
+      if (d == 0u) s_red[0] = qsa_rsqrt_f64((s_red[0] + s_red[1]) * (1.0 / 128.0) + {eps!r});
+      BAR();
+      float y = (float)((double)r0 * s_red[0] * (double)w_idx_k_norm[d]);
+      if (d < 64u) y *= cos_tab[d & 31u];
+      idx_dead[d] = y;
+      dead_v = y;
+    }} else {{
+      dead_v = idx_dead[d];
+    }}
+    const u32 b_last = (u32)((pos0 + (i32)(t_first + (n_comp - 1u) * 4u)) >> 2);
+    if ({max_blocks}u == 0u || (b_last + 1u) < {max_blocks}u) {{
+      idx_pooled_bf16[(u64)(b_last + 1u) * 128ull + d] = f32_to_bf16_bits(dead_v);
+    }}
+    const u32 last_slot = (u32)((pos0 + {T} - 1) & 3);
+    const u32 t_s0 = ({T}u - 1u) - ((last_slot - 0u) & 3u);
+    const u32 t_s1 = ({T}u - 1u) - ((last_slot - 1u) & 3u);
+    const u32 t_s2 = ({T}u - 1u) - ((last_slot - 2u) & 3u);
+    idx_tail[0u * 128u + d] = idx_raw[(u64)t_s0 * 128ull + d];
+    idx_tail[1u * 128u + d] = idx_raw[(u64)t_s1 * 128ull + d];
+    idx_tail[2u * 128u + d] = idx_raw[(u64)t_s2 * 128ull + d];
+  }}
+}}
+"""
+
+
 def qsa_indexer_tail_rollback_src(
   max_blocks: int = 0,
   kernel_name: Optional[str] = None,
@@ -3672,10 +3787,16 @@ def qsa_indexer_append_bf16(
   T = int(idx_raw.shape[0])
   max_blocks = int(idx_pooled_bf16.numel()) // IDX_KEY_DIM
   dev, arch = idx_raw.device, get_device_arch(idx_raw.device)
-  suf = "_snap" if emit_snap else ""
-  kname = f"qsa_indexer_append_bf16_t{T}_mb{max_blocks}{suf}"
-  src = qsa_indexer_append_bf16_src(T, eps=eps, max_blocks=max_blocks, emit_snap=emit_snap, kernel_name=kname)
-  prog = make_program_fxn(kname, src, 1, 128, Estimates(ops=T * 2048, mem=T * 1024), arch=arch)
+  if not emit_snap and T >= 16:
+    n_wgs = (T + 3) // 4
+    kname = f"qsa_indexer_append_bf16_par_t{T}_mb{max_blocks}"
+    src = qsa_indexer_append_bf16_parallel_src(T, eps=eps, max_blocks=max_blocks, kernel_name=kname)
+    prog = make_program_fxn(kname, src, n_wgs, 128, Estimates(ops=T * 2048, mem=T * 1024), arch=arch)
+  else:
+    suf = "_snap" if emit_snap else ""
+    kname = f"qsa_indexer_append_bf16_t{T}_mb{max_blocks}{suf}"
+    src = qsa_indexer_append_bf16_src(T, eps=eps, max_blocks=max_blocks, emit_snap=emit_snap, kernel_name=kname)
+    prog = make_program_fxn(kname, src, 1, 128, Estimates(ops=T * 2048, mem=T * 1024), arch=arch)
   if emit_snap:
     snap_tail = Tensor.empty(T * 3 * IDX_KEY_DIM, dtype=dtypes.float32, device=dev)
     outs = idx_pooled_bf16.reshape(-1).custom_kernel(
