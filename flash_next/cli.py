@@ -410,6 +410,7 @@ def warmup_serve_engine(engine: FlashNextEngine, serving: ServingEngine) -> List
     # B=2, 4 batched decode warm asynchronously in background while idle!
     warmup_plan: List[Tuple[int, int]] = [
         (9, 6),
+        (2 * small_chunk_t, 2),
         (2 * active_chunk_t, 2),
     ]
     print(
@@ -447,6 +448,19 @@ def warmup_serve_engine(engine: FlashNextEngine, serving: ServingEngine) -> List
             serving.scheduler.kv_pool.free_sequence(warm_sid)
             engine.release_sequence(warm_sid)
 
+    # Warm slot_idx=1 parameterized decode + rollback JITs (B=2) so concurrent dsh title-gen & subagents
+    # never suffer a 17s cold JIT capture on the first B>=2 step!
+    serving.scheduler.submit(
+        [151644, 872, 198, 14981, 198, 151645, 198, 151644, 77091],
+        _WarmSP(temperature=0.6, top_p=0.95, top_k=20, max_tokens=6),
+    )
+    serving.scheduler.submit(
+        [151644, 872, 198, 14982, 198, 151645, 198, 151644, 77091],
+        _WarmSP(temperature=0.6, top_p=0.95, top_k=20, max_tokens=6),
+    )
+    serving.scheduler.run_until_idle()
+    if hasattr(serving.scheduler.radix_cache, "clear"):
+        serving.scheduler.radix_cache.clear()
     return warmup_plan
 
 

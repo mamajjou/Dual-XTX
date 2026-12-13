@@ -1413,7 +1413,7 @@ class SequenceSlotState:
         max_spec_k: int = 16,
         max_seq_generic: int = 4096,
         seed: Optional[int] = None,
-        init_idx_cap: int = 8194,
+        init_idx_cap: int = 32770,
     ) -> None:
         self.seq_id: int = int(seq_id)
         self.slot_idx: int = int(slot_idx)
@@ -2479,7 +2479,7 @@ class FlashNextEngine(BackendRunner):
         self._seq_slots: Dict[int, SequenceSlotState] = {}
         self._free_slots: List[SequenceSlotState] = []
         self._next_slot_idx: int = 0
-        self._highwater_idx_blocks: int = 8194
+        self._highwater_idx_blocks: int = 32770
         self._jit_decode_runners: Dict[Any, Any] = {}
         self._jit_prefill_runners: Dict[Any, Any] = {}
         self._jit_rollback_runners: Dict[Any, Any] = {}
