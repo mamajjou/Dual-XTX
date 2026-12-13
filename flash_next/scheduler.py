@@ -701,7 +701,7 @@ class ContinuousBatchScheduler:
             if first_tok_done:
                 self._finish_sequence_unlocked(state, report)
                 return
-            else:
+            if res.first_token is None:
                 state.pending_anchor_token = state.prompt_tokens[-1] if state.prompt_tokens else 0
             state.status = "decode"
             self._active_decode[state.seq_id] = state
