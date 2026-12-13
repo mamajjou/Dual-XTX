@@ -1413,6 +1413,7 @@ class SequenceSlotState:
         max_spec_k: int = 16,
         max_seq_generic: int = 4096,
         seed: Optional[int] = None,
+        init_idx_cap: int = 8194,
     ) -> None:
         self.seq_id: int = int(seq_id)
         self.slot_idx: int = int(slot_idx)
@@ -1444,8 +1445,7 @@ class SequenceSlotState:
         self._raw_idx_blocks: int = raw_idx_blocks
         # Dynamic bucketed indexer growth: start lean at 32K (8194 blocks = 24 MiB/card) and grow on demand
         # through (8194 -> 32770 -> 131074 -> 262146) up to 1M context via ensure_idx_capacity().
-        init_idx_cap = 8194
-        self.max_idx_blocks: int = min(raw_idx_blocks, init_idx_cap) if mode == "gfx1100" else raw_idx_blocks
+        self.max_idx_blocks: int = min(raw_idx_blocks, int(init_idx_cap)) if mode == "gfx1100" else raw_idx_blocks
 
         # Device / host containers
         self.gdn_states: List[List[Any]] = []
@@ -2458,6 +2458,7 @@ class FlashNextEngine(BackendRunner):
         self._seq_slots: Dict[int, SequenceSlotState] = {}
         self._free_slots: List[SequenceSlotState] = []
         self._next_slot_idx: int = 0
+        self._highwater_idx_blocks: int = 8194
         self._jit_decode_runners: Dict[Any, Any] = {}
         self._jit_prefill_runners: Dict[Any, Any] = {}
         self._jit_rollback_runners: Dict[Any, Any] = {}
@@ -2979,6 +2980,7 @@ class FlashNextEngine(BackendRunner):
                         devices=self.devices,
                         mode="gfx1100" if self.mode == "gfx1100" else "generic",
                         max_spec_k=max(16, self.cfg.drafter.max_draft_tokens + 1),
+                        init_idx_cap=self._highwater_idx_blocks,
                     )
                 self._seq_slots[seq_id] = slot
             return slot
@@ -3064,6 +3066,8 @@ class FlashNextEngine(BackendRunner):
         """Grow slot idx_pooled_bf16 if needed and immediately reclaim stale decode JITs & VRAM cache."""
         grew = slot.ensure_idx_capacity(target_pos)
         if grew and self.mode == "gfx1100":
+            if slot.max_idx_blocks > self._highwater_idx_blocks:
+                self._highwater_idx_blocks = slot.max_idx_blocks
             self._clear_decode_jit_caches()
             gc.collect()
             for dev in self.devices:
