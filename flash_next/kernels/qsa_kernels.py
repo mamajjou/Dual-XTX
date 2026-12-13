@@ -3563,6 +3563,98 @@ def qsa_prep_and_append_t3tcq(
   return outs[0].reshape(T, n_head, HEAD_DIM), outs[1].reshape(T, n_head, HEAD_DIM), outs[2].reshape(kv_pool.shape)
 
 
+
+def qsa_indexer_qk_proj_bf16_src(T: int, *, K: int = 2560, Nk: int = 128, Nq: int = 512, name: str = "qsa_indexer_qk_proj_bf16") -> str:
+  """Fused RDNA3 Wave32 BF16 GEMV for QSA indexer k_proj[128,2560] + q_proj[512,2560] (T=1..16).
+
+  Eliminates TinyGrad naive BF16 reduction kernels (`r_8_2_16_4_4_640_4` = 3.82ms -> ~0.18ms on T=8).
+  160 WGs x 128 threads (4 waves/WG, 1 wave/row), 128-bit coalesced u32x4 weight loads, LDS X tile.
+  """
+  assert 1 <= T <= 16 and K % 256 == 0 and Nk % 4 == 0 and Nq % 4 == 0
+  NK_WGS = Nk // 4
+  # Unroll token accumulation in registers
+  acc_decl = "\n".join(f"  float a{t} = 0.0f;" for t in range(T))
+  fma_lines = []
+  for t in range(T):
+    fma_lines.append(
+      f"    {{ const f32x4 x0 = ld_f32x4(s_x + {t}u * 256u + lane * 8u);"
+      f" const f32x4 x1 = ld_f32x4(s_x + {t}u * 256u + lane * 8u + 4u);"
+      f" a{t} = __builtin_fmaf(w0, x0[0], a{t}); a{t} = __builtin_fmaf(w1, x0[1], a{t});"
+      f" a{t} = __builtin_fmaf(w2, x0[2], a{t}); a{t} = __builtin_fmaf(w3, x0[3], a{t});"
+      f" a{t} = __builtin_fmaf(w4, x1[0], a{t}); a{t} = __builtin_fmaf(w5, x1[1], a{t});"
+      f" a{t} = __builtin_fmaf(w6, x1[2], a{t}); a{t} = __builtin_fmaf(w7, x1[3], a{t}); }}"
+    )
+  fma_block = "\n".join(fma_lines)
+  red_lines = []
+  for t in range(T):
+    red_lines.append(
+      f"  a{t} = wave_sum(a{t});"
+      f" if (lane == 0u) {{ if (is_k) out_k[(u64){t}u * {Nk}ull + row] = a{t}; else out_q[(u64){t}u * {Nq}ull + row] = a{t}; }}"
+    )
+  red_block = "\n".join(red_lines)
+
+  return RDNA3_PRELUDE + rf"""
+KERNEL({name}, 128)(
+    float* __restrict__ out_k,
+    float* __restrict__ out_q,
+    const float* __restrict__ x_f32,
+    const u16* __restrict__ w_k,
+    const u16* __restrict__ w_q) {{
+  __attribute__((shared, aligned(16))) float s_x[{T} * 256];
+  const u32 wgid = wg_id();
+  const u32 tidx = tid();
+  const u32 wave = tidx >> 5;
+  const u32 lane = lane_id();
+  const bool is_k = (wgid < {NK_WGS}u);
+  const u32 row = is_k ? (wgid * 4u + wave) : ((wgid - {NK_WGS}u) * 4u + wave);
+  const u16* w_row = (is_k ? w_k : w_q) + (u64)row * {K}ull;
+{acc_decl}
+  #pragma clang loop unroll(disable)
+  for (u32 k0 = 0u; k0 < {K}u; k0 += 256u) {{
+    for (u32 e = tidx; e < {T}u * 256u; e += 128u) {{
+      const u32 tk = e >> 8;
+      const u32 kk = e & 255u;
+      s_x[e] = bf16_to_f32(f32_to_bf16_bits(x_f32[(u64)tk * {K}ull + (u64)(k0 + kk)]));
+    }}
+    BAR();
+    const u32x4 wv = ld_u32x4((const u8*)(w_row + k0 + lane * 8u));
+    const float w0 = bf16_to_f32(wv.x & 0xffffu), w1 = bf16_to_f32(wv.x >> 16);
+    const float w2 = bf16_to_f32(wv.y & 0xffffu), w3 = bf16_to_f32(wv.y >> 16);
+    const float w4 = bf16_to_f32(wv.z & 0xffffu), w5 = bf16_to_f32(wv.z >> 16);
+    const float w6 = bf16_to_f32(wv.w & 0xffffu), w7 = bf16_to_f32(wv.w >> 16);
+{fma_block}
+    BAR();
+  }}
+{red_block}
+}}
+"""
+
+
+def qsa_indexer_qk_proj_bf16(
+  mixed_f32: Tensor,
+  w_idx_k: Tensor,
+  w_idx_q: Tensor,
+  T: int,
+) -> Tuple[Tensor, Tensor]:
+  """Fused Wave32 BF16 GEMV computing (idx_raw[T, 128], q_idx_in[T, 512]) from mixed_f32[T, 2560]."""
+  dev, arch = mixed_f32.device, get_device_arch(mixed_f32.device)
+  Nk, K = int(w_idx_k.shape[0]), int(w_idx_k.shape[1])
+  Nq = int(w_idx_q.shape[0])
+  name = f"qsa_idx_qk_proj_bf16_t{T}"
+  src = qsa_indexer_qk_proj_bf16_src(T, K=K, Nk=Nk, Nq=Nq, name=name)
+  out_k = Tensor.empty(T * Nk, dtype=dtypes.float32, device=dev)
+  out_q = Tensor.empty(T * Nq, dtype=dtypes.float32, device=dev)
+  n_wgs = (Nk + Nq) // 4
+  outs = out_k.custom_kernel(
+    out_q,
+    mixed_f32.reshape(-1),
+    w_idx_k.bitcast(dtypes.uint16).reshape(-1),
+    w_idx_q.bitcast(dtypes.uint16).reshape(-1),
+    fxn=make_program_fxn(name, src, n_wgs, 128, Estimates(ops=2 * T * K * (Nk + Nq), mem=(Nk + Nq) * K * 2 + T * K * 4), arch),
+  )
+  return outs[0].reshape(T, Nk), outs[1].reshape(T, Nq)
+
+
 def qsa_indexer_append_bf16(
   idx_pooled_bf16: Tensor,
   idx_tail: Tensor,

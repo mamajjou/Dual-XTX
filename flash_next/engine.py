@@ -153,6 +153,7 @@ from flash_next.kernels.qsa_kernels import (
     T3TCQ_PAGE_BYTES,
     build_yarn_rope_table,
     group_queries_by_block_locality,
+    qsa_indexer_qk_proj_bf16,
     qsa_indexer_append_bf16,
     qsa_indexer_tail_rollback,
     qsa_indexer_bf16_wmma_topk,
@@ -3503,9 +3504,12 @@ class FlashNextEngine(BackendRunner):
                 # BF16 QSA indexer projections
                 w_idx_k = self._w_tensor(rank, f"{p}.indexer.k_proj.weight")
                 w_idx_q = self._w_tensor(rank, f"{p}.indexer.q_proj.weight")
-                mixed_bf16 = mixed_attn.cast(dtypes.bfloat16)
-                idx_raw = (mixed_bf16 @ w_idx_k.T).cast(dtypes.float32).contiguous()
-                q_idx_in = (mixed_bf16 @ w_idx_q.T).cast(dtypes.float32).contiguous()
+                if T <= 16:
+                    idx_raw, q_idx_in = qsa_indexer_qk_proj_bf16(mixed_attn, w_idx_k, w_idx_q, T)
+                else:
+                    mixed_bf16 = mixed_attn.cast(dtypes.bfloat16)
+                    idx_raw = (mixed_bf16 @ w_idx_k.T).cast(dtypes.float32).contiguous()
+                    q_idx_in = (mixed_bf16 @ w_idx_q.T).cast(dtypes.float32).contiguous()
 
                 kv_layer = self.kv_backing.kv_layer_tensor(rank, q_ord)
                 if codec == "t3tcq":

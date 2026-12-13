@@ -61,6 +61,7 @@ from flash_next.kernels.q8_linear import (
   quantize_f32_to_q8_1,
 )
 from flash_next.kernels.qsa_kernels import (
+  qsa_indexer_qk_proj_bf16,
   HEAD_DIM,
   IDX_BLOCK,
   IDX_KEY_DIM,
@@ -2207,9 +2208,12 @@ class BatchedDecodeExecutor:
 
         w_idx_k = eng._w_tensor(rank, f"{p}.indexer.k_proj.weight")
         w_idx_q = eng._w_tensor(rank, f"{p}.indexer.q_proj.weight")
-        mixed_bf16 = mixed_attn.cast(dtypes.bfloat16)
-        idx_raw = (mixed_bf16 @ w_idx_k.T).cast(dtypes.float32).contiguous()
-        q_idx_in = (mixed_bf16 @ w_idx_q.T).cast(dtypes.float32).contiguous()
+        if B <= 16:
+          idx_raw, q_idx_in = qsa_indexer_qk_proj_bf16(mixed_attn, w_idx_k, w_idx_q, B)
+        else:
+          mixed_bf16 = mixed_attn.cast(dtypes.bfloat16)
+          idx_raw = (mixed_bf16 @ w_idx_k.T).cast(dtypes.float32).contiguous()
+          q_idx_in = (mixed_bf16 @ w_idx_q.T).cast(dtypes.float32).contiguous()
 
         kv_layer = eng.kv_backing.kv_layer_tensor(rank, q_ord)
         q_rot, gate_t, kv_upd = batched_qsa_prep_and_append(
