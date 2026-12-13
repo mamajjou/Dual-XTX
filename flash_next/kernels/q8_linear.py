@@ -756,6 +756,204 @@ KERNEL({name}, {NT})({sig}) {{
 """
 
 
+
+def q8_gemv_t_fused_src(
+  Ns: Tuple[int, ...],
+  K: int,
+  T: int,
+  *,
+  name: str = "q8_gemv_t_fused",
+) -> str:
+  """Fused multi-output Q8_0 decode GEMV sharing xq_q8_1 across M=2..4 weight matrices (T=1..16).
+
+  Eliminates 132 tiny kernel launches/step (36x GDN QKV/Z/alpha/beta + 12x QSA Q/K/V) and runs
+  small projections (24-row alpha/beta, 256-row K/V) in parallel on idle CUs alongside big projections.
+  0-ULP bit-identical to separate q8_gemv_t calls.
+  """
+  M = len(Ns)
+  assert 2 <= M <= 4 and K % 32 == 0 and 1 <= T <= 16
+  NB = K // 32
+  ROW_BYTES = NB * Q8_0_BLOCK_BYTES
+  X_ROW_BYTES = NB * Q8_1_BLOCK_BYTES
+  WG = 256
+  NW = WG // 32
+  R = _gemv_rows_per_wave(max(Ns), T, False)
+  wgs = [((Ni + R - 1) // R + NW - 1) // NW for Ni in Ns]
+
+  # Build WG dispatch cascade (uniform scalar branches across entire WG)
+  disp_lines = ["  u32 wg = wg_id();", "  float* y;", "  const u8* W;", "  u32 N_cur;"]
+  acc_wg = 0
+  for i, (Ni, wi) in enumerate(zip(Ns, wgs)):
+    cond = "if" if i == 0 else "else if"
+    if i < M - 1:
+      disp_lines.append(f"  {cond} (wg < {acc_wg + wi}u) {{ wg -= {acc_wg}u; y = y{i}; W = W{i}; N_cur = {Ni}u; }}")
+    else:
+      disp_lines.append(f"  else {{ wg -= {acc_wg}u; y = y{i}; W = W{i}; N_cur = {Ni}u; }}")
+    acc_wg += wi
+  disp_code = "\n".join(disp_lines)
+
+  out_params = ", ".join(f"float* __restrict__ y{i}" for i in range(M))
+  w_params = ", ".join(f"const u8* __restrict__ W{i}" for i in range(M))
+
+  if T == 1:
+    k_loop = rf"""
+  float acc[{R}];
+  #pragma unroll
+  for (int r = 0; r < {R}; ++r) acc[r] = 0.0f;
+
+  u32 b = lane;
+  for (; b + 32u < {NB}u; b += 64u) {{
+    const u8* xp0 = xq + (u64)b * 36ull;
+    const u8* xp1 = xp0 + 32ull * 36ull;
+    const float xs0 = f16_to_f32(ld_u32(xp0) & 0xffffu);
+    const u32x4 xA0 = ld_u32x4(xp0 + 4u), xB0 = ld_u32x4(xp0 + 20u);
+    const float xs1 = f16_to_f32(ld_u32(xp1) & 0xffffu);
+    const u32x4 xA1 = ld_u32x4(xp1 + 4u), xB1 = ld_u32x4(xp1 + 20u);
+    #pragma unroll
+    for (int r = 0; r < {R}; ++r) {{
+      const u32 row = row0 + (u32)r;
+      if (row < N_cur) {{
+        const u8* bp0 = W + (u64)row * {ROW_BYTES}ull + (u64)b * 34ull;
+        const u8* bp1 = bp0 + 32ull * 34ull;
+        const float d0 = f16_to_f32(q8_ld_u16_g(bp0));
+        const u32x4 qA0 = ld_u32x4(bp0 + 2u), qB0 = ld_u32x4(bp0 + 18u);
+        const float d1 = f16_to_f32(q8_ld_u16_g(bp1));
+        const u32x4 qA1 = ld_u32x4(bp1 + 2u), qB1 = ld_u32x4(bp1 + 18u);
+        acc[r] += d0 * xs0 * (float)(dot16_ss(qA0, xA0) + dot16_ss(qB0, xB0))
+                + d1 * xs1 * (float)(dot16_ss(qA1, xA1) + dot16_ss(qB1, xB1));
+      }}
+    }}
+  }}
+  if (b < {NB}u) {{
+    const u8* xp = xq + (u64)b * 36ull;
+    const float xsv = f16_to_f32(ld_u32(xp) & 0xffffu);
+    const u32x4 xA = ld_u32x4(xp + 4u), xB = ld_u32x4(xp + 20u);
+    #pragma unroll
+    for (int r = 0; r < {R}; ++r) {{
+      const u32 row = row0 + (u32)r;
+      if (row < N_cur) {{
+        const u8* bp = W + (u64)row * {ROW_BYTES}ull + (u64)b * 34ull;
+        const float d0 = f16_to_f32(q8_ld_u16_g(bp));
+        const u32x4 qA = ld_u32x4(bp + 2u), qB = ld_u32x4(bp + 18u);
+        acc[r] += d0 * xsv * (float)(dot16_ss(qA, xA) + dot16_ss(qB, xB));
+      }}
+    }}
+  }}
+  #pragma unroll
+  for (int r = 0; r < {R}; ++r) {{
+    const u32 row = row0 + (u32)r;
+    float s = wave_sum(acc[r]);
+    if (row < N_cur && lane == 0u) y[row] = s;
+  }}"""
+  else:
+    k_loop = rf"""
+  float acc[{R}][{T}];
+  #pragma unroll
+  for (int r = 0; r < {R}; ++r)
+    #pragma unroll
+    for (int tk = 0; tk < {T}; ++tk) acc[r][tk] = 0.0f;
+
+  #pragma clang loop unroll(disable)
+  for (u32 b = lane; b < {NB}u; b += 32u) {{
+    float dr[{R}];
+    u32x4 qAr[{R}], qBr[{R}];
+    #pragma unroll
+    for (int r = 0; r < {R}; ++r) {{
+      const u32 row = row0 + (u32)r;
+      if (row < N_cur) {{
+        const u8* bp = W + (u64)row * {ROW_BYTES}ull + (u64)b * 34ull;
+        dr[r] = f16_to_f32(q8_ld_u16_g(bp));
+        qAr[r] = ld_u32x4(bp + 2u);
+        qBr[r] = ld_u32x4(bp + 18u);
+      }}
+    }}
+    const u8* xcur = xq + (u64)b * 36ull;
+    #pragma unroll
+    for (int tk = 0; tk < {T}; ++tk) {{
+      const float xsv = f16_to_f32(ld_u32(xcur) & 0xffffu);
+      const u32x4 xA = ld_u32x4(xcur + 4u), xB = ld_u32x4(xcur + 20u);
+      #pragma unroll
+      for (int r = 0; r < {R}; ++r) {{
+        if (row0 + (u32)r < N_cur)
+          acc[r][tk] += dr[r] * xsv * (float)(dot16_ss(qAr[r], xA) + dot16_ss(qBr[r], xB));
+      }}
+      xcur += {X_ROW_BYTES}ull;
+      __builtin_amdgcn_sched_barrier(0);
+    }}
+  }}
+
+  #pragma unroll
+  for (int tk = 0; tk < {T}; ++tk) {{
+    #pragma unroll
+    for (int r = 0; r < {R}; ++r) {{
+      const u32 row = row0 + (u32)r;
+      float s = wave_sum(acc[r][tk]);
+      if (row < N_cur && lane == 0u) y[(u64)tk * (u64)N_cur + row] = s;
+    }}
+  }}"""
+
+  return _Q8_HEADER + rf"""
+KERNEL({name}, {WG})({out_params}, {w_params}, const u8* __restrict__ xq) {{
+{disp_code}
+  const u32 lane = lane_id();
+  const u32 wave = tid() >> 5;
+  const u32 row0 = (wg * {NW}u + wave) * {R}u;
+  if (row0 >= N_cur) return;
+{k_loop}
+}}
+"""
+
+
+def q8_gemv_t_fused3(
+  w0: Tensor, w1: Tensor, w2: Tensor,
+  xq_q8_1: Tensor,
+  N0: int, N1: int, N2: int,
+  K: int, T: int,
+) -> Tuple[Tensor, Tensor, Tensor]:
+  """Fused 3-output Q8_0 decode GEMV sharing xq_q8_1 (T=1..16)."""
+  dev, arch = w0.device, get_device_arch(w0.device)
+  Ns = (N0, N1, N2)
+  R = _gemv_rows_per_wave(max(Ns), T, False)
+  NW = 8
+  n_wg = sum(((Ni + R - 1) // R + NW - 1) // NW for Ni in Ns)
+  name = f"q8_gemv_t_fused3_{N0}_{N1}_{N2}_{K}_t{T}"
+  src = q8_gemv_t_fused_src(Ns, K, T, name=name)
+  y0 = Tensor.empty(T * N0, dtype=dtypes.float32, device=dev)
+  y1 = Tensor.empty(T * N1, dtype=dtypes.float32, device=dev)
+  y2 = Tensor.empty(T * N2, dtype=dtypes.float32, device=dev)
+  est = Estimates(ops=2 * T * sum(Ns) * K, mem=sum(Ns) * (K // 32) * 34 + T * (K // 32) * 36)
+  outs = y0.custom_kernel(
+    y1, y2, w0.reshape(-1), w1.reshape(-1), w2.reshape(-1), xq_q8_1.reshape(-1),
+    fxn=make_program_fxn(name, src, n_wg, 256, est, arch),
+  )
+  return outs[0].reshape(T, N0), outs[1].reshape(T, N1), outs[2].reshape(T, N2)
+
+
+def q8_gemv_t_fused4(
+  w0: Tensor, w1: Tensor, w2: Tensor, w3: Tensor,
+  xq_q8_1: Tensor,
+  N0: int, N1: int, N2: int, N3: int,
+  K: int, T: int,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+  """Fused 4-output Q8_0 decode GEMV sharing xq_q8_1 (T=1..16)."""
+  dev, arch = w0.device, get_device_arch(w0.device)
+  Ns = (N0, N1, N2, N3)
+  R = _gemv_rows_per_wave(max(Ns), T, False)
+  NW = 8
+  n_wg = sum(((Ni + R - 1) // R + NW - 1) // NW for Ni in Ns)
+  name = f"q8_gemv_t_fused4_{N0}_{N1}_{N2}_{N3}_{K}_t{T}"
+  src = q8_gemv_t_fused_src(Ns, K, T, name=name)
+  y0 = Tensor.empty(T * N0, dtype=dtypes.float32, device=dev)
+  y1 = Tensor.empty(T * N1, dtype=dtypes.float32, device=dev)
+  y2 = Tensor.empty(T * N2, dtype=dtypes.float32, device=dev)
+  y3 = Tensor.empty(T * N3, dtype=dtypes.float32, device=dev)
+  est = Estimates(ops=2 * T * sum(Ns) * K, mem=sum(Ns) * (K // 32) * 34 + T * (K // 32) * 36)
+  outs = y0.custom_kernel(
+    y1, y2, y3, w0.reshape(-1), w1.reshape(-1), w2.reshape(-1), w3.reshape(-1), xq_q8_1.reshape(-1),
+    fxn=make_program_fxn(name, src, n_wg, 256, est, arch),
+  )
+  return outs[0].reshape(T, N0), outs[1].reshape(T, N1), outs[2].reshape(T, N2), outs[3].reshape(T, N3)
+
 def q8_wmma_prefill_src(
   N: int,
   K: int,

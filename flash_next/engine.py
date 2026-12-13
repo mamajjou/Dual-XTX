@@ -139,6 +139,8 @@ from flash_next.kernels.q8_linear import (
     lm_head_q8_indexed,
     lm_head_q8_topk,
     q8_gemv_t,
+    q8_gemv_t_fused3,
+    q8_gemv_t_fused4,
     q8_linear,
     q8_wmma_prefill,
     quantize_f32_to_q8_1,
@@ -1373,22 +1375,24 @@ def _decode_ckpt_meta(arr: Optional[np.ndarray]) -> Optional[Dict[str, Any]]:
 
 
 
-def _tg_buf_copyin(tensor: Any, arr: np.ndarray) -> None:
+def _tg_buf_copyin(tensor: Any, arr: np.ndarray, *, offset_elems: int = 0) -> None:
     """Copy host numpy array directly into a realized TinyGrad Tensor buffer (0 temp VRAM, 0 LLVM compile)."""
     from tinygrad.device import Buffer as _TGBuffer
     arr_c = np.ascontiguousarray(arr)
     buf = tensor.uop.buffer
     ne = int(arr_c.size)
-    dst = buf if (ne == buf.size) else buf.view(ne, buf.dtype, 0).allocate()
+    off_b = int(offset_elems) * int(buf.dtype.itemsize)
+    dst = buf if (off_b == 0 and ne == buf.size) else buf.view(ne, buf.dtype, off_b).allocate()
     src_b = _TGBuffer("PYTHON", ne, buf.dtype, opaque=memoryview(arr_c).cast("B"))
     dst.copy_from(src_b)
 
 
-def _tg_buf_copyout(tensor: Any, shape: Tuple[int, ...]) -> np.ndarray:
-    """Copy a prefix of a realized TinyGrad Tensor buffer directly to host numpy (0 LLVM compile)."""
+def _tg_buf_copyout(tensor: Any, shape: Tuple[int, ...], *, offset_elems: int = 0) -> np.ndarray:
+    """Copy a slice of a realized TinyGrad Tensor buffer directly to host numpy (0 LLVM compile)."""
     buf = tensor.uop.buffer
     ne = int(np.prod(shape))
-    v = buf if (ne == buf.size) else buf.view(ne, buf.dtype, 0).allocate()
+    off_b = int(offset_elems) * int(buf.dtype.itemsize)
+    v = buf if (off_b == 0 and ne == buf.size) else buf.view(ne, buf.dtype, off_b).allocate()
     return v.numpy().reshape(shape).copy()
 
 
@@ -3497,9 +3501,18 @@ class FlashNextEngine(BackendRunner):
             lin_fn = q8_wmma_prefill if T > 16 else q8_gemv_t
             if c.is_qsa(l):
                 q_ord = c.qsa_ordinal(l)
-                q_full = lin_fn(self._w_raw(rank, f"{p}.attn_q.weight"), xq_attn, q_heads_l * 2 * c.head_dim, c.n_embd, T)
-                k_in = lin_fn(self._w_raw(rank, f"{p}.attn_k.weight"), xq_attn, kv_heads_l * c.head_dim, c.n_embd, T)
-                v_in = lin_fn(self._w_raw(rank, f"{p}.attn_v.weight"), xq_attn, kv_heads_l * c.head_dim, c.n_embd, T)
+                if T <= 16:
+                    q_full, k_in, v_in = q8_gemv_t_fused3(
+                        self._w_raw(rank, f"{p}.attn_q.weight"),
+                        self._w_raw(rank, f"{p}.attn_k.weight"),
+                        self._w_raw(rank, f"{p}.attn_v.weight"),
+                        xq_attn, q_heads_l * 2 * c.head_dim, kv_heads_l * c.head_dim, kv_heads_l * c.head_dim,
+                        c.n_embd, T,
+                    )
+                else:
+                    q_full = lin_fn(self._w_raw(rank, f"{p}.attn_q.weight"), xq_attn, q_heads_l * 2 * c.head_dim, c.n_embd, T)
+                    k_in = lin_fn(self._w_raw(rank, f"{p}.attn_k.weight"), xq_attn, kv_heads_l * c.head_dim, c.n_embd, T)
+                    v_in = lin_fn(self._w_raw(rank, f"{p}.attn_v.weight"), xq_attn, kv_heads_l * c.head_dim, c.n_embd, T)
 
                 # BF16 QSA indexer projections
                 w_idx_k = self._w_tensor(rank, f"{p}.indexer.k_proj.weight")
@@ -3586,10 +3599,19 @@ class FlashNextEngine(BackendRunner):
                 mixer_local = lin_fn(self._w_raw(rank, f"{p}.attn_output.weight"), ctx_q8, c.n_embd, q_heads_l * c.head_dim, T)
             else:
                 g_ord = c.gdn_ordinal(l)
-                qkv = lin_fn(self._w_raw(rank, f"{p}.attn_qkv.weight"), xq_attn, c_local, c.n_embd, T)
-                z_raw = lin_fn(self._w_raw(rank, f"{p}.attn_gate.weight"), xq_attn, v_local_dim, c.n_embd, T)
-                alpha_raw = lin_fn(self._w_raw(rank, f"{p}.ssm_alpha.weight"), xq_attn, h_v_l, c.n_embd, T)
-                beta_raw = lin_fn(self._w_raw(rank, f"{p}.ssm_beta.weight"), xq_attn, h_v_l, c.n_embd, T)
+                if T <= 16:
+                    qkv, z_raw, alpha_raw, beta_raw = q8_gemv_t_fused4(
+                        self._w_raw(rank, f"{p}.attn_qkv.weight"),
+                        self._w_raw(rank, f"{p}.attn_gate.weight"),
+                        self._w_raw(rank, f"{p}.ssm_alpha.weight"),
+                        self._w_raw(rank, f"{p}.ssm_beta.weight"),
+                        xq_attn, c_local, v_local_dim, h_v_l, h_v_l, c.n_embd, T,
+                    )
+                else:
+                    qkv = lin_fn(self._w_raw(rank, f"{p}.attn_qkv.weight"), xq_attn, c_local, c.n_embd, T)
+                    z_raw = lin_fn(self._w_raw(rank, f"{p}.attn_gate.weight"), xq_attn, v_local_dim, c.n_embd, T)
+                    alpha_raw = lin_fn(self._w_raw(rank, f"{p}.ssm_alpha.weight"), xq_attn, h_v_l, c.n_embd, T)
+                    beta_raw = lin_fn(self._w_raw(rank, f"{p}.ssm_beta.weight"), xq_attn, h_v_l, c.n_embd, T)
 
                 if is_prefill:
                     q_g, k_g, v_g, gate_g, beta_g, conv_new = gdn_pre_prefill(

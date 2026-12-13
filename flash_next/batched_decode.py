@@ -58,6 +58,8 @@ from flash_next.kernels.q8_linear import (
   lm_head_q8_argmax,
   lm_head_q8_topk,
   q8_gemv_t,
+  q8_gemv_t_fused3,
+  q8_gemv_t_fused4,
   quantize_f32_to_q8_1,
 )
 from flash_next.kernels.qsa_kernels import (
@@ -1958,15 +1960,20 @@ class BatchedDecodeExecutor:
         ops.append(self._gdn_convs_arena[r][g][a_idx].assign(slot.gdn_conv_states[r][g]))
       ops.append(self._ple_hist_arena[r][a_idx].assign(slot.ple_hist[r]))
       for q in range(slot.n_qsa):
-        ops.append(
-          self._idx_pooled_arena[r][q][a_idx, :cur_blocks].assign(slot.idx_pooled_bf16[r][q][:cur_blocks])
-        )
         ops.append(self._idx_tails_arena[r][q][a_idx].assign(slot.idx_tail[r][q]))
         ops.append(self._idx_deads_arena[r][q][a_idx].assign(slot.idx_dead[r][q]))
     if ops:
       Tensor.realize(*ops)
       for dev in self.engine.devices:
         Device[dev].synchronize()
+    if cur_blocks > 0:
+      from flash_next.engine import _tg_buf_copyout, _tg_buf_copyin
+      stride_elems = self._arena_idx_blocks * self.engine.model_cfg.idx_key_dim
+      copy_elems = cur_blocks * self.engine.model_cfg.idx_key_dim
+      for r in range(self.engine.tp_size):
+        for q in range(slot.n_qsa):
+          arr = _tg_buf_copyout(slot.idx_pooled_bf16[r][q], (copy_elems,))
+          _tg_buf_copyin(self._idx_pooled_arena[r][q], arr, offset_elems=a_idx * stride_elems)
     self._synced_epoch[slot.seq_id] = epoch
 
   def sync_to_engine_slot(self, seq_id: int) -> None:
@@ -1986,15 +1993,20 @@ class BatchedDecodeExecutor:
         ops.append(slot.gdn_conv_states[r][g].assign(self._gdn_convs_arena[r][g][a_idx]))
       ops.append(slot.ple_hist[r].assign(self._ple_hist_arena[r][a_idx]))
       for q in range(slot.n_qsa):
-        ops.append(
-          slot.idx_pooled_bf16[r][q][:cur_blocks].assign(self._idx_pooled_arena[r][q][a_idx, :cur_blocks])
-        )
         ops.append(slot.idx_tail[r][q].assign(self._idx_tails_arena[r][q][a_idx]))
         ops.append(slot.idx_dead[r][q].assign(self._idx_deads_arena[r][q][a_idx]))
     if ops:
       Tensor.realize(*ops)
       for dev in self.engine.devices:
         Device[dev].synchronize()
+    if cur_blocks > 0:
+      from flash_next.engine import _tg_buf_copyout, _tg_buf_copyin
+      stride_elems = self._arena_idx_blocks * self.engine.model_cfg.idx_key_dim
+      copy_elems = cur_blocks * self.engine.model_cfg.idx_key_dim
+      for r in range(self.engine.tp_size):
+        for q in range(slot.n_qsa):
+          arr = _tg_buf_copyout(self._idx_pooled_arena[r][q], (copy_elems,), offset_elems=a_idx * stride_elems)
+          _tg_buf_copyin(slot.idx_pooled_bf16[r][q], arr)
     if slot._last_pt_np is not None:
       slot.sync_page_table(slot._last_pt_np)
     self._synced_epoch.pop(int(seq_id), None)
@@ -2202,9 +2214,12 @@ class BatchedDecodeExecutor:
       # 2. Mixer (GDN or QSA)
       if c.is_qsa(l):
         q_ord = c.qsa_ordinal(l)
-        q_full = q8_gemv_t(eng._w_raw(rank, f"{p}.attn_q.weight"), xq_attn, q_heads_l * 2 * c.head_dim, c.n_embd, B)
-        k_in = q8_gemv_t(eng._w_raw(rank, f"{p}.attn_k.weight"), xq_attn, kv_heads_l * c.head_dim, c.n_embd, B)
-        v_in = q8_gemv_t(eng._w_raw(rank, f"{p}.attn_v.weight"), xq_attn, kv_heads_l * c.head_dim, c.n_embd, B)
+        q_full, k_in, v_in = q8_gemv_t_fused3(
+          eng._w_raw(rank, f"{p}.attn_q.weight"),
+          eng._w_raw(rank, f"{p}.attn_k.weight"),
+          eng._w_raw(rank, f"{p}.attn_v.weight"),
+          xq_attn, q_heads_l * 2 * c.head_dim, kv_heads_l * c.head_dim, kv_heads_l * c.head_dim, c.n_embd, B,
+        )
 
         w_idx_k = eng._w_tensor(rank, f"{p}.indexer.k_proj.weight")
         w_idx_q = eng._w_tensor(rank, f"{p}.indexer.q_proj.weight")
@@ -2260,10 +2275,13 @@ class BatchedDecodeExecutor:
         mixer_local = q8_gemv_t(eng._w_raw(rank, f"{p}.attn_output.weight"), ctx_q8, c.n_embd, q_heads_l * c.head_dim, B)
       else:
         g_ord = c.gdn_ordinal(l)
-        qkv = q8_gemv_t(eng._w_raw(rank, f"{p}.attn_qkv.weight"), xq_attn, c_local, c.n_embd, B)
-        z_raw = q8_gemv_t(eng._w_raw(rank, f"{p}.attn_gate.weight"), xq_attn, v_local_dim, c.n_embd, B)
-        alpha_raw = q8_gemv_t(eng._w_raw(rank, f"{p}.ssm_alpha.weight"), xq_attn, h_v_l, c.n_embd, B)
-        beta_raw = q8_gemv_t(eng._w_raw(rank, f"{p}.ssm_beta.weight"), xq_attn, h_v_l, c.n_embd, B)
+        qkv, z_raw, alpha_raw, beta_raw = q8_gemv_t_fused4(
+          eng._w_raw(rank, f"{p}.attn_qkv.weight"),
+          eng._w_raw(rank, f"{p}.attn_gate.weight"),
+          eng._w_raw(rank, f"{p}.ssm_alpha.weight"),
+          eng._w_raw(rank, f"{p}.ssm_beta.weight"),
+          xq_attn, c_local, v_local_dim, h_v_l, h_v_l, c.n_embd, B,
+        )
 
         q_g, k_g, v_g, gate_g, beta_g, conv_new = batched_gdn_pre_decode(
           qkv, self._gdn_convs_arena[rank][g_ord], slot_ids_dev,
