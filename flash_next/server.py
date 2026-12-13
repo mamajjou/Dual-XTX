@@ -1068,8 +1068,21 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
         if raw_max is None:
             raw_max = req.get("max_tokens")
         max_toks = default_max_tokens if raw_max is None else int(raw_max)
+        forced_temp = os.environ.get("FLASH_NEXT_FORCE_TEMPERATURE")
+        if forced_temp is not None and forced_temp.strip() != "":
+            return SamplingParams(
+                temperature=float(forced_temp),
+                top_p=0.95,
+                top_k=20,
+                min_p=0.0,
+                presence_penalty=0.0,
+                repetition_penalty=1.0,
+                max_tokens=max(1, max_toks),
+                stop=stops,
+                seed=int(req["seed"]) if req.get("seed") is not None else None,
+            )
         return SamplingParams(
-            temperature=_f("temperature", 1.0),
+            temperature=_f("temperature", 0.6),
             top_p=_f("top_p", 0.95),
             top_k=_i("top_k", 20),
             min_p=_f("min_p", 0.0),
