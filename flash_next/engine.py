@@ -1371,6 +1371,26 @@ def _decode_ckpt_meta(arr: Optional[np.ndarray]) -> Optional[Dict[str, Any]]:
     return out
 
 
+
+def _tg_buf_copyin(tensor: Any, arr: np.ndarray) -> None:
+    """Copy host numpy array directly into a realized TinyGrad Tensor buffer (0 temp VRAM, 0 LLVM compile)."""
+    from tinygrad.device import Buffer as _TGBuffer
+    arr_c = np.ascontiguousarray(arr)
+    buf = tensor.uop.buffer
+    ne = int(arr_c.size)
+    dst = buf if (ne == buf.size) else buf.view(ne, buf.dtype, 0).allocate()
+    src_b = _TGBuffer("PYTHON", ne, buf.dtype, opaque=memoryview(arr_c).cast("B"))
+    dst.copy_from(src_b)
+
+
+def _tg_buf_copyout(tensor: Any, shape: Tuple[int, ...]) -> np.ndarray:
+    """Copy a prefix of a realized TinyGrad Tensor buffer directly to host numpy (0 LLVM compile)."""
+    buf = tensor.uop.buffer
+    ne = int(np.prod(shape))
+    v = buf if (ne == buf.size) else buf.view(ne, buf.dtype, 0).allocate()
+    return v.numpy().reshape(shape).copy()
+
+
 class SequenceSlotState:
     """All per-sequence recurrent, paged-attention, and speculative-snapshot buffers.
 
@@ -1549,10 +1569,8 @@ class SequenceSlotState:
         if self._last_pt_np is not None and np.array_equal(self._last_pt_np, pt):
             return
         self._last_pt_np = pt.copy()
-        ops = []
         for r, dev in enumerate(self.devices):
-            ops.append(self.page_table_dev[r].assign(Tensor(pt, dtype=dtypes.int32, device=dev)))
-        Tensor.realize(*ops)
+            _tg_buf_copyin(self.page_table_dev[r], pt)
         for dev in self.devices:
             Device[dev].synchronize()
 
@@ -1568,26 +1586,29 @@ class SequenceSlotState:
         self._snap_gfx_ple_prev = []
         self._last_snap_jit_key = None
         if self.mode == "gfx1100":
-            tg_s_dt = dtypes.float32 if self.gdn_dtype == "fp32" else dtypes.float16
-            ops: List[Tensor] = []
+            np_s_dt = np.float32 if self.gdn_dtype == "fp32" else np.float16
+            z_gdn = np.zeros((self.h_v_local, self.S, self.S), dtype=np_s_dt)
+            z_conv = np.zeros((self.c_local, self.cfg.ssm_d_conv - 1), dtype=np.float32)
+            z_ple = np.zeros((self.cfg.hc_dim, self.cfg.ple_hist_rows), dtype=np.float32)
+            z_tail = np.zeros((3, self.cfg.idx_key_dim), dtype=np.float32)
+            z_dead = np.zeros((self.cfg.idx_key_dim,), dtype=np.float32)
+            m1_pt = np.full((self.max_pages,), -1, dtype=np.int32)
             for r, dev in enumerate(self.devices):
                 for g in range(self.n_gdn):
-                    ops.append(self.gdn_states[r][g].assign(Tensor.zeros(self.h_v_local, self.S, self.S, dtype=tg_s_dt, device=dev)))
-                    ops.append(self.gdn_conv_states[r][g].assign(Tensor.zeros(self.c_local, self.cfg.ssm_d_conv - 1, dtype=dtypes.float32, device=dev)))
+                    _tg_buf_copyin(self.gdn_states[r][g], z_gdn)
+                    _tg_buf_copyin(self.gdn_conv_states[r][g], z_conv)
                     self.gdn_snap_states[r][g] = None
                     self.gdn_snap_convs[r][g] = None
-                ops.append(self.ple_hist[r].assign(Tensor.zeros(self.cfg.hc_dim, self.cfg.ple_hist_rows, dtype=dtypes.float32, device=dev)))
+                _tg_buf_copyin(self.ple_hist[r], z_ple)
                 self.ple_snap_hist[r] = None
                 for q in range(self.n_qsa):
-                    ops.append(self.idx_tail[r][q].assign(Tensor.zeros(3, self.cfg.idx_key_dim, dtype=dtypes.float32, device=dev)))
-                    ops.append(self.idx_dead[r][q].assign(Tensor.zeros(self.cfg.idx_key_dim, dtype=dtypes.float32, device=dev)))
+                    _tg_buf_copyin(self.idx_tail[r][q], z_tail)
+                    _tg_buf_copyin(self.idx_dead[r][q], z_dead)
                     self.idx_snap_tail[r][q] = None
                     self.idx_snap_dead[r][q] = None
-                ops.append(self.page_table_dev[r].assign(Tensor.full((self.max_pages,), -1, dtype=dtypes.int32, device=dev)))
-            if ops:
-                Tensor.realize(*ops)
-                for dev in self.devices:
-                    Device[dev].synchronize()
+                _tg_buf_copyin(self.page_table_dev[r], m1_pt)
+            for dev in self.devices:
+                Device[dev].synchronize()
         else:
             for r in range(self.tp_size):
                 for g in range(self.n_gdn):
@@ -1659,10 +1680,9 @@ class SequenceSlotState:
                 dtype=np.float32,
             )
             if self.mode == "gfx1100":
-                keep.extend([sr_all, cr_all])
                 for g in range(self.n_gdn):
-                    ops.append(self.gdn_states[r][g].assign(Tensor(sr_all[g], dtype=tg_dt, device=dev)))
-                    ops.append(self.gdn_conv_states[r][g].assign(Tensor(cr_all[g], dtype=dtypes.float32, device=dev)))
+                    _tg_buf_copyin(self.gdn_states[r][g], sr_all[g])
+                    _tg_buf_copyin(self.gdn_conv_states[r][g], cr_all[g])
             else:
                 for g in range(self.n_gdn):
                     self.gdn_states[r][g] = sr_all[g].copy()
@@ -1687,7 +1707,7 @@ class SequenceSlotState:
             tails = np.stack([self.idx_tail[0][q].numpy() for q in range(self.n_qsa)], axis=0)
             deads = np.stack([self.idx_dead[0][q].numpy() for q in range(self.n_qsa)], axis=0)
             n_blk = min(self.max_idx_blocks, (pos // self.cfg.idx_block) + 2)
-            p_full = np.stack([self.idx_pooled_bf16[0][q][:n_blk].numpy() for q in range(self.n_qsa)], axis=0)
+            p_full = np.stack([_tg_buf_copyout(self.idx_pooled_bf16[0][q], (n_blk, self.cfg.idx_key_dim)) for q in range(self.n_qsa)], axis=0)
             empty_kv = np.empty((0,), dtype=np.float32)
             qsa_pack = (empty_kv, empty_kv, p_full)
         else:
@@ -1739,7 +1759,7 @@ class SequenceSlotState:
                 keep_r.append(ple_arr)
             for r, dev in enumerate(self.devices):
                 if self.mode == "gfx1100":
-                    ops_r.append(self.ple_hist[r].assign(Tensor(ple_arr, dtype=dtypes.float32, device=dev)))
+                    _tg_buf_copyin(self.ple_hist[r], ple_arr)
                 else:
                     self.ple_hist[r] = ple_arr.copy()
 
@@ -1765,11 +1785,11 @@ class SequenceSlotState:
                 for r, dev in enumerate(self.devices):
                     for q in range(self.n_qsa):
                         if tails_arr is not None:
-                            ops_r.append(self.idx_tail[r][q].assign(Tensor(tails_arr[q], dtype=dtypes.float32, device=dev)))
+                            _tg_buf_copyin(self.idx_tail[r][q], tails_arr[q])
                         if deads_arr is not None:
-                            ops_r.append(self.idx_dead[r][q].assign(Tensor(deads_arr[q], dtype=dtypes.float32, device=dev)))
+                            _tg_buf_copyin(self.idx_dead[r][q], deads_arr[q])
                         if p_u16 is not None and n_blk > 0:
-                            ops_r.append(self.idx_pooled_bf16[r][q][:n_blk].assign(Tensor(p_u16[q], dtype=dtypes.uint16, device=dev)))
+                            _tg_buf_copyin(self.idx_pooled_bf16[r][q], p_u16[q])
             else:
                 self.ensure_generic_capacity(ckpt.pos + 64)
                 qsa_pack = meta["qsa_kv_pack"]
@@ -1788,8 +1808,9 @@ class SequenceSlotState:
                             self.qsa_k_cache[r][q][: ckpt.pos] = k_full[q, :, kv_lo:kv_hi, :]
                             self.qsa_v_cache[r][q][: ckpt.pos] = v_full[q, :, kv_lo:kv_hi, :]
                             idx_st.pooled[: p_full.shape[1]] = p_full[q]
-        if self.mode == "gfx1100" and ops_r:
-            Tensor.realize(*ops_r)
+        if self.mode == "gfx1100":
+            if ops_r:
+                Tensor.realize(*ops_r)
             for dev in self.devices:
                 Device[dev].synchronize()
             keep_r.clear()
@@ -2908,7 +2929,11 @@ class FlashNextEngine(BackendRunner):
                     # Prefer lowest slot_idx so single-sequence requests reuse warm slot_idx=0 @TinyJit!
                     self._free_slots.sort(key=lambda s: s.slot_idx)
                     slot = self._free_slots.pop(0)
-                    slot.reset_for_seq(seq_id)
+                    try:
+                        slot.reset_for_seq(seq_id)
+                    except Exception:
+                        self._free_slots.append(slot)
+                        raise
                 else:
                     s_idx = self._next_slot_idx
                     self._next_slot_idx += 1
@@ -2935,6 +2960,8 @@ class FlashNextEngine(BackendRunner):
     def supports_batched_decode_for(self, batch_size: int) -> bool:
         """Return True when a decode batch of size `batch_size` routes to BatchedDecodeExecutor."""
         if self.mode != "gfx1100" or not self.use_jit or int(batch_size) < 2:
+            return False
+        if os.environ.get("FLASH_NEXT_ENABLE_BATCHED_DECODE", "0") != "1":
             return False
         bd = self._get_or_create_batched_decode()
         return bd is not None and int(batch_size) <= bd.max_slots
@@ -4769,9 +4796,7 @@ class FlashNextEngine(BackendRunner):
         outcomes: Dict[int, VerifyOutcome] = {}
 
         if (
-            self.mode == "gfx1100"
-            and self.use_jit
-            and len(seq_ids) > 1
+            self.supports_batched_decode_for(len(seq_ids))
             and all(len(ts) == 1 for ts in input_tokens)
         ):
             bd = self._get_or_create_batched_decode()
