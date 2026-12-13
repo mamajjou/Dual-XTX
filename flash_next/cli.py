@@ -462,6 +462,9 @@ def start_background_idle_warmup(engine: FlashNextEngine, serving: ServingEngine
 
     def _bg_worker() -> None:
         from flash_next.scheduler import SamplingParams as _WarmSP
+        # Wait 10s of post-ready idle before warming B=2/4 so the first user request is never blocked!
+        if stop_requested.wait(10.0):
+            return
         for b_warm in warm_batches:
             while not stop_requested.is_set():
                 st = serving.scheduler.stats()
