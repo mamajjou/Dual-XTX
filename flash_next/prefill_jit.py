@@ -1149,9 +1149,12 @@ class PrefillJitExecutor:
 
             if pack.is_qsa:
                 qo = pack.ordinal
+                # All 12 QSA layers sit on odd layer indices (3,7,...,47) separated by 3 GDN layers (~35ms),
+                # so they share the same r_in/r_out parity and never overlap on the GPU queue; single parity=0
+                # saves ~360 MiB/card VRAM at T=2048 (~180 MiB/card at T=1024) with zero serialization cost.
                 qsa_jit = self._get_qsa_jit(
                     T, eff_max_blocks, slot.max_pages, slot.max_idx_blocks,
-                    pack.use_gu_had, pack.use_d_had, pack, parity=(qo & 1),
+                    pack.use_gu_had, pack.use_d_had, pack, parity=0,
                 )
                 if qsa_jit.cnt < 2:
                     ran_capture_or_eager = True

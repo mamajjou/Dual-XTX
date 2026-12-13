@@ -497,7 +497,7 @@ void k_gdn_st_cpu(float * restrict out, float * restrict st, const float * restr
 
                 st = exe.stats()
                 self.assertEqual(st["n_gdn_jits"], 2)
-                self.assertEqual(st["n_qsa_jits"], 2)  # 512 evicted across both parities when 8192 captured
+                self.assertEqual(st["n_qsa_jits"], 1)  # single parity=0; 512 evicted when 8192 captured
                 self.assertEqual(st["n_epilogue_jits"], 1)
                 self.assertEqual(st["prefill_jit_calls"], 3)
                 for p_idx in (0, 1):
