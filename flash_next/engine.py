@@ -1421,7 +1421,8 @@ class SequenceSlotState:
         self.c_local: int = (2 * self.h_k_local + self.h_v_local) * self.S
         self.max_pages: int = max(1, math.ceil(kv_cfg.max_context / kv_cfg.page_tokens))
         raw_idx_blocks = max(1, math.ceil(kv_cfg.max_context / model_cfg.idx_block) + 2)
-        idx_cap = 131074 if int(seq_id) == 0 else 32768
+        # Give every allocated slot full 524K indexer capacity (131074 blocks = 192 MiB/card/slot; we cap _free_slots at 2).
+        idx_cap = 131074
         self.max_idx_blocks: int = min(raw_idx_blocks, idx_cap) if mode == "gfx1100" else raw_idx_blocks
 
         # Device / host containers
