@@ -1605,17 +1605,19 @@ def hc_decode_scratch_floats(T: int) -> int:
 # 3. Prefill HC Write & HC Read Kernels (T=64..4096, Fused WMMA + Vectorized)
 # -----------------------------------------------------------------------------
 
-def hc_write_prefill_src(T: int, *, r_bf16: bool = True, name: str = "hc_write_prefill") -> str:
+def hc_write_prefill_src(T: int, *, r_bf16: bool = True, out_of_place: bool = False, name: str = "hc_write_prefill") -> str:
   """128-bit vectorized HC residual write for prefill (1 WG per token, 160 threads -> 1x bo read, 4-stream prefetch)."""
   R_TYPE = "u16" if r_bf16 else "float"
+  R_IN = "R_in" if out_of_place else "R"
+  R_OUT = "R_out" if out_of_place else "R"
   if r_bf16:
     stream_loop = rf"""
   const float wg0 = s_gate[0], wg1 = s_gate[1], wg2 = s_gate[2], wg3 = s_gate[3];
   const u64 r_base = (u64)tk * {HC_DIM}ull + (u64)t_id * 16ull;
-  const u32x4 r0_0 = ld_u32x4((const u8*)(R + r_base)),                       r1_0 = ld_u32x4((const u8*)(R + r_base + 8ull));
-  const u32x4 r0_1 = ld_u32x4((const u8*)(R + r_base + {N_EMBD}ull)),         r1_1 = ld_u32x4((const u8*)(R + r_base + {N_EMBD}ull + 8ull));
-  const u32x4 r0_2 = ld_u32x4((const u8*)(R + r_base + {2 * N_EMBD}ull)),     r1_2 = ld_u32x4((const u8*)(R + r_base + {2 * N_EMBD}ull + 8ull));
-  const u32x4 r0_3 = ld_u32x4((const u8*)(R + r_base + {3 * N_EMBD}ull)),     r1_3 = ld_u32x4((const u8*)(R + r_base + {3 * N_EMBD}ull + 8ull));
+  const u32x4 r0_0 = ld_u32x4((const u8*)({R_IN} + r_base)),                       r1_0 = ld_u32x4((const u8*)({R_IN} + r_base + 8ull));
+  const u32x4 r0_1 = ld_u32x4((const u8*)({R_IN} + r_base + {N_EMBD}ull)),         r1_1 = ld_u32x4((const u8*)({R_IN} + r_base + {N_EMBD}ull + 8ull));
+  const u32x4 r0_2 = ld_u32x4((const u8*)({R_IN} + r_base + {2 * N_EMBD}ull)),     r1_2 = ld_u32x4((const u8*)({R_IN} + r_base + {2 * N_EMBD}ull + 8ull));
+  const u32x4 r0_3 = ld_u32x4((const u8*)({R_IN} + r_base + {3 * N_EMBD}ull)),     r1_3 = ld_u32x4((const u8*)({R_IN} + r_base + {3 * N_EMBD}ull + 8ull));
   auto wr_stream = [&](u64 s_off, u32x4 r0, u32x4 r1, float wg) {{
     const f32x4 o0 = (f32x4){{bf16_to_f32(r0.x), bf16_to_f32(r0.x >> 16), bf16_to_f32(r0.y), bf16_to_f32(r0.y >> 16)}} + bo0 * wg;
     const f32x4 o1 = (f32x4){{bf16_to_f32(r0.z), bf16_to_f32(r0.z >> 16), bf16_to_f32(r0.w), bf16_to_f32(r0.w >> 16)}} + bo1 * wg;
@@ -1623,8 +1625,8 @@ def hc_write_prefill_src(T: int, *, r_bf16: bool = True, name: str = "hc_write_p
     const f32x4 o3 = (f32x4){{bf16_to_f32(r1.z), bf16_to_f32(r1.z >> 16), bf16_to_f32(r1.w), bf16_to_f32(r1.w >> 16)}} + bo3 * wg;
     const u32x4 w0 = (u32x4){{pack_bf16x2(o0[0], o0[1]), pack_bf16x2(o0[2], o0[3]), pack_bf16x2(o1[0], o1[1]), pack_bf16x2(o1[2], o1[3])}};
     const u32x4 w1 = (u32x4){{pack_bf16x2(o2[0], o2[1]), pack_bf16x2(o2[2], o2[3]), pack_bf16x2(o3[0], o3[1]), pack_bf16x2(o3[2], o3[3])}};
-    __builtin_memcpy((u8*)(R + r_base + s_off), &w0, 16);
-    __builtin_memcpy((u8*)(R + r_base + s_off + 8ull), &w1, 16);
+    __builtin_memcpy((u8*)({R_OUT} + r_base + s_off), &w0, 16);
+    __builtin_memcpy((u8*)({R_OUT} + r_base + s_off + 8ull), &w1, 16);
   }};
   wr_stream(0ull,               r0_0, r1_0, wg0);
   wr_stream({N_EMBD}ull,        r0_1, r1_1, wg1);
@@ -1636,17 +1638,20 @@ def hc_write_prefill_src(T: int, *, r_bf16: bool = True, name: str = "hc_write_p
   for (u32 cc = 0u; cc < {HC}u; ++cc) {{
     const u64 r_off = (u64)tk * {HC_DIM}ull + (u64)cc * {N_EMBD}ull + (u64)t_id * 16ull;
     const float wg = s_gate[cc];
-    st_f32x4(R + r_off,         ld_f32x4(R + r_off)         + bo0 * wg);
-    st_f32x4(R + r_off + 4ull,  ld_f32x4(R + r_off + 4ull)  + bo1 * wg);
-    st_f32x4(R + r_off + 8ull,  ld_f32x4(R + r_off + 8ull)  + bo2 * wg);
-    st_f32x4(R + r_off + 12ull, ld_f32x4(R + r_off + 12ull) + bo3 * wg);
+    st_f32x4({R_OUT} + r_off,         ld_f32x4({R_IN} + r_off)         + bo0 * wg);
+    st_f32x4({R_OUT} + r_off + 4ull,  ld_f32x4({R_IN} + r_off + 4ull)  + bo1 * wg);
+    st_f32x4({R_OUT} + r_off + 8ull,  ld_f32x4({R_IN} + r_off + 8ull)  + bo2 * wg);
+    st_f32x4({R_OUT} + r_off + 12ull, ld_f32x4({R_IN} + r_off + 12ull) + bo3 * wg);
   }}"""
 
+  sig = (
+    f"{R_TYPE}* __restrict__ R_out,\n    const {R_TYPE}* __restrict__ R_in,\n    const float* __restrict__ bo,\n    const float* __restrict__ inj_prev"
+    if out_of_place else
+    f"{R_TYPE}* __restrict__ R,\n    const float* __restrict__ bo,\n    const float* __restrict__ inj_prev"
+  )
   return RDNA3_PRELUDE + rf"""
 KERNEL({name}, 160)(
-    {R_TYPE}* __restrict__ R,
-    const float* __restrict__ bo,
-    const float* __restrict__ inj_prev) {{
+    {sig}) {{
   __attribute__((shared)) float s_gate[4];
   const u32 tk = wg_id();
   if (tk >= {T}u) return;
@@ -3466,12 +3471,19 @@ def hc_write_prefill(
   T: int,
   *,
   r_bf16: bool = True,
+  r_out: Optional[Tensor] = None,
 ) -> Tensor:
-  """Prefill HC residual stream update R[T, 4, 2560] += bo[T, 2560] * 2*sigmoid(inj_prev/4)."""
+  """Prefill HC residual stream update R_out[T, 4, 2560] = R[T, 4, 2560] + bo[T, 2560] * 2*sigmoid(inj_prev/4)."""
   dev, arch = R.device, get_device_arch(R.device)
-  name = f"hc_write_prefill_t{T}" + ("_bf16" if r_bf16 else "_f32")
-  src = hc_write_prefill_src(T, r_bf16=r_bf16, name=name)
+  oop = r_out is not None
+  name = f"hc_write_prefill_t{T}" + ("_bf16" if r_bf16 else "_f32") + ("_oop" if oop else "")
+  src = hc_write_prefill_src(T, r_bf16=r_bf16, out_of_place=oop, name=name)
   est = Estimates(ops=T * HC_DIM * 4, mem=T * HC_DIM * (4 if r_bf16 else 8) + T * N_EMBD * 4)
+  if oop:
+    return r_out.reshape(-1).custom_kernel(
+      R.reshape(-1), bo.reshape(-1), inj_prev.reshape(-1),
+      fxn=make_program_fxn(name, src, T, 160, est, arch),
+    )[0].reshape(T, HC, N_EMBD)
   return R.reshape(-1).custom_kernel(
     bo.reshape(-1), inj_prev.reshape(-1),
     fxn=make_program_fxn(name, src, T, 160, est, arch),

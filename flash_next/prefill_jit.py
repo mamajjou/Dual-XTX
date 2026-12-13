@@ -659,8 +659,7 @@ class PrefillJitExecutor:
                     mixer_sum = gtt_allreduce_q8_unpack_add(pk, mbox_pf, tb, T, c.n_embd, call_id=0)
                 else:
                     mixer_sum = mixer_local
-                r_seed = r_out.assign(r_in).reshape(T, c.hc, c.n_embd)
-                r_mid = hc_write_prefill(r_seed, mixer_sum, inj_attn, T, r_bf16=r_bf16)
+                r_mid = hc_write_prefill(r_in.reshape(T, c.hc, c.n_embd), mixer_sum, inj_attn, T, r_bf16=r_bf16, r_out=r_out)
 
                 r_end = self._run_hc_ffn_moe_tail(
                     r, T, r_mid, inj_attn,
@@ -804,8 +803,7 @@ class PrefillJitExecutor:
                     mixer_sum = gtt_allreduce_q8_unpack_add(pk, mbox_pf, tb, T, c.n_embd, call_id=0)
                 else:
                     mixer_sum = mixer_local
-                r_seed = r_out.assign(r_in).reshape(T, c.hc, c.n_embd)
-                r_mid = hc_write_prefill(r_seed, mixer_sum, inj_attn, T, r_bf16=r_bf16)
+                r_mid = hc_write_prefill(r_in.reshape(T, c.hc, c.n_embd), mixer_sum, inj_attn, T, r_bf16=r_bf16, r_out=r_out)
 
                 r_end = self._run_hc_ffn_moe_tail(
                     r, T, r_mid, inj_attn,
