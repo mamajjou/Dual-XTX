@@ -116,6 +116,7 @@ def _build_engine_config(args: argparse.Namespace) -> EngineConfig:
         codec=getattr(args, "kv_codec", "k8v4"),
         vram_kv_gib_per_card=float(getattr(args, "vram_kv_gib", 2.90)),
         ram_kv_gib=float(getattr(args, "ram_kv_gib", 37.0)),
+        gdn_state_dtype=getattr(args, "gdn_dtype", "fp32"),
     )
     drafter_cfg = DrafterConfig(
         kind=getattr(args, "drafter", "hybrid_dflash2"),
@@ -846,6 +847,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=7101)
     p_serve.add_argument("--model-id", default="qwen3.8-flash-next-tinygrad")
     p_serve.add_argument("--moe-top-k", type=int, default=10, help="Active routed MoE experts per token (1..32, default 10).")
+    p_serve.add_argument("--gdn-dtype", choices=("fp32", "fp16"), default="fp32", help="GDN recurrent state dtype (default: fp32).")
     p_serve.add_argument("--moe-topk-norm-calibration", choices=["none", "token_alpha"], default="none", help="Test-time MoE TopK norm calibration (arXiv:2612.13386 Eq. 4).")
     p_serve.add_argument("--drafter", default="hybrid_dflash2", choices=DRAFTER_CHOICES)
     p_serve.add_argument("--kv-codec", default="k8v4", choices=KV_CODEC_CHOICES)
