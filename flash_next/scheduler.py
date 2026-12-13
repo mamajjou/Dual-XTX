@@ -276,6 +276,10 @@ class ContinuousBatchScheduler:
         # Background serving loop state
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
+        self._prefetch_q: Deque[Tuple[List[int], int]] = deque(maxlen=8)
+        self._prefetch_ev = threading.Event()
+        self._prefetch_thread: Optional[threading.Thread] = None
+        self._async_prefetches = 0
         self._step_started_at: Optional[float] = None
 
         # Aggregate telemetry
@@ -348,6 +352,13 @@ class ContinuousBatchScheduler:
             )
             self._all_reqs[rid] = state
             self._pending_submits.append(state)
+            if len(state.prompt_tokens) > 64 and self._prefetch_thread is not None and self._prefetch_thread.is_alive():
+                try:
+                    m = self.radix_cache.match_prefix(state.prompt_tokens[:-1])
+                    if m.matched_tokens > 0 and m.page_ids:
+                        self._schedule_async_prefetch(m.page_ids, max_promote=128)
+                except Exception:
+                    pass
             self._wake_event.set()
         if self._lock.acquire(blocking=False):
             try:
@@ -983,10 +994,18 @@ class ContinuousBatchScheduler:
                 daemon=True,
             )
             self._worker_thread.start()
+            if self._prefetch_thread is None or not self._prefetch_thread.is_alive():
+                self._prefetch_thread = threading.Thread(
+                    target=self._prefetch_loop,
+                    name="flash-next-prefetch",
+                    daemon=True,
+                )
+                self._prefetch_thread.start()
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stop_event.set()
         self._wake_event.set()
+        self._prefetch_ev.set()
         if self._lock.acquire(timeout=0.5):
             try:
                 self._wakeup.notify_all()
@@ -1034,6 +1053,30 @@ class ContinuousBatchScheduler:
                         alloc.free_cache()
         except Exception:
             pass
+
+    def _schedule_async_prefetch(self, page_ids: Sequence[int], max_promote: int = 128) -> None:
+        """Queue non-blocking background DDR4->VRAM prefix prefetch (SGLang HiCache pattern)."""
+        if not page_ids or self._prefetch_thread is None or not self._prefetch_thread.is_alive():
+            return
+        self._prefetch_q.append((list(page_ids[-max_promote:]), int(max_promote)))
+        self._prefetch_ev.set()
+
+    def _prefetch_loop(self) -> None:
+        while not self._stop_event.is_set():
+            if not self._prefetch_q:
+                self._prefetch_ev.wait(timeout=0.1)
+                self._prefetch_ev.clear()
+                continue
+            try:
+                pids, max_p = self._prefetch_q.popleft()
+            except IndexError:
+                continue
+            try:
+                promoted = self.kv_pool.prefetch_prefix_pages(pids, max_promote=max_p)
+                if promoted > 0:
+                    self._async_prefetches += promoted
+            except Exception:
+                pass
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
