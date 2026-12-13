@@ -2513,11 +2513,8 @@ class FlashNextEngine(BackendRunner):
             )
             return sh, hc_sh
 
-        if len(devices) > 1:
-            with _TPE(max_workers=len(devices), thread_name_prefix="flash-next-upload") as _ex:
-                uploaded = list(_ex.map(_upload_one_rank, enumerate(devices)))
-        else:
-            uploaded = [_upload_one_rank((0, devices[0]))]
+        # Keep shard upload on main thread (TinyGrad Device/KFD allocator is main-thread-affine).
+        uploaded = [_upload_one_rank((r, d)) for r, d in enumerate(devices)]
         device_shards = [u[0] for u in uploaded]
         hc_shards = [u[1] for u in uploaded]
 
