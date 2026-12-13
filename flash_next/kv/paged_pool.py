@@ -833,6 +833,34 @@ class PagedKVPool:
                 "total_seq_pages": n_pages,
             }
 
+    def prefetch_prefix_pages(self, page_ids: Sequence[int], max_promote: int = 128) -> int:
+        """Promote up to `max_promote` tail pages of a cached prefix from RAM -> VRAM.
+
+        Best-effort: stops early if VRAM has no free or evictable unpinned slots so active
+        pinned sequences are never starved or OOMed.
+        """
+        if not page_ids or max_promote <= 0:
+            return 0
+        tail = list(page_ids)[-max_promote:]
+        promoted = 0
+        with self._lock:
+            for pid in tail:
+                entry = self._pages.get(int(pid))
+                if entry is None:
+                    continue
+                if entry.tier == "vram":
+                    entry.last_touch = self._tick()
+                    entry.hit_count += 1
+                    continue
+                if not self._vram_free and not self._vram_unpinned:
+                    break
+                try:
+                    if self._promote_page_unlocked(entry, pin=False, promote_indexer=True):
+                        promoted += 1
+                except OutOfKVMemoryError:
+                    break
+        return promoted
+
     def park_sequence(self, seq_id: int, demote_indexer: bool = True) -> Dict[str, int]:
         """Park a cold/idle conversation by demoting its unpinned VRAM KV & indexer pages to RAM."""
         with self._lock:

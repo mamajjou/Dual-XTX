@@ -104,7 +104,7 @@ class TestPagedKVPool(unittest.TestCase):
         m = ModelConfig()
         for codec in ("k8v4", "t3tcq"):
             with self.subTest(codec=codec):
-                pool = PagedKVPool(m, KVPoolConfig(codec=codec), tp_size=2, allocate_backing=False)
+                pool = PagedKVPool(m, KVPoolConfig(codec=codec, max_context=524288), tp_size=2, allocate_backing=False)
                 vram_cap_pages = pool.vram_pages_cap
 
                 # Allocate 4 concurrent 512K conversations = 2,097,152 tokens = 32,768 pages!
@@ -763,7 +763,7 @@ class TestHTTPServer(unittest.TestCase):
         models = json.loads(raw)
         self.assertEqual(models["object"], "list")
         self.assertEqual(models["data"][0]["id"], "qwen3.8-flash-next")
-        self.assertEqual(models["data"][0]["meta"]["n_ctx"], 524288)
+        self.assertEqual(models["data"][0]["meta"]["n_ctx"], 1048576)
         self.assertIn("image", models["data"][0]["meta"]["modalities"])
 
         st, _, raw = self._request("GET", "/metrics")

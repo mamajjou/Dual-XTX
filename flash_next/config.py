@@ -179,7 +179,7 @@ class HardwareConfig:
 class KVPoolConfig:
     codec: Literal["k8v4", "t3tcq"] = "k8v4"
     page_tokens: int = 64
-    max_context: int = 524288
+    max_context: int = 1048576
     vram_kv_gib_per_card: float = 2.90              # ~635K tok (k8v4) / ~1.16M tok (t3tcq) hot in VRAM
     ram_kv_gib: float = 37.0                        # ~4.05M tok (k8v4) / ~7.39M tok (t3tcq) in pinned RAM
     indexer_dtype: Literal["bf16", "fp32"] = "bf16"

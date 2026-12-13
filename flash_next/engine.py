@@ -1441,9 +1441,11 @@ class SequenceSlotState:
         self.c_local: int = (2 * self.h_k_local + self.h_v_local) * self.S
         self.max_pages: int = max(1, math.ceil(kv_cfg.max_context / kv_cfg.page_tokens))
         raw_idx_blocks = max(1, math.ceil(kv_cfg.max_context / model_cfg.idx_block) + 2)
-        # Give every allocated slot full 524K indexer capacity (131074 blocks = 192 MiB/card/slot; we cap _free_slots at 2).
-        idx_cap = 131074
-        self.max_idx_blocks: int = min(raw_idx_blocks, idx_cap) if mode == "gfx1100" else raw_idx_blocks
+        self._raw_idx_blocks: int = raw_idx_blocks
+        # Dynamic bucketed indexer growth: start lean at 32K (8194 blocks = 24 MiB/card) and grow on demand
+        # through (8194 -> 32770 -> 131074 -> 262146) up to 1M context via ensure_idx_capacity().
+        init_idx_cap = 8194
+        self.max_idx_blocks: int = min(raw_idx_blocks, init_idx_cap) if mode == "gfx1100" else raw_idx_blocks
 
         # Device / host containers
         self.gdn_states: List[List[Any]] = []
@@ -1557,6 +1559,43 @@ class SequenceSlotState:
                     npool[: idx_st.pooled.shape[0]] = idx_st.pooled
                     idx_st.pooled = npool
         self.max_seq_generic = new_cap
+
+    def ensure_idx_capacity(self, target_pos: int) -> bool:
+        """Dynamically grow `idx_pooled_bf16` in power-of-2 buckets (32K->128K->512K->1M) on demand.
+
+        Uses direct Buffer.view().copy_from() on gfx1100 (zero LLVM compile) so short turns stay
+        at 24 MiB/card while long-context agents seamlessly scale up to 1M tokens without MMU faults.
+        """
+        if self.mode != "gfx1100":
+            self.ensure_generic_capacity(int(target_pos) + 64)
+            return False
+        needed = min(self._raw_idx_blocks, max(1, (int(target_pos) // self.cfg.idx_block) + 4))
+        if needed <= self.max_idx_blocks:
+            return False
+        buckets = (8194, 32770, 131074, 262146)
+        new_cap = self._raw_idx_blocks
+        for b in buckets:
+            if b >= needed:
+                new_cap = min(b, self._raw_idx_blocks)
+                break
+        if new_cap <= self.max_idx_blocks:
+            return False
+        old_blocks = self.max_idx_blocks
+        old_elems = old_blocks * self.cfg.idx_key_dim
+        for dev in self.devices:
+            Device[dev].synchronize()
+        for r, dev in enumerate(self.devices):
+            for q in range(self.n_qsa):
+                old_t = self.idx_pooled_bf16[r][q]
+                new_t = Tensor.zeros(new_cap, self.cfg.idx_key_dim, dtype=dtypes.uint16, device=dev).realize()
+                if old_elems > 0:
+                    dst_v = new_t.uop.buffer.view(old_elems, dtypes.uint16, 0).allocate()
+                    dst_v.copy_from(old_t.uop.buffer)
+                self.idx_pooled_bf16[r][q] = new_t
+        for dev in self.devices:
+            Device[dev].synchronize()
+        self.max_idx_blocks = new_cap
+        return True
 
     def sync_page_table(self, vram_page_table: np.ndarray) -> None:
         """Update per-rank device page table in-place from PagedKVPool.get_vram_page_table()."""
@@ -1738,6 +1777,7 @@ class SequenceSlotState:
 
     def restore_from_checkpoint(self, ckpt: RecurrentCheckpoint) -> None:
         """Restore recurrent state from a host RecurrentCheckpoint onto all ranks in a single batched realize."""
+        self.ensure_idx_capacity(int(ckpt.pos) + 64)
         ops_r: List[Tensor] = []
         keep_r: List[Any] = []
         if ckpt.gdn_state is not None and ckpt.gdn_conv is not None:
@@ -4707,6 +4747,7 @@ class FlashNextEngine(BackendRunner):
 
         for idx, (sid, chunk, pos, is_final) in enumerate(zip(seq_ids, token_chunks, start_positions, is_final_chunk)):
             slot = self._get_or_create_slot(sid)
+            slot.ensure_idx_capacity(int(pos) + len(chunk) + 16)
             if step_ctrl.kv_page_tables is not None and idx < len(step_ctrl.kv_page_tables):
                 slot.sync_page_table(step_ctrl.kv_page_tables[idx])
 
@@ -4812,6 +4853,7 @@ class FlashNextEngine(BackendRunner):
 
         for idx, (sid, step_toks, sched_pos) in enumerate(zip(seq_ids, input_tokens, positions)):
             slot = self._get_or_create_slot(sid)
+            slot.ensure_idx_capacity(int(sched_pos) + len(step_toks) + 16)
             if step_ctrl.kv_page_tables is not None and idx < len(step_ctrl.kv_page_tables):
                 slot.sync_page_table(step_ctrl.kv_page_tables[idx])
 

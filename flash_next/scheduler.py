@@ -269,6 +269,9 @@ class ContinuousBatchScheduler:
         self._all_reqs: Dict[str, SequenceState] = {}
         self._active_prefill: Dict[int, SequenceState] = {}
         self._active_decode: Dict[int, SequenceState] = {}
+        self._parked_seqs: Dict[int, Tuple[SequenceState, Any]] = {}
+        self._park_count = 0
+        self._unpark_count = 0
 
         # Background serving loop state
         self._stop_event = threading.Event()
@@ -374,6 +377,7 @@ class ContinuousBatchScheduler:
         else:
             self._active_prefill.pop(state.seq_id, None)
             self._active_decode.pop(state.seq_id, None)
+            self._parked_seqs.pop(state.seq_id, None)
             self._release_seq_resources_unlocked(state.seq_id)
 
         self._cancelled += 1
@@ -454,6 +458,55 @@ class ContinuousBatchScheduler:
     # ------------------------------------------------------------------
     # Fair Multi-Channel Admission + Prefix Cache Attachment
     # ------------------------------------------------------------------
+    def _park_victim_unlocked(self, exclude_seq_id: Optional[int] = None) -> bool:
+        """Park one active sequence GDN+PLE state & KV pages to DDR4 to relieve VRAM pressure."""
+        victim: Optional[SequenceState] = None
+        pf_cands = [st for sid, st in self._active_prefill.items() if sid != exclude_seq_id]
+        if pf_cands:
+            victim = max(pf_cands, key=lambda s: (s.remaining_prefill, s.seq_id))
+        else:
+            dec_cands = [st for sid, st in self._active_decode.items() if sid != exclude_seq_id]
+            if dec_cands:
+                victim = max(dec_cands, key=lambda s: s.seq_id)
+        if victim is None:
+            return False
+        pos = victim.prefill_cursor if victim.remaining_prefill > 0 else victim.total_len
+        ckpt = self.runner.snapshot_recurrent(victim.seq_id, pos, "turn")
+        self.kv_pool.park_sequence(victim.seq_id, demote_indexer=True)
+        self.runner.release_sequence(victim.seq_id)
+        self._active_prefill.pop(victim.seq_id, None)
+        self._active_decode.pop(victim.seq_id, None)
+        victim.status = "parked"
+        self._parked_seqs[victim.seq_id] = (victim, ckpt)
+        self._park_count += 1
+        return True
+
+    def _unpark_waiting_unlocked(self) -> List[str]:
+        """Unpark parked sequences from DDR4 back into VRAM when active slots are available."""
+        unparked: List[str] = []
+        while (len(self._active_prefill) + len(self._active_decode)) < self.max_active_seqs and self._parked_seqs:
+            sid, (state, ckpt) = next(iter(self._parked_seqs.items()))
+            if state.status == "cancelled":
+                self._parked_seqs.pop(sid, None)
+                continue
+            try:
+                self.runner.restore_recurrent(state.seq_id, ckpt)
+                seq_pages = self.kv_pool.get_sequence_pages(state.seq_id)
+                if seq_pages:
+                    self.kv_pool.prefetch_prefix_pages(seq_pages, max_promote=128)
+            except MemoryError:
+                break
+            self._parked_seqs.pop(sid, None)
+            if state.remaining_prefill > 0:
+                state.status = "prefill"
+                self._active_prefill[state.seq_id] = state
+            else:
+                state.status = "decode"
+                self._active_decode[state.seq_id] = state
+            self._unpark_count += 1
+            unparked.append(state.req_id)
+        return unparked
+
     def _admit_waiting_unlocked(self) -> List[str]:
         admitted: List[str] = []
         while (len(self._active_prefill) + len(self._active_decode)) < self.max_active_seqs and self._channel_rr:
@@ -493,7 +546,15 @@ class ContinuousBatchScheduler:
                     shared_pages=match.page_ids,
                     n_tokens=match.matched_tokens,
                 )
-                self.runner.restore_recurrent(state.seq_id, match.checkpoint)
+                self.kv_pool.prefetch_prefix_pages(match.page_ids, max_promote=128)
+                try:
+                    self.runner.restore_recurrent(state.seq_id, match.checkpoint)
+                except MemoryError:
+                    if self._park_victim_unlocked(exclude_seq_id=state.seq_id):
+                        gc.collect()
+                        self.runner.restore_recurrent(state.seq_id, match.checkpoint)
+                    else:
+                        raise
                 state.cached_tokens = match.matched_tokens
                 state.prefill_cursor = match.matched_tokens
                 state.last_checkpoint_pos = match.matched_tokens
@@ -869,7 +930,8 @@ class ContinuousBatchScheduler:
     def _step_inner(self, t0: float, report: StepReport) -> StepReport:
         with self._lock:
             self._drain_ingress_unlocked()
-            report.admitted_req_ids = self._admit_waiting_unlocked()
+            unparked = self._unpark_waiting_unlocked()
+            report.admitted_req_ids = unparked + self._admit_waiting_unlocked()
 
             # Interleave active decode FIRST so interactive streams never starve during long prefill
             if self._active_decode:
@@ -887,7 +949,7 @@ class ContinuousBatchScheduler:
             self._steps += 1
             report.step_ms = (time.perf_counter() - t0) * 1000.0
             self._stats_snapshot = self._build_stats_unlocked()
-            if not (self._active_decode or self._active_prefill or self._channel_rr):
+            if not (self._active_decode or self._active_prefill or self._channel_rr or self._parked_seqs):
                 self._wakeup.notify_all()
         return report
 
@@ -896,7 +958,7 @@ class ContinuousBatchScheduler:
             if self._pending_submits or self._pending_cancels:
                 return True
         with self._lock:
-            return bool(self._active_decode or self._active_prefill or self._channel_rr)
+            return bool(self._active_decode or self._active_prefill or self._channel_rr or self._parked_seqs)
 
     def run_until_idle(self, max_steps: int = 100_000) -> List[StepReport]:
         """Drive scheduler synchronously until all queued & active work completes."""

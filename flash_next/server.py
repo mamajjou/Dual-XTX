@@ -1127,7 +1127,7 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
             enable_thinking=enable_thinking,
             reasoning_effort=effort,
         )
-        max_ctx = int(getattr(getattr(eng, "scheduler", None), "kv_pool", None).kv_cfg.max_context) if hasattr(getattr(eng, "scheduler", None), "kv_pool") else 524288
+        max_ctx = int(getattr(getattr(eng, "scheduler", None), "kv_pool", None).kv_cfg.max_context) if hasattr(getattr(eng, "scheduler", None), "kv_pool") else 1048576
         if len(prompt_tokens) >= max_ctx:
             self._send_json(400, {"error": {"message": f"Prompt length ({len(prompt_tokens)}) exceeds max context ({max_ctx})", "type": "invalid_request_error"}})
             return
