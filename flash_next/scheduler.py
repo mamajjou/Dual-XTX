@@ -733,7 +733,10 @@ class ContinuousBatchScheduler:
             anchor = st.pending_anchor_token
             if anchor is None:
                 anchor = st.generated_tokens[-1] if st.generated_tokens else (st.prompt_tokens[-1] if st.prompt_tokens else 0)
-            pos = st.total_len
+            # The anchor token is the most recently emitted (unprocessed) token, so its
+            # target-model & drafter KV/RoPE position is `model_pos = st.total_len - 1`
+            # (or `st.total_len` only if no token has been emitted yet).
+            pos = max(0, st.total_len - 1) if st.generated_tokens else st.total_len
             draft_toks: List[int] = []
             if (
                 not use_batched_no_draft
