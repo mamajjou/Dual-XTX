@@ -44,7 +44,7 @@ HC_RG = (HC_ROWS + HC_RPG - 1) // HC_RPG  # 4 row groups
 HC_BLOCKS = HC_NS * HC_RG  # 80 blocks (<= 96 CUs on RX 7900 XTX!)
 
 # 1.2 seconds at 100 MHz RDNA3 realtime clock (MSG_RTN_GET_REALTIME), safely below Linux amdgpu.lockup_timeout=2000ms
-GTT_WATCHDOG_TICKS = 120_000_000
+GTT_WATCHDOG_TICKS = 160_000_000
 
 # 36-byte aligned Q8 GTT packet per 32 floats: [f32 scale (4B), i8 qs[32] (32B)]
 GTT_Q8_BLOCK_BYTES = 36

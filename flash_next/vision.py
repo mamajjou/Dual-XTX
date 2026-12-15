@@ -1074,6 +1074,16 @@ class ElasticVisionManager:
                 restored = self.kv_pool.restore_vram(self._borrowed_vram_bytes)
             self._borrowed_vram_bytes = 0
             self._unload_count += 1
+            try:
+                import gc as _gc
+                _gc.collect()
+                if self._device and not str(self._device).upper().startswith("CPU"):
+                    from tinygrad import Device as _TGDevice
+                    alloc = getattr(_TGDevice[self._device], "allocator", None)
+                    if alloc is not None and hasattr(alloc, "free_cache"):
+                        alloc.free_cache()
+            except Exception:
+                pass
             return restored
 
     def check_idle(self, now: Optional[float] = None) -> bool:
@@ -1104,8 +1114,14 @@ class ElasticVisionManager:
                 self._cache_hits += 1
                 self._last_used_at = time.monotonic() if now is None else float(now)
                 return cached
+            was_loaded = self._encoder is not None
             enc = self.ensure_loaded(now=now)
-            embeds, grid = enc.encode_image(image, min_tokens=min_tokens, max_tokens=max_tokens)
+            try:
+                embeds, grid = enc.encode_image(image, min_tokens=min_tokens, max_tokens=max_tokens)
+            except Exception:
+                if not was_loaded:
+                    self.unload()
+                raise
             self._encoded_images += 1
             self._last_used_at = time.monotonic() if now is None else float(now)
             self._cache[key] = (embeds, grid)

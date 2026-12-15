@@ -2563,7 +2563,8 @@ class BatchedDecodeExecutor:
     err_mask = eng.gtt_cluster.read_watchdog_error()
     if err_mask != 0:
       eng._watchdog_errors += 1
-      raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} in BatchedDecodeExecutor (B={B})")
+      rec = eng.gtt_cluster.recover_after_error()
+      raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} in BatchedDecodeExecutor (B={B}, recovered={rec})")
 
     v0_np = io_entry["lm_v"][0].read_copy()
     i0_np = io_entry["lm_i"][0].read_copy()

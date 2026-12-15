@@ -1028,6 +1028,12 @@ class ContinuousBatchScheduler:
                         Device[d].synchronize()
                     except Exception:
                         pass
+            gtt = getattr(self.runner, "gtt_cluster", None)
+            if gtt is not None and hasattr(gtt, "recover_after_error"):
+                try:
+                    gtt.recover_after_error()
+                except Exception:
+                    pass
             gc.collect()
             if devs:
                 from tinygrad import Device
@@ -1044,6 +1050,12 @@ class ContinuousBatchScheduler:
                 self._wake_event.wait(timeout=0.05)
                 if self._stop_event.is_set():
                     break
+                vis = getattr(self.runner, "vision", None)
+                if vis is not None and getattr(vis, "is_loaded", False):
+                    try:
+                        vis.check_idle()
+                    except Exception:
+                        pass
                 if not self.has_pending_work():
                     continue
             try:

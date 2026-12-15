@@ -3937,7 +3937,15 @@ def qsa_indexer_bf16_wmma_topk(
     return outs2[0].reshape(nq, IDX_TOP_K_CELLS), outs2[1].reshape(nq, IDX_TOP_K_BLOCKS), outs2[2].reshape(nq)
 
   q_tiles = (nq + 15) // 16
-  eff_stripe = 1024 if stripe_blocks == 4096 else max(512, (stripe_blocks // 16) * 16)
+  if stripe_blocks == 4096:
+    # Cap cand_scores + cand_blocks pair to <= 64 MiB/card across ALL contexts (128K..1M) so
+    # 256K..1M growth never triggers a 260-2056 MiB allocation failure in qsa_jit.
+    # At nq=2048 (q_tiles=128), n_stripes=8 yields 1024 WGs (10.7 WGs/CU on 96-CU gfx1100)
+    # and cuts Pass 2 merge work by 4x (33 -> 8 stripes).
+    max_stripes = max(1, min(16, (8 * 1024 * 1024) // max(1, nq * 512)))
+    eff_stripe = max(1024, ((max_blocks + max_stripes - 1) // max_stripes + 15) // 16 * 16)
+  else:
+    eff_stripe = max(512, (stripe_blocks // 16) * 16)
   n_stripes = max(1, (max_blocks + eff_stripe - 1) // eff_stripe)
 
   kname1 = f"qsa_indexer_bf16_wmma_pass1_nq{nq}_s{n_stripes}_sb{eff_stripe}"

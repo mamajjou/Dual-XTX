@@ -721,6 +721,14 @@ class PrefillJitExecutor:
         if stale_keys:
             for sk in stale_keys:
                 self._qsa_jits.pop(sk, None)
+        # If capturing a large T>=1024 QSA JIT and smaller cold buckets (e.g. T=64) accumulated,
+        # evict T=64 JITs proactively so VRAM stays safely below the 24 GiB cap.
+        if T >= 1024:
+            for d_map in (self._prologue_jits, self._ple_jits, self._gdn_jits, self._qsa_jits, self._tap_jits, self._epilogue_jits):
+                for k in list(d_map.keys()):
+                    kt = k[0] if isinstance(k, tuple) else k
+                    if kt == 64:
+                        d_map.pop(k, None)
         self._sync_and_free_cache()
 
         eng = self.engine
@@ -932,6 +940,16 @@ class PrefillJitExecutor:
         self._epilogue_jits[key] = TinyJit(_body)
         return self._epilogue_jits[key]
 
+    def evict_prefill_jits(self, *, keep_t: Optional[int] = None) -> None:
+        """Evict cached prefill @TinyJit graphs (optionally keeping one T) and release VRAM."""
+        self._sync_and_free_cache()
+        for d_map in (self._prologue_jits, self._ple_jits, self._gdn_jits, self._qsa_jits, self._tap_jits, self._epilogue_jits):
+            for k in list(d_map.keys()):
+                kt = k[0] if isinstance(k, tuple) else k
+                if keep_t is None or kt != keep_t:
+                    d_map.pop(k, None)
+        self._sync_and_free_cache()
+
     def run_prefill_forward(
         self,
         slot: SequenceSlotState,
@@ -1097,142 +1115,158 @@ class PrefillJitExecutor:
         mbox_lms = [_as_flat_realized(eng.gtt_cluster.va_table("lm_head", r))[0] for r in range(tp)] if use_ar else []
         tag_bs = [_as_flat_realized(eng.gtt_cluster.tag_buf(r))[0] for r in range(tp)] if use_ar else []
 
-        # 1. Prologue writes r_work_pair[0]
-        ran_capture_or_eager = False
-        pro_jit = self._get_prologue_jit(T, mm_flats is not None)
-        if pro_jit.cnt < 2:
-            ran_capture_or_eager = True
-        pro_mbox = mbox_pf_pair[microbatch_idx & 1]
-        pro_args: List[Tensor] = []
-        for r in range(tp):
-            pro_args.extend([r_work_pair[0][r], self._emb_weights[r][0], io["toks"][r].flat])
-            if use_ar:
-                pro_args.extend([pro_mbox[r], tag_bs[r]])
-            if mm_flats is not None:
-                pro_args.append(mm_flats[r])
-        pro_jit(*pro_args)
+        try:
+            # 1. Prologue writes r_work_pair[0]
+            ran_capture_or_eager = False
+            pro_jit = self._get_prologue_jit(T, mm_flats is not None)
+            if pro_jit.cnt < 2:
+                ran_capture_or_eager = True
+            pro_mbox = mbox_pf_pair[microbatch_idx & 1]
+            pro_args: List[Tensor] = []
+            for r in range(tp):
+                pro_args.extend([r_work_pair[0][r], self._emb_weights[r][0], io["toks"][r].flat])
+                if use_ar:
+                    pro_args.extend([pro_mbox[r], tag_bs[r]])
+                if mm_flats is not None:
+                    pro_args.append(mm_flats[r])
+            pro_jit(*pro_args)
 
-        tap_slots_map = eng._tap_slots_by_layer if need_taps else {}
-        tap_bufs = self._get_tap_bufs(T, len(eng._effective_tap_layers)) if need_taps else []
-        taps_captured_slots: Dict[int, Tensor] = {}
+            tap_slots_map = eng._tap_slots_by_layer if need_taps else {}
+            tap_bufs = self._get_tap_bufs(T, len(eng._effective_tap_layers)) if need_taps else []
+            taps_captured_slots: Dict[int, Tensor] = {}
 
-        # 2. All 48 layers using ping-pong double-buffered GDN JITs (go & 1) and QSA JITs (qo & 1)
-        #    with disjoint parity-indexed r_work[l & 1] -> r_work[(l + 1) & 1] activation buffers
-        #    and alternating GTT prefill_q8_0 / prefill_q8_1 mailboxes to avoid serial hcq_fence drains.
-        for l, pack in enumerate(self._layer_packs):
-            r_in = r_work_pair[l & 1]
-            r_out = r_work_pair[(l + 1) & 1]
-            mbox_pfs = mbox_pf_pair[(microbatch_idx + l) & 1] if use_ar else []
+            # 2. All 48 layers using ping-pong double-buffered GDN JITs (go & 1) and QSA JITs (qo & 1)
+            #    with disjoint parity-indexed r_work[l & 1] -> r_work[(l + 1) & 1] activation buffers
+            #    and alternating GTT prefill_q8_0 / prefill_q8_1 mailboxes to avoid serial hcq_fence drains.
+            for l, pack in enumerate(self._layer_packs):
+                r_in = r_work_pair[l & 1]
+                r_out = r_work_pair[(l + 1) & 1]
+                mbox_pfs = mbox_pf_pair[(microbatch_idx + l) & 1] if use_ar else []
 
-            if l == c.ple_layer:
-                ple_jit = self._get_ple_jit(T)
-                if ple_jit.cnt < 2:
-                    ran_capture_or_eager = True
-                ple_args: List[Tensor] = []
-                for r in range(tp):
-                    pw = self._ple_weights[r]
-                    ple_args.extend([
-                        r_in[r], io["ple"][r].flat, _as_flat_realized(slot.ple_hist[r])[0],
-                        pw["ple_key"][0], pw["ple_value"][0],
-                        pw["ple_norm_key"][0], pw["ple_norm_query"][0], pw["ple_norm_conv"][0],
-                    ])
-                ple_jit(*ple_args)
+                if l == c.ple_layer:
+                    ple_jit = self._get_ple_jit(T)
+                    if ple_jit.cnt < 2:
+                        ran_capture_or_eager = True
+                    ple_args: List[Tensor] = []
+                    for r in range(tp):
+                        pw = self._ple_weights[r]
+                        ple_args.extend([
+                            r_in[r], io["ple"][r].flat, _as_flat_realized(slot.ple_hist[r])[0],
+                            pw["ple_key"][0], pw["ple_value"][0],
+                            pw["ple_norm_key"][0], pw["ple_norm_query"][0], pw["ple_norm_conv"][0],
+                        ])
+                    ple_jit(*ple_args)
 
-            if (l - 1) in tap_slots_map:
+                if (l - 1) in tap_slots_map:
+                    tap_jit = self._get_tap_jit(T)
+                    if tap_jit.cnt < 2:
+                        ran_capture_or_eager = True
+                    first_slot = tap_slots_map[l - 1][0]
+                    tap_jit(r_in[0], tap_bufs[first_slot])
+                    for s_idx in tap_slots_map[l - 1]:
+                        taps_captured_slots[s_idx] = tap_bufs[first_slot]
+
+                if pack.is_qsa:
+                    qo = pack.ordinal
+                    # All 12 QSA layers sit on odd layer indices (3,7,...,47) separated by 3 GDN layers (~35ms),
+                    # so they share the same r_in/r_out parity and never overlap on the GPU queue; single parity=0
+                    # saves ~360 MiB/card VRAM at T=2048 (~180 MiB/card at T=1024) with zero serialization cost.
+                    qsa_jit = self._get_qsa_jit(
+                        T, eff_max_blocks, slot.max_pages, slot.max_idx_blocks,
+                        pack.use_gu_had, pack.use_d_had, pack, parity=0,
+                    )
+                    if qsa_jit.cnt < 2:
+                        ran_capture_or_eager = True
+                    q_args: List[Tensor] = []
+                    for r in range(tp):
+                        q_args.extend([r_in[r], r_out[r]])
+                        if use_ar:
+                            q_args.extend([mbox_pfs[r], tag_bs[r]])
+                        q_args.extend([
+                            io["pos"][r].flat, io["seq"][r].flat, io["total_blks"][r].flat,
+                            _as_flat_realized(slot.page_table_dev[r])[0],
+                            self._kv_layers[r][qo],
+                            _as_flat_realized(slot.idx_pooled_bf16[r][qo])[0],
+                            _as_flat_realized(slot.idx_tail[r][qo])[0],
+                            _as_flat_realized(slot.idx_dead[r][qo])[0],
+                        ])
+                        q_args.extend(pack.flat_weights_per_rank[r])
+                    qsa_jit(*q_args)
+                else:
+                    go = pack.ordinal
+                    gdn_jit = self._get_gdn_jit(T, pack.use_gu_had, pack.use_d_had, pack, parity=(go & 1))
+                    if gdn_jit.cnt < 2:
+                        ran_capture_or_eager = True
+                    g_args: List[Tensor] = []
+                    for r in range(tp):
+                        gdn_st_flat = _as_flat_realized(slot.gdn_states[r][go])[0]
+                        gdn_cv_flat = _as_flat_realized(slot.gdn_conv_states[r][go])[0]
+                        g_args.extend([r_in[r], r_out[r]])
+                        if use_ar:
+                            g_args.extend([mbox_pfs[r], tag_bs[r]])
+                        g_args.extend([gdn_st_flat, gdn_cv_flat])
+                        g_args.extend(pack.flat_weights_per_rank[r])
+                    gdn_jit(*g_args)
+
+            n_layers_done = len(self._layer_packs)
+            r_final = r_work_pair[n_layers_done & 1]
+            if (n_layers_done - 1) in tap_slots_map:
                 tap_jit = self._get_tap_jit(T)
                 if tap_jit.cnt < 2:
                     ran_capture_or_eager = True
-                first_slot = tap_slots_map[l - 1][0]
-                tap_jit(r_in[0], tap_bufs[first_slot])
-                for s_idx in tap_slots_map[l - 1]:
+                first_slot = tap_slots_map[n_layers_done - 1][0]
+                tap_jit(r_final[0], tap_bufs[first_slot])
+                for s_idx in tap_slots_map[n_layers_done - 1]:
                     taps_captured_slots[s_idx] = tap_bufs[first_slot]
 
-            if pack.is_qsa:
-                qo = pack.ordinal
-                # All 12 QSA layers sit on odd layer indices (3,7,...,47) separated by 3 GDN layers (~35ms),
-                # so they share the same r_in/r_out parity and never overlap on the GPU queue; single parity=0
-                # saves ~360 MiB/card VRAM at T=2048 (~180 MiB/card at T=1024) with zero serialization cost.
-                qsa_jit = self._get_qsa_jit(
-                    T, eff_max_blocks, slot.max_pages, slot.max_idx_blocks,
-                    pack.use_gu_had, pack.use_d_had, pack, parity=0,
-                )
-                if qsa_jit.cnt < 2:
+            # 3. Epilogue (skip completely on non-final prefill chunks when logits/r_fin are unused -> saves 338MB/card LM head!)
+            run_epi = bool(want_logits) or bool(cap_r_fin)
+            if run_epi:
+                epi_jit = self._get_epilogue_jit(T, greedy_lm, cap_r_fin)
+                if epi_jit.cnt < 2:
                     ran_capture_or_eager = True
-                q_args: List[Tensor] = []
+                epi_args: List[Tensor] = []
                 for r in range(tp):
-                    q_args.extend([r_in[r], r_out[r]])
+                    ow = self._out_weights[r]
+                    epi_args.append(r_final[r])
                     if use_ar:
-                        q_args.extend([mbox_pfs[r], tag_bs[r]])
-                    q_args.extend([
-                        io["pos"][r].flat, io["seq"][r].flat, io["total_blks"][r].flat,
-                        _as_flat_realized(slot.page_table_dev[r])[0],
-                        self._kv_layers[r][qo],
-                        _as_flat_realized(slot.idx_pooled_bf16[r][qo])[0],
-                        _as_flat_realized(slot.idx_tail[r][qo])[0],
-                        _as_flat_realized(slot.idx_dead[r][qo])[0],
+                        epi_args.extend([mbox_lms[r], tag_bs[r]])
+                    epi_args.extend([
+                        ow["hc_norm"][0], ow["hc_down"][0], ow["hc_up"][0], ow["output"][0],
+                        io["lm_v"][r].flat, io["lm_i"][r].flat,
                     ])
-                    q_args.extend(pack.flat_weights_per_rank[r])
-                qsa_jit(*q_args)
-            else:
-                go = pack.ordinal
-                gdn_jit = self._get_gdn_jit(T, pack.use_gu_had, pack.use_d_had, pack, parity=(go & 1))
-                if gdn_jit.cnt < 2:
-                    ran_capture_or_eager = True
-                g_args: List[Tensor] = []
-                for r in range(tp):
-                    gdn_st_flat = _as_flat_realized(slot.gdn_states[r][go])[0]
-                    gdn_cv_flat = _as_flat_realized(slot.gdn_conv_states[r][go])[0]
-                    g_args.extend([r_in[r], r_out[r]])
-                    if use_ar:
-                        g_args.extend([mbox_pfs[r], tag_bs[r]])
-                    g_args.extend([gdn_st_flat, gdn_cv_flat])
-                    g_args.extend(pack.flat_weights_per_rank[r])
-                gdn_jit(*g_args)
+                epi_args.append(io["lh"].flat)
+                if cap_r_fin and io["rfin"] is not None:
+                    epi_args.append(io["rfin"].flat)
+                epi_jit(*epi_args)
 
-        n_layers_done = len(self._layer_packs)
-        r_final = r_work_pair[n_layers_done & 1]
-        if (n_layers_done - 1) in tap_slots_map:
-            tap_jit = self._get_tap_jit(T)
-            if tap_jit.cnt < 2:
-                ran_capture_or_eager = True
-            first_slot = tap_slots_map[n_layers_done - 1][0]
-            tap_jit(r_final[0], tap_bufs[first_slot])
-            for s_idx in tap_slots_map[n_layers_done - 1]:
-                taps_captured_slots[s_idx] = tap_bufs[first_slot]
-
-        # 3. Epilogue (skip completely on non-final prefill chunks when logits/r_fin are unused -> saves 338MB/card LM head!)
-        run_epi = bool(want_logits) or bool(cap_r_fin)
-        if run_epi:
-            epi_jit = self._get_epilogue_jit(T, greedy_lm, cap_r_fin)
-            if epi_jit.cnt < 2:
-                ran_capture_or_eager = True
-            epi_args: List[Tensor] = []
-            for r in range(tp):
-                ow = self._out_weights[r]
-                epi_args.append(r_final[r])
-                if use_ar:
-                    epi_args.extend([mbox_lms[r], tag_bs[r]])
-                epi_args.extend([
-                    ow["hc_norm"][0], ow["hc_down"][0], ow["hc_up"][0], ow["output"][0],
-                    io["lm_v"][r].flat, io["lm_i"][r].flat,
-                ])
-            epi_args.append(io["lh"].flat)
-            if cap_r_fin and io["rfin"] is not None:
-                epi_args.append(io["rfin"].flat)
-            epi_jit(*epi_args)
-
-        for d in eng.devices:
-            Device[d].synchronize()
-        if ran_capture_or_eager:
             for d in eng.devices:
-                alloc = getattr(Device[d], "allocator", None)
-                if alloc is not None and hasattr(alloc, "free_cache"):
-                    alloc.free_cache()
+                Device[d].synchronize()
+            if ran_capture_or_eager:
+                for d in eng.devices:
+                    alloc = getattr(Device[d], "allocator", None)
+                    if alloc is not None and hasattr(alloc, "free_cache"):
+                        alloc.free_cache()
+
+        except MemoryError:
+            if eng.gtt_cluster is not None:
+                eng.gtt_cluster.recover_after_error()
+            # Release non-essential prefill JIT caches so subsequent requests recover immediately
+            self.evict_prefill_jits(keep_t=None)
+            raise
+        except Exception:
+            if eng.gtt_cluster is not None:
+                try:
+                    eng.gtt_cluster.recover_after_error()
+                except Exception:
+                    pass
+            raise
 
         err_mask = eng.gtt_cluster.read_watchdog_error()
         if err_mask != 0:
             eng._watchdog_errors += 1
-            raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} after prefill_jit (T={T})")
+            rec = eng.gtt_cluster.recover_after_error()
+            raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} after prefill_jit (T={T}, recovered={rec})")
 
         slot.ple_prev_tokens = (ple_prev_before + [int(t) for t in tokens])[-n_prev:]
         slot._last_snap_jit_key = None

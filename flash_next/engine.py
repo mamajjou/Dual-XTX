@@ -698,6 +698,39 @@ class GTTMailboxCluster:
         self._check_open()
         ctypes.c_uint32.from_address(self.err_va).value = 0
 
+    def recover_after_error(self) -> Dict[str, Any]:
+        """Synchronize all ranks, resync monotonic tag_bufs, zero flag banks, and clear latched watchdog error."""
+        self._check_open()
+        for dev in self.devices:
+            try:
+                Device[dev].synchronize()
+            except Exception:
+                pass
+        err_before = self.read_watchdog_error()
+        old_tags: List[int] = []
+        for r in range(self.tp_size):
+            try:
+                old_tags.append(int(_tg_buf_copyout(self._tag_bufs[r], (1,))[0]))
+            except Exception:
+                old_tags.append(self._host_tag_epoch)
+        new_epoch = max([self._host_tag_epoch] + old_tags) + 16
+        self._host_tag_epoch = new_epoch
+        # Zero all flag banks in coherent GTT so no stale flag from an aborted step can match new_epoch
+        for reg in self.regions.values():
+            flag_bytes = reg.flag_stride_u32 * 4 * 2
+            for f_off in (reg.r0_flag_off, reg.r1_flag_off):
+                ctypes.memset(self.base_va + f_off, 0, flag_bytes)
+        epoch_arr = np.asarray([new_epoch], dtype=np.uint32)
+        for r in range(self.tp_size):
+            _tg_buf_copyin(self._tag_bufs[r], epoch_arr)
+        self.clear_watchdog_error()
+        for dev in self.devices:
+            try:
+                Device[dev].synchronize()
+            except Exception:
+                pass
+        return {"err_before": err_before, "old_tags": old_tags, "new_epoch": new_epoch}
+
     def read_lm_head_gtt_slot(self, rank: int, T: int, topk: int, tag: int) -> Tuple[np.ndarray, np.ndarray]:
         """Read rank's coherent host GTT LM-head top-K exchange slot `[T, topk]`."""
         self._check_open()
@@ -2644,11 +2677,17 @@ class FlashNextEngine(BackendRunner):
         vis_on = cfg.vision_enabled if enable_vision is None else bool(enable_vision)
         vision: Optional[ElasticVisionManager] = None
         if vis_on and cfg.mmproj_gguf and os.path.isfile(cfg.mmproj_gguf):
+            # AMDTwoTierKVBacking uses fixed GPU allocations; keep Vision off AMD:0 by default
+            # (CPU or FLASH_NEXT_VISION_DEVICE) with vram_budget_bytes=0 so Vision never starves
+            # AMD:0 of VRAM or falsely demotes 90% of VRAM KV pages without freeing physical memory.
+            vis_dev = os.environ.get("FLASH_NEXT_VISION_DEVICE", "CPU")
+            vis_budget = 0 if vis_dev.upper().startswith("CPU") else 0
             vision = ElasticVisionManager(
                 kv_pool=kv_pool,
                 mmproj_path=cfg.mmproj_gguf,
                 idle_timeout_s=cfg.vision_elastic_idle_s,
-                device=devices[0],
+                vram_budget_bytes=vis_budget,
+                device=vis_dev,
             )
 
         eng = cls(
@@ -4033,7 +4072,8 @@ class FlashNextEngine(BackendRunner):
             err_mask = self.gtt_cluster.read_watchdog_error()
             if err_mask != 0:
                 self._watchdog_errors += 1
-                raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} after grouped prefill (T={T})")
+                rec = self.gtt_cluster.recover_after_error()
+                raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} after grouped prefill (T={T}, recovered={rec})")
             slot.ple_prev_tokens = (ple_prev_before + [int(t) for t in tokens])[-n_prev:]
             slot._last_snap_jit_key = None
             assert res_final is not None
@@ -4358,7 +4398,8 @@ class FlashNextEngine(BackendRunner):
         err_mask = self.gtt_cluster.read_watchdog_error()
         if err_mask != 0:
             self._watchdog_errors += 1
-            raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} after step (T={T}, prefill={is_prefill})")
+            rec = self.gtt_cluster.recover_after_error()
+            raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} after step (T={T}, prefill={is_prefill}, recovered={rec})")
 
         # Advance PLE n-gram token history window (critical across prefill->decode & microbatches!)
         slot.ple_prev_tokens = (ple_prev_before + [int(t) for t in tokens])[-n_prev:]
