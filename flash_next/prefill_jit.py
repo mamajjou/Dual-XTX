@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from tinygrad import Tensor, TinyJit, dtypes
-from tinygrad.device import Device
+from tinygrad.device import Buffer, Device
 from tinygrad.uop.ops import Ops, UOp
 
 from flash_next.config import ModelConfig
@@ -454,14 +454,26 @@ class PrefillJitExecutor:
         if key not in self._r_work:
             c = self.engine.model_cfg
             r_dt = dtypes.uint16 if r_bf16 else dtypes.float32
-            buf0 = [
-                Tensor.zeros(T * c.hc * c.n_embd, dtype=r_dt, device=d).realize()
-                for d in self.engine.devices
-            ]
-            buf1 = [
-                Tensor.zeros(T * c.hc * c.n_embd, dtype=r_dt, device=d).realize()
-                for d in self.engine.devices
-            ]
+            n_elems = T * c.hc * c.n_embd
+            if T < self.max_chunk_t:
+                base0, base1 = self._get_r_work(self.max_chunk_t, r_bf16)
+                buf0 = [
+                    Tensor(UOp.from_buffer(Buffer(d, n_elems, r_dt, base=b.uop.buffer, offset=0)))
+                    for d, b in zip(self.engine.devices, base0)
+                ]
+                buf1 = [
+                    Tensor(UOp.from_buffer(Buffer(d, n_elems, r_dt, base=b.uop.buffer, offset=0)))
+                    for d, b in zip(self.engine.devices, base1)
+                ]
+            else:
+                buf0 = [
+                    Tensor.zeros(n_elems, dtype=r_dt, device=d).realize()
+                    for d in self.engine.devices
+                ]
+                buf1 = [
+                    Tensor.zeros(n_elems, dtype=r_dt, device=d).realize()
+                    for d in self.engine.devices
+                ]
             self._r_work[key] = (buf0, buf1)
         return self._r_work[key]
 
@@ -502,10 +514,18 @@ class PrefillJitExecutor:
         if key not in self._tap_bufs:
             dev0 = self.engine.devices[0]
             c = self.engine.model_cfg
-            self._tap_bufs[key] = [
-                Tensor.zeros(T * c.n_embd, dtype=dtypes.float32, device=dev0).realize()
-                for _ in range(n_taps)
-            ]
+            n_elems = T * c.n_embd
+            if T < self.max_chunk_t:
+                base_taps = self._get_tap_bufs(self.max_chunk_t, n_taps)
+                self._tap_bufs[key] = [
+                    Tensor(UOp.from_buffer(Buffer(dev0, n_elems, dtypes.float32, base=b.uop.buffer, offset=0)))
+                    for b in base_taps
+                ]
+            else:
+                self._tap_bufs[key] = [
+                    Tensor.zeros(n_elems, dtype=dtypes.float32, device=dev0).realize()
+                    for _ in range(n_taps)
+                ]
         return self._tap_bufs[key]
 
     def _get_prologue_jit(self, T: int, has_mm: bool) -> Any:
@@ -1126,9 +1146,9 @@ class PrefillJitExecutor:
             )
 
         canonical_prefill_buckets = (
-            (1024, 256, 128, 64, 32)
+            (1024, 512, 256, 128, 64, 32)
             if self.max_chunk_t <= 1024
-            else (2048, 256, 128, 64, 32)
+            else (2048, 512, 256, 128, 64, 32)
         )
         T = int(_exec_bucket_t) if _exec_bucket_t is not None else n_valid
         if T not in canonical_prefill_buckets:

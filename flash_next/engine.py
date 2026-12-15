@@ -994,26 +994,82 @@ class AMDTwoTierKVBacking(TierBacking):
     def _vram_idx_slice_offset(self, qsa_ord: int, idx_slot: int) -> int:
         return (qsa_ord * self.idx_vram_slots + idx_slot) * self.idx_layer_page_bytes
 
+    def _ensure_kv_stage_gpu(self, rank: int) -> Tuple[Any, Any, Any, Any]:
+        if not hasattr(self, "_kv_stage_cache"):
+            self._kv_stage_cache: Dict[int, Tuple[Any, Any, Any, Any]] = {}
+        if rank not in self._kv_stage_cache:
+            from flash_next.kernels.compiler import get_device_arch, make_program_fxn
+            from tinygrad.renderer import Estimates
+            dev = self.devices[rank]
+            arch = get_device_arch(dev)
+            n_q = self.n_qsa_layers
+            lpb = self.layer_page_bytes
+            assert lpb % 4 == 0
+            lpb_u32 = lpb // 4
+            layer_stride_u32 = (self.vram_slots * lpb) // 4
+            total_u32 = n_q * lpb_u32
+            stage_buf = Buffer(dev, n_q * lpb, dtypes.uint8).allocate()
+            stage_t = Tensor(UOp.from_buffer(stage_buf))
+            base_t = Tensor(UOp.from_buffer(self._vram_kv_bufs[rank]))
+            slot_hp = _HostPinnedArray(dev, (1,), dtypes.int32, np.int32)
+            kn_g = f"kv_page_gather_q{n_q}_l{lpb_u32}_s{layer_stride_u32}"
+            src_g = f"""typedef unsigned int u32;
+typedef int i32;
+typedef unsigned long long u64;
+extern "C" __attribute__((global)) __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void {kn_g}(u32* __restrict__ dst, const u32* __restrict__ src, const i32* __restrict__ slot_dev) {{
+  const u32 i = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
+  if (i >= {total_u32}u) return;
+  const u32 q = i / {lpb_u32}u;
+  const u32 off = i % {lpb_u32}u;
+  const u64 s = (u64)(u32)slot_dev[0];
+  dst[i] = src[(u64)q * {layer_stride_u32}ull + s * {lpb_u32}ull + (u64)off];
+}}
+"""
+            kn_s = f"kv_page_scatter_q{n_q}_l{lpb_u32}_s{layer_stride_u32}"
+            src_s = f"""typedef unsigned int u32;
+typedef int i32;
+typedef unsigned long long u64;
+extern "C" __attribute__((global)) __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void {kn_s}(u32* __restrict__ dst, const u32* __restrict__ src, const i32* __restrict__ slot_dev) {{
+  const u32 i = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
+  if (i >= {total_u32}u) return;
+  const u32 q = i / {lpb_u32}u;
+  const u32 off = i % {lpb_u32}u;
+  const u64 s = (u64)(u32)slot_dev[0];
+  dst[(u64)q * {layer_stride_u32}ull + s * {lpb_u32}ull + (u64)off] = src[i];
+}}
+"""
+            n_wg = (total_u32 + 255) // 256
+            pg = make_program_fxn(kn_g, src_g, n_wg, 256, Estimates(ops=total_u32, mem=n_q * lpb * 2), arch=arch)
+            ps = make_program_fxn(kn_s, src_s, n_wg, 256, Estimates(ops=total_u32, mem=n_q * lpb * 2), arch=arch)
+            @TinyJit
+            def _gather_jit():
+                stage_t.custom_kernel(base_t, slot_hp.tensor, fxn=pg)[0].realize()
+            @TinyJit
+            def _scatter_jit():
+                base_t.custom_kernel(stage_t, slot_hp.tensor, fxn=ps)[0].realize()
+            self._kv_stage_cache[rank] = (stage_buf, slot_hp, _gather_jit, _scatter_jit)
+        return self._kv_stage_cache[rank]
+
     def _read_vram_kv_slot_np(self, rank: int, vram_slot: int) -> np.ndarray:
         if not self.is_amd:
             return self._vram_kv_bufs[rank][:, vram_slot, :].copy()
-        out = np.empty((self.n_qsa_layers, self.layer_page_bytes), dtype=np.uint8)
-        base_buf = self._vram_kv_bufs[rank]
-        for q in range(self.n_qsa_layers):
-            sub = base_buf.view(self.layer_page_bytes, dtypes.uint8, self._vram_kv_slice_offset(q, vram_slot)).allocate()
-            out[q] = sub.numpy()
-        return out
+        stage_buf, slot_hp, gather_jit, _ = self._ensure_kv_stage_gpu(rank)
+        slot_hp.view[0] = int(vram_slot)
+        gather_jit()
+        return stage_buf.numpy().reshape(self.n_qsa_layers, self.layer_page_bytes).copy()
 
     def _write_vram_kv_slot_np(self, rank: int, vram_slot: int, data_lq: np.ndarray) -> None:
         arr = np.ascontiguousarray(data_lq, dtype=np.uint8).reshape(self.n_qsa_layers, self.layer_page_bytes)
         if not self.is_amd:
             self._vram_kv_bufs[rank][:, vram_slot, :] = arr
             return
-        base_buf = self._vram_kv_bufs[rank]
-        for q in range(self.n_qsa_layers):
-            sub = base_buf.view(self.layer_page_bytes, dtypes.uint8, self._vram_kv_slice_offset(q, vram_slot)).allocate()
-            src_b = Buffer("PYTHON", self.layer_page_bytes, dtypes.uint8, opaque=memoryview(arr[q]).cast("B"))
-            sub.copy_from(src_b)
+        stage_buf, slot_hp, _, scatter_jit = self._ensure_kv_stage_gpu(rank)
+        src_b = Buffer("PYTHON", self.n_qsa_layers * self.layer_page_bytes, dtypes.uint8, opaque=memoryview(arr).cast("B"))
+        stage_buf.copy_from(src_b)
+        slot_hp.view[0] = int(vram_slot)
+        scatter_jit()
 
     def _ensure_vram_idx_bufs(self) -> None:
         if self.is_amd and not self._vram_idx_bufs:
@@ -1585,26 +1641,80 @@ class SequenceSlotState:
 
     def _init_gfx1100_buffers(self) -> None:
         tg_s_dt = dtypes.float32 if self.gdn_dtype == "fp32" else dtypes.float16
+        s_item = 4 if self.gdn_dtype == "fp32" else 2
+        d_conv_m1 = self.cfg.ssm_d_conv - 1
+        gdn_one_b = self.h_v_local * self.S * self.S * s_item
+        conv_one_b = self.c_local * d_conv_m1 * 4
+        ple_b = self.cfg.hc_dim * self.cfg.ple_hist_rows * 4
+        tail_one_b = 3 * self.cfg.idx_key_dim * 4
+        dead_one_b = self.cfg.idx_key_dim * 4
+
+        def _a256(n: int) -> int:
+            return ((n + 255) // 256) * 256
+
+        off_gdn = 0
+        off_conv = _a256(off_gdn + self.n_gdn * gdn_one_b)
+        off_ple = _a256(off_conv + self.n_gdn * conv_one_b)
+        off_tail = _a256(off_ple + ple_b)
+        off_dead = _a256(off_tail + self.n_qsa * tail_one_b)
+        slab_bytes = _a256(off_dead + self.n_qsa * dead_one_b)
+        self._slab_layout = {
+            "off_gdn": off_gdn, "gdn_one_b": gdn_one_b,
+            "off_conv": off_conv, "conv_one_b": conv_one_b,
+            "off_ple": off_ple, "ple_b": ple_b,
+            "off_tail": off_tail, "tail_one_b": tail_one_b,
+            "off_dead": off_dead, "dead_one_b": dead_one_b,
+            "slab_bytes": slab_bytes,
+        }
+        self._recurrent_slabs: List[Any] = []
+        self._recurrent_slab_tensors: List[Tensor] = []
+
         for r, dev in enumerate(self.devices):
-            r_gdn: List[Tensor] = []
-            r_conv: List[Tensor] = []
-            for _ in range(self.n_gdn):
-                r_gdn.append(Tensor.zeros(self.h_v_local, self.S, self.S, dtype=tg_s_dt, device=dev).realize())
-                r_conv.append(Tensor.zeros(self.c_local, self.cfg.ssm_d_conv - 1, dtype=dtypes.float32, device=dev).realize())
+            slab = Buffer(dev, slab_bytes, dtypes.uint8).allocate()
+            slab_t = Tensor(UOp.from_buffer(slab))
+            _gfx_fill_u32_inplace(slab_t, 0).realize()
+            self._recurrent_slabs.append(slab)
+            self._recurrent_slab_tensors.append(slab_t)
+
+            r_gdn = [
+                Tensor(UOp.from_buffer(
+                    Buffer(dev, self.h_v_local * self.S * self.S, tg_s_dt, base=slab, offset=off_gdn + g * gdn_one_b)
+                )).reshape(self.h_v_local, self.S, self.S)
+                for g in range(self.n_gdn)
+            ]
+            r_conv = [
+                Tensor(UOp.from_buffer(
+                    Buffer(dev, self.c_local * d_conv_m1, dtypes.float32, base=slab, offset=off_conv + g * conv_one_b)
+                )).reshape(self.c_local, d_conv_m1)
+                for g in range(self.n_gdn)
+            ]
             self.gdn_states.append(r_gdn)
             self.gdn_conv_states.append(r_conv)
             self.gdn_snap_states.append([None] * self.n_gdn)
             self.gdn_snap_convs.append([None] * self.n_gdn)
-            self.ple_hist.append(Tensor.zeros(self.cfg.hc_dim, self.cfg.ple_hist_rows, dtype=dtypes.float32, device=dev).realize())
+            self.ple_hist.append(
+                Tensor(UOp.from_buffer(
+                    Buffer(dev, self.cfg.hc_dim * self.cfg.ple_hist_rows, dtypes.float32, base=slab, offset=off_ple)
+                )).reshape(self.cfg.hc_dim, self.cfg.ple_hist_rows)
+            )
             self.ple_snap_hist.append(None)
 
-            r_idx_p: List[Tensor] = []
-            r_idx_t: List[Tensor] = []
-            r_idx_d: List[Tensor] = []
-            for _ in range(self.n_qsa):
-                r_idx_p.append(Tensor.zeros(self.max_idx_blocks, self.cfg.idx_key_dim, dtype=dtypes.uint16, device=dev).realize())
-                r_idx_t.append(Tensor.zeros(3, self.cfg.idx_key_dim, dtype=dtypes.float32, device=dev).realize())
-                r_idx_d.append(Tensor.zeros(self.cfg.idx_key_dim, dtype=dtypes.float32, device=dev).realize())
+            r_idx_p = [
+                Tensor.zeros(self.max_idx_blocks, self.cfg.idx_key_dim, dtype=dtypes.uint16, device=dev).realize()
+                for _ in range(self.n_qsa)
+            ]
+            r_idx_t = [
+                Tensor(UOp.from_buffer(
+                    Buffer(dev, 3 * self.cfg.idx_key_dim, dtypes.float32, base=slab, offset=off_tail + q * tail_one_b)
+                )).reshape(3, self.cfg.idx_key_dim)
+                for q in range(self.n_qsa)
+            ]
+            r_idx_d = [
+                Tensor(UOp.from_buffer(
+                    Buffer(dev, self.cfg.idx_key_dim, dtypes.float32, base=slab, offset=off_dead + q * dead_one_b)
+                )).reshape(self.cfg.idx_key_dim)
+                for q in range(self.n_qsa)
+            ]
             self.idx_pooled_bf16.append(r_idx_p)
             self.idx_tail.append(r_idx_t)
             self.idx_dead.append(r_idx_d)
@@ -1760,13 +1870,7 @@ class SequenceSlotState:
                 def _gpu_reset_body() -> None:
                     ops: List[Tensor] = []
                     for r in range(len(self.devices)):
-                        for g in range(self.n_gdn):
-                            ops.append(_gfx_fill_u32_inplace(self.gdn_states[r][g], 0))
-                            ops.append(_gfx_fill_u32_inplace(self.gdn_conv_states[r][g], 0))
-                        ops.append(_gfx_fill_u32_inplace(self.ple_hist[r], 0))
-                        for q in range(self.n_qsa):
-                            ops.append(_gfx_fill_u32_inplace(self.idx_tail[r][q], 0))
-                            ops.append(_gfx_fill_u32_inplace(self.idx_dead[r][q], 0))
+                        ops.append(_gfx_fill_u32_inplace(self._recurrent_slab_tensors[r], 0))
                         ops.append(_gfx_fill_u32_inplace(self.page_table_dev[r], 0xFFFFFFFF))
                     Tensor.realize(*ops)
                 rj = TinyJit(_gpu_reset_body)
@@ -1857,13 +1961,43 @@ class SequenceSlotState:
         boundary_kind: BoundaryKind,
     ) -> RecurrentCheckpoint:
         """Copy all recurrent state (GDN, conv1d, PLE history, indexer tail/dead) to host."""
-        if self.mode == "gfx1100":
+        if self.mode == "gfx1100" and hasattr(self, "_recurrent_slabs"):
             for dev in self.devices:
                 Device[dev].synchronize()
-        full_s, full_c = self._assemble_full_gdn_state()
-        ple_h = _tg_buf_copyout(self.ple_hist[0], (self.cfg.hc_dim, self.cfg.ple_hist_rows)) if self.mode == "gfx1100" else self.ple_hist[0].copy()
-
-        if self.mode == "gfx1100":
+            lay = self._slab_layout
+            np_dt = np.float32 if self.gdn_dtype == "fp32" else np.float16
+            d_conv_m1 = self.cfg.ssm_d_conv - 1
+            n_heads_c = 2 * self.cfg.ssm_k_heads + self.cfg.ssm_v_heads
+            full_s = np.zeros((self.n_gdn, self.cfg.ssm_v_heads, self.S, self.S), dtype=np_dt)
+            full_c_heads = np.zeros((self.n_gdn, n_heads_c, self.S, d_conv_m1), dtype=np.float32)
+            slabs_np = [self._recurrent_slabs[r].numpy() for r in range(self.tp_size)]
+            for r in range(self.tp_size):
+                spec = self.specs[r]
+                hk_l = len(spec.gdn_k_heads)
+                hv_l = len(spec.gdn_v_heads)
+                vh_idx = np.asarray(spec.gdn_v_heads, dtype=np.intp)
+                kh_idx = np.asarray(spec.gdn_k_heads, dtype=np.intp)
+                raw_r = slabs_np[r]
+                sr_all = raw_r[lay["off_gdn"] : lay["off_gdn"] + self.n_gdn * lay["gdn_one_b"]].view(np_dt).reshape(self.n_gdn, hv_l, self.S, self.S)
+                cr_all = raw_r[lay["off_conv"] : lay["off_conv"] + self.n_gdn * lay["conv_one_b"]].view(np.float32).reshape(self.n_gdn, 2 * hk_l + hv_l, self.S, d_conv_m1)
+                full_s[:, vh_idx] = sr_all
+                full_c_heads[:, kh_idx] = cr_all[:, :hk_l]
+                full_c_heads[:, self.cfg.ssm_k_heads + kh_idx] = cr_all[:, hk_l : 2 * hk_l]
+                full_c_heads[:, 2 * self.cfg.ssm_k_heads + vh_idx] = cr_all[:, 2 * hk_l :]
+            full_c = full_c_heads.reshape(self.n_gdn, self.cfg.ssm_conv_channels, d_conv_m1)
+            raw0 = slabs_np[0]
+            ple_h = raw0[lay["off_ple"] : lay["off_ple"] + lay["ple_b"]].view(np.float32).reshape(self.cfg.hc_dim, self.cfg.ple_hist_rows).copy()
+            tails = raw0[lay["off_tail"] : lay["off_tail"] + self.n_qsa * lay["tail_one_b"]].view(np.float32).reshape(self.n_qsa, 3, self.cfg.idx_key_dim).copy()
+            deads = raw0[lay["off_dead"] : lay["off_dead"] + self.n_qsa * lay["dead_one_b"]].view(np.float32).reshape(self.n_qsa, self.cfg.idx_key_dim).copy()
+            n_blk = min(self.max_idx_blocks, (pos // self.cfg.idx_block) + 2)
+            p_full = np.stack([_tg_buf_copyout(self.idx_pooled_bf16[0][q], (n_blk, self.cfg.idx_key_dim)) for q in range(self.n_qsa)], axis=0)
+            empty_kv = np.empty((0,), dtype=np.float32)
+            qsa_pack = (empty_kv, empty_kv, p_full)
+        elif self.mode == "gfx1100":
+            for dev in self.devices:
+                Device[dev].synchronize()
+            full_s, full_c = self._assemble_full_gdn_state()
+            ple_h = _tg_buf_copyout(self.ple_hist[0], (self.cfg.hc_dim, self.cfg.ple_hist_rows))
             tails = np.stack([_tg_buf_copyout(self.idx_tail[0][q], (3, self.cfg.idx_key_dim)) for q in range(self.n_qsa)], axis=0)
             deads = np.stack([_tg_buf_copyout(self.idx_dead[0][q], (self.cfg.idx_key_dim,)) for q in range(self.n_qsa)], axis=0)
             n_blk = min(self.max_idx_blocks, (pos // self.cfg.idx_block) + 2)
@@ -1903,8 +2037,56 @@ class SequenceSlotState:
         )
 
     def restore_from_checkpoint(self, ckpt: RecurrentCheckpoint) -> None:
-        """Restore recurrent state from a host RecurrentCheckpoint onto all ranks in a single batched realize."""
+        """Restore recurrent state from a host RecurrentCheckpoint onto all ranks in a single batched transfer."""
         self.ensure_idx_capacity(int(ckpt.pos) + 64)
+        if self.mode == "gfx1100" and hasattr(self, "_recurrent_slabs"):
+            lay = self._slab_layout
+            np_dt = np.float32 if self.gdn_dtype == "fp32" else np.float16
+            d_conv_m1 = self.cfg.ssm_d_conv - 1
+            n_heads_c = 2 * self.cfg.ssm_k_heads + self.cfg.ssm_v_heads
+            full_s_arr = np.asarray(ckpt.gdn_state, dtype=np_dt) if ckpt.gdn_state is not None else None
+            full_c_heads = np.asarray(ckpt.gdn_conv, dtype=np.float32).reshape(self.n_gdn, n_heads_c, self.S, d_conv_m1) if ckpt.gdn_conv is not None else None
+            ple_arr = np.ascontiguousarray(ckpt.ple_hist, dtype=np.float32) if ckpt.ple_hist is not None else None
+            meta = _decode_ckpt_meta(ckpt.dflash2_ring)
+            tails_arr = np.ascontiguousarray(meta["idx_tails"], dtype=np.float32) if (meta is not None and meta.get("idx_tails") is not None) else None
+            deads_arr = np.ascontiguousarray(meta["idx_deads"], dtype=np.float32) if (meta is not None and meta.get("idx_deads") is not None) else None
+            for r in range(self.tp_size):
+                slab_np = np.zeros((lay["slab_bytes"],), dtype=np.uint8)
+                spec = self.specs[r]
+                vh_idx = np.asarray(spec.gdn_v_heads, dtype=np.intp)
+                kh_idx = np.asarray(spec.gdn_k_heads, dtype=np.intp)
+                if full_s_arr is not None:
+                    sr_all = np.ascontiguousarray(full_s_arr[:, vh_idx], dtype=np_dt)
+                    slab_np[lay["off_gdn"] : lay["off_gdn"] + sr_all.nbytes] = sr_all.view(np.uint8).reshape(-1)
+                if full_c_heads is not None:
+                    q_all = full_c_heads[:, kh_idx]
+                    k_all = full_c_heads[:, self.cfg.ssm_k_heads + kh_idx]
+                    v_all = full_c_heads[:, 2 * self.cfg.ssm_k_heads + vh_idx]
+                    cr_all = np.ascontiguousarray(np.concatenate([q_all, k_all, v_all], axis=1).reshape(self.n_gdn, self.c_local, d_conv_m1), dtype=np.float32)
+                    slab_np[lay["off_conv"] : lay["off_conv"] + cr_all.nbytes] = cr_all.view(np.uint8).reshape(-1)
+                if ple_arr is not None:
+                    slab_np[lay["off_ple"] : lay["off_ple"] + ple_arr.nbytes] = ple_arr.view(np.uint8).reshape(-1)
+                if tails_arr is not None:
+                    slab_np[lay["off_tail"] : lay["off_tail"] + tails_arr.nbytes] = tails_arr.view(np.uint8).reshape(-1)
+                if deads_arr is not None:
+                    slab_np[lay["off_dead"] : lay["off_dead"] + deads_arr.nbytes] = deads_arr.view(np.uint8).reshape(-1)
+                src_b = Buffer("PYTHON", lay["slab_bytes"], dtypes.uint8, opaque=memoryview(slab_np).cast("B"))
+                self._recurrent_slabs[r].copy_from(src_b)
+            if meta is not None:
+                self.ple_prev_tokens = list(meta.get("ple_prev_tokens") or [])
+                qsa_pack = meta.get("qsa_kv_pack")
+                if qsa_pack is not None:
+                    _, _, p_full = qsa_pack
+                    if p_full.size > 0:
+                        p_u16 = np.ascontiguousarray(p_full, dtype=np.uint16)
+                        for r in range(self.tp_size):
+                            for q in range(self.n_qsa):
+                                _tg_buf_copyin(self.idx_pooled_bf16[r][q], p_u16[q])
+            for dev in self.devices:
+                Device[dev].synchronize()
+            self.model_pos = int(ckpt.pos)
+            self._last_snap_jit_key = None
+            return
         ops_r: List[Tensor] = []
         keep_r: List[Any] = []
         if ckpt.gdn_state is not None and ckpt.gdn_conv is not None:
@@ -3152,6 +3334,7 @@ class FlashNextEngine(BackendRunner):
                 self,
                 max_slots=max(cfg_b, max(buckets)),
                 batch_buckets=buckets,
+                max_idx_blocks_cap=int(os.environ.get("FLASH_NEXT_BATCHED_IDX_BLOCKS", "8192")),
             )
         return self._batched_decode
 
