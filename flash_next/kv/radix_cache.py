@@ -332,6 +332,9 @@ class RadixPrefixCache:
         """Policy deciding whether to snapshot GDN+PLE recurrent state at `pos`."""
         if pos <= 0 or pos <= prev_checkpoint_pos:
             return None
+        min_ckpt = int(getattr(self.kv_cfg, "min_checkpoint_tokens", 0) or 0)
+        if min_ckpt > 0 and pos < min_ckpt and not is_tool_result:
+            return None
         if is_tool_result:
             return "tool_result"
         if is_turn_boundary:

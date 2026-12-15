@@ -417,10 +417,13 @@ KERNEL({kname}, 256)(
 def ple_conv_prefill_src(
   T: int,
   kernel_name: Optional[str] = None,
+  has_n_valid: bool = False,
 ) -> str:
   assert T >= 1
   wgs_per_tok = PLE_HC_DIM // 256  # 40
-  kname = kernel_name or f"ple_conv_prefill_t{T}"
+  kname = kernel_name or (f"ple_conv_prefill_t{T}" + ("_nv" if has_n_valid else ""))
+  nv_arg = ",\n    const i32* __restrict__ n_valid_dev" if has_n_valid else ""
+  nv_decl = "const u32 nv = (u32)n_valid_dev[0];" if has_n_valid else f"const u32 nv = {T}u;"
   return _PLE_HEADER + rf"""
 KERNEL({kname}, 256)(
     float* __restrict__ out,
@@ -429,11 +432,12 @@ KERNEL({kname}, 256)(
     const float* __restrict__ hidden,
     const float* __restrict__ gated,
     const float* __restrict__ normalized,
-    const u16* __restrict__ conv1d_f16) {{
+    const u16* __restrict__ conv1d_f16{nv_arg}) {{
   const u32 wgid = wg_id();
   const u32 t    = wgid / {wgs_per_tok}u;
   const u32 blk  = wgid % {wgs_per_tok}u;
-  if (t >= {T}u) return;
+  {nv_decl}
+  if (t >= nv) return;
   const u32 ch   = blk * 256u + tid();
   const u64 hb   = (u64)ch * {PLE_HIST_ROWS}ull;
 
@@ -457,12 +461,12 @@ KERNEL({kname}, 256)(
   const u64 off = (u64)t * {PLE_HC_DIM}ull + ch;
   out[off] = hidden[off] + gated[off] + ple_silu(conv_raw);
 
-  // Final token emits updated 9-row history race-free
-  if (t + 1u == {T}u) {{
+  // Final valid token emits updated 9-row history race-free
+  if (t + 1u == nv) {{
     #pragma unroll
     for (u32 r = 0u; r < {PLE_HIST_ROWS}u; ++r) {{
-      // History slot r holds position (T - 9 + r) in the combined stream
-      const i32 src_t = (i32){T} - {PLE_HIST_ROWS} + (i32)r;
+      // History slot r holds position (nv - 9 + r) in the combined stream
+      const i32 src_t = (i32)nv - {PLE_HIST_ROWS} + (i32)r;
       hist_out[hb + r] = (src_t >= 0) ? normalized[(u64)src_t * {PLE_HC_DIM}ull + ch]
                                       : hist_in[hb + (u32)(src_t + {PLE_HIST_ROWS})];
     }}
@@ -526,6 +530,7 @@ def ple_iq4nl_dequant_and_forward(
   eps: float = PLE_RMS_EPS,
   is_prefill: bool = False,
   emit_snap: bool = True,
+  n_valid_dev: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
   """End-to-end Layer-1 PLE GPU forward supporting BOTH raw USERPTR IQ4_NL (decode) and pre-projected (prefill).
 
@@ -552,12 +557,15 @@ def ple_iq4nl_dequant_and_forward(
 
   out = Tensor.empty(T * PLE_HC_DIM, dtype=dtypes.float32, device=dev)
   if is_prefill:
-    kname_c = f"ple_conv_prefill_t{T}"
-    src_c = ple_conv_prefill_src(T, kernel_name=kname_c)
+    has_nv = n_valid_dev is not None
+    kname_c = f"ple_conv_prefill_t{T}" + ("_nv" if has_nv else "")
+    src_c = ple_conv_prefill_src(T, kernel_name=kname_c, has_n_valid=has_nv)
     hist_out = Tensor.empty(PLE_HC_DIM * PLE_HIST_ROWS, dtype=dtypes.float32, device=dev)
     est_c = Estimates(ops=T * PLE_HC_DIM * 12, mem=T * PLE_HC_DIM * 16 + PLE_HC_DIM * PLE_HIST_ROWS * 8)
+    extra = (n_valid_dev.reshape(-1),) if has_nv else ()
     c_outs = out.custom_kernel(
       hist_out, hist.reshape(-1), hidden.reshape(-1), ng_outs[0], ng_outs[1], conv1d_f16.reshape(-1),
+      *extra,
       fxn=make_program_fxn(kname_c, src_c, T * (PLE_HC_DIM // 256), 256, est_c, arch=arch),
     )
     return c_outs[0].reshape(T, PLE_HC_DIM), c_outs[1].reshape(PLE_HC_DIM, PLE_HIST_ROWS), None

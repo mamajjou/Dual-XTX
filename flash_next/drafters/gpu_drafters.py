@@ -1829,7 +1829,8 @@ class GPUShardedDFlash2Drafter(BaseDrafter):
                 Device[dev].synchronize()
             err_mask = self.gtt_cluster.read_watchdog_error()
             if err_mask != 0:
-                raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} inside GPUShardedDFlash2Drafter.propose")
+                rec = self.gtt_cluster.recover_after_error()
+                raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} inside GPUShardedDFlash2Drafter.propose (recovered={rec})")
             draft_toks = [int(t) for t in pio["ot"].view[: self.max_draft_tokens]]
             draft_probs = [float(p) for p in pio["op"].view[: self.max_draft_tokens]]
         else:
@@ -1840,7 +1841,8 @@ class GPUShardedDFlash2Drafter(BaseDrafter):
             ot_t, op_t = _propose_body_tensors(tok_devs, pos_devs, ap_devs)
             err_mask = self.gtt_cluster.read_watchdog_error()
             if err_mask != 0:
-                raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} inside GPUShardedDFlash2Drafter.propose")
+                rec = self.gtt_cluster.recover_after_error()
+                raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} inside GPUShardedDFlash2Drafter.propose (recovered={rec})")
             draft_toks = [int(t) for t in ot_t.numpy()[: self.max_draft_tokens]]
             draft_probs = [float(p) for p in op_t.numpy()[: self.max_draft_tokens]]
 
@@ -3790,7 +3792,8 @@ class GPUShardedMTPDrafter(BaseDrafter):
                 Device[dev].synchronize()
             err_mask = self.gtt_cluster.read_watchdog_error()
             if err_mask != 0:
-                raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} inside GPUShardedMTPDrafter.propose")
+                rec = self.gtt_cluster.recover_after_error()
+                raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} inside GPUShardedMTPDrafter.propose (recovered={rec})")
             cnt = max(1, min(K, int(pio["cnt"].view[0])))
             drafts = [int(t) for t in pio["ot"].view[:cnt]]
             probs = [float(p) for p in pio["op"].view[:cnt]]
@@ -3804,7 +3807,8 @@ class GPUShardedMTPDrafter(BaseDrafter):
             ot_t, op_t, cnt_t = _rollout_body(R_devs, t_devs, p_devs, n_devs)
             err_mask = self.gtt_cluster.read_watchdog_error()
             if err_mask != 0:
-                raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} inside GPUShardedMTPDrafter.propose")
+                rec = self.gtt_cluster.recover_after_error()
+                raise RuntimeError(f"GTT watchdog error bitmask={err_mask:#x} inside GPUShardedMTPDrafter.propose (recovered={rec})")
             cnt = max(1, min(K, int(cnt_t.numpy()[0])))
             drafts = [int(t) for t in ot_t.numpy()[:cnt]]
             probs = [float(p) for p in op_t.numpy()[:cnt]]

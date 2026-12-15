@@ -876,6 +876,7 @@ class ServingEngine:
             mrope_positions=mrope_positions,
             is_tool_result=is_tool_result,
         )
+        finished = False
         try:
             for ev in handle.stream_events():
                 if cancel_check is not None and cancel_check():
@@ -883,11 +884,14 @@ class ServingEngine:
                     break
                 yield ev
                 if ev.kind in ("done", "error"):
+                    finished = True
                     break
-        except Exception:
+        except BaseException:
             handle.cancel()
             raise
         finally:
+            if not finished:
+                handle.cancel()
             with self._lock:
                 self._active_requests -= 1
 
@@ -1096,7 +1100,7 @@ class _FlashNextHandler(BaseHTTPRequestHandler):
         is_tool_res = bool(messages and messages[-1].get("role") == "tool")
 
         client_ip = str(self.client_address[0]) if getattr(self, "client_address", None) else "unknown"
-        max_per_ip = int(os.environ.get("FLASH_NEXT_MAX_CONCURRENT_PER_IP", "8"))
+        max_per_ip = int(os.environ.get("FLASH_NEXT_MAX_CONCURRENT_PER_IP", "64"))
         ip_lock = getattr(self.server, "_ip_inflight_lock", None)
         if ip_lock is None:
             ip_lock = threading.Lock()

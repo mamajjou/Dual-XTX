@@ -492,6 +492,7 @@ KERNEL({kname}, 256)(
   const u32 lane = lane_id();
   const u32 wave = d >> 5;
   const i32 pos  = positions[t];
+  if (pos < 0) return;
   const u64 rope_off = (u64)pos * 32ull;
 
   if (hi < {n_head}u) {{
@@ -666,6 +667,7 @@ KERNEL({kname}, 256)(
   if (t >= {T}u) return;
   const u32 d   = tid();
   const i32 pos = positions[t];
+  if (pos < 0) return;
   const u64 rope_off = (u64)pos * 32ull;
 
   if (hi < {n_head}u) {{
@@ -873,6 +875,7 @@ def qsa_indexer_append_bf16_parallel_src(
   eps: float = 1e-6,
   max_blocks: int = 0,
   kernel_name: Optional[str] = None,
+  has_n_valid: bool = False,
 ) -> str:
   """Block-parallel prefill BF16 indexer append (T >= 16, contiguous positions, emit_snap=False).
 
@@ -880,7 +883,9 @@ def qsa_indexer_append_bf16_parallel_src(
   WG 0 exclusively owns idx_tail, idx_dead, block 0, and spare block (b_last + 1) -> zero races, bit-exact.
   """
   assert T >= 16
-  kname = kernel_name or (f"qsa_indexer_append_bf16_par_t{T}" if max_blocks == 0 else f"qsa_indexer_append_bf16_par_t{T}_mb{max_blocks}")
+  kname = kernel_name or ((f"qsa_indexer_append_bf16_par_t{T}" if max_blocks == 0 else f"qsa_indexer_append_bf16_par_t{T}_mb{max_blocks}") + ("_nv" if has_n_valid else ""))
+  nv_arg = ",\n    const i32* __restrict__ n_valid_dev" if has_n_valid else ""
+  nv_decl = "const u32 nv = (u32)n_valid_dev[0]; if (nv < 4u) return;" if has_n_valid else f"const u32 nv = {T}u;"
   return _QSA_HEADER + rf"""
 KERNEL({kname}, 128)(
     u16* __restrict__ idx_pooled_bf16,
@@ -890,17 +895,18 @@ KERNEL({kname}, 128)(
     const float* __restrict__ w_idx_k_norm,
     const float* __restrict__ cos_tab,
     const float* __restrict__ sin_tab,
-    const i32* __restrict__ positions) {{
+    const i32* __restrict__ positions{nv_arg}) {{
   __attribute__((shared)) double s_mean[128];
   __attribute__((shared)) double s_red[128];
   __attribute__((shared)) float  s_row[128];
 
   const u32 k = wg_id();
   const u32 d = tid();
+  {nv_decl}
   const i32 pos0 = positions[0];
   const u32 slot0 = (u32)(pos0 & 3);
   const u32 t_first = 3u - slot0;
-  const u32 n_comp = 1u + ({T}u - 1u - t_first) / 4u;
+  const u32 n_comp = 1u + (nv - 1u - t_first) / 4u;
   if (k >= n_comp) return;
 
   const u32 t_end = t_first + k * 4u;
@@ -971,10 +977,10 @@ KERNEL({kname}, 128)(
     if ({max_blocks}u == 0u || (b_last + 1u) < {max_blocks}u) {{
       idx_pooled_bf16[(u64)(b_last + 1u) * 128ull + d] = f32_to_bf16_bits(dead_v);
     }}
-    const u32 last_slot = (u32)((pos0 + {T} - 1) & 3);
-    const u32 t_s0 = ({T}u - 1u) - ((last_slot - 0u) & 3u);
-    const u32 t_s1 = ({T}u - 1u) - ((last_slot - 1u) & 3u);
-    const u32 t_s2 = ({T}u - 1u) - ((last_slot - 2u) & 3u);
+    const u32 last_slot = (u32)((pos0 + (i32)nv - 1) & 3);
+    const u32 t_s0 = (nv - 1u) - ((last_slot - 0u) & 3u);
+    const u32 t_s1 = (nv - 1u) - ((last_slot - 1u) & 3u);
+    const u32 t_s2 = (nv - 1u) - ((last_slot - 2u) & 3u);
     idx_tail[0u * 128u + d] = idx_raw[(u64)t_s0 * 128ull + d];
     idx_tail[1u * 128u + d] = idx_raw[(u64)t_s1 * 128ull + d];
     idx_tail[2u * 128u + d] = idx_raw[(u64)t_s2 * 128ull + d];
@@ -1043,7 +1049,9 @@ KERNEL({kname}, 128)(
   s_row[d] = x * (float)inv_rms * w_idx_q_norm[d];
   BAR();
 
-  const u64 toff = (u64)positions[t] * 32ull;
+  const i32 pos = positions[t];
+  if (pos < 0) return;
+  const u64 toff = (u64)pos * 32ull;
   float out_v = s_row[d];
   if (d < 32u) {{
     const float a = s_row[d], b = s_row[d + 32u];
@@ -2547,6 +2555,15 @@ KERNEL({kname}, 128)(
   const u32 tidx = tid(), wave = tidx >> 5, lane = lane_id(), l16 = lane & 15u, half = lane >> 4;
   const i32 seq_id = seq_ids[qi];
   const i32 n_sel  = selected_counts[qi];
+  if (n_sel <= 0) {{
+    #pragma unroll
+    for (u32 h = 0u; h < 12u; ++h) {{
+      const u64 o_off = ((u64)qi * {n_head}ull + (u64)(kvh * 12u + h)) * 256ull;
+      out[o_off + tidx] = 0.0f;
+      out[o_off + tidx + 128u] = 0.0f;
+    }}
+    return;
+  }}
   const i32* sel_q = selected_ids + (u64)qi * {max_sel}ull;
   const i32* pt_q  = page_table + (u64)seq_id * {max_pages}ull;
 
@@ -2818,6 +2835,15 @@ KERNEL({kname}, 128)(
   const u32 tidx = tid(), wave = tidx >> 5, lane = lane_id(), l16 = lane & 15u, half = lane >> 4;
   const i32 seq_id = seq_ids[qi];
   const i32 n_sel  = selected_counts[qi];
+  if (n_sel <= 0) {{
+    #pragma unroll
+    for (u32 h = 0u; h < 12u; ++h) {{
+      const u64 o_off = ((u64)qi * {n_head}ull + (u64)(kvh * 12u + h)) * 256ull;
+      out[o_off + tidx] = 0.0f;
+      out[o_off + tidx + 128u] = 0.0f;
+    }}
+    return;
+  }}
   const i32* sel_q = selected_ids + (u64)qi * {max_sel}ull;
   const i32* pt_q  = page_table + (u64)seq_id * {max_pages}ull;
 
@@ -3782,15 +3808,18 @@ def qsa_indexer_append_bf16(
   *,
   eps: float = 1e-6,
   emit_snap: bool = False,
+  n_valid_dev: Optional[Tensor] = None,
 ):
   """Append T raw indexer keys into BF16 pooled indexer cache (4-cell pooling + first-cell RoPE)."""
   T = int(idx_raw.shape[0])
   max_blocks = int(idx_pooled_bf16.numel()) // IDX_KEY_DIM
   dev, arch = idx_raw.device, get_device_arch(idx_raw.device)
-  if not emit_snap and T >= 16:
+  use_par = (not emit_snap and T >= 16)
+  has_nv = use_par and (n_valid_dev is not None)
+  if use_par:
     n_wgs = (T + 3) // 4
-    kname = f"qsa_indexer_append_bf16_par_t{T}_mb{max_blocks}"
-    src = qsa_indexer_append_bf16_parallel_src(T, eps=eps, max_blocks=max_blocks, kernel_name=kname)
+    kname = f"qsa_indexer_append_bf16_par_t{T}_mb{max_blocks}" + ("_nv" if has_nv else "")
+    src = qsa_indexer_append_bf16_parallel_src(T, eps=eps, max_blocks=max_blocks, kernel_name=kname, has_n_valid=has_nv)
     prog = make_program_fxn(kname, src, n_wgs, 128, Estimates(ops=T * 2048, mem=T * 1024), arch=arch)
   else:
     suf = "_snap" if emit_snap else ""
@@ -3811,10 +3840,12 @@ def qsa_indexer_append_bf16(
       outs[2].reshape(IDX_KEY_DIM),
       outs[3].reshape(T, 3, IDX_KEY_DIM),
     )
+  extra = (n_valid_dev.reshape(-1),) if has_nv else ()
   outs = idx_pooled_bf16.reshape(-1).custom_kernel(
     idx_tail.reshape(-1), idx_dead.reshape(-1),
     idx_raw.reshape(-1), w_idx_k_norm.reshape(-1),
     cos_tab.reshape(-1), sin_tab.reshape(-1), positions.reshape(-1),
+    *extra,
     fxn=prog,
   )
   return outs[0].reshape(idx_pooled_bf16.shape), outs[1].reshape(3, IDX_KEY_DIM), outs[2].reshape(IDX_KEY_DIM)

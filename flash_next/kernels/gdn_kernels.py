@@ -199,12 +199,15 @@ def gdn_pre_prefill_src(
   S: int = 128,
   eps: float = 1e-6,
   kernel_name: Optional[str] = None,
+  has_n_valid: bool = False,
 ) -> str:
   assert S == 128 and T >= 1 and h_v % h_k == 0
   C = (2 * h_k + h_v) * S
   N_HEADS_TOTAL = 2 * h_k + h_v
   INV_SQRT_S = 1.0 / math.sqrt(float(S))
-  kname = kernel_name or f"gdn_pre_prefill_t{T}_hk{h_k}_hv{h_v}"
+  kname = kernel_name or (f"gdn_pre_prefill_t{T}_hk{h_k}_hv{h_v}" + ("_nv" if has_n_valid else ""))
+  nv_arg = ",\n    const i32* __restrict__ n_valid_dev" if has_n_valid else ""
+  nv_decl = "const u32 nv = (u32)n_valid_dev[0];" if has_n_valid else f"const u32 nv = {T}u;"
   return _GDN_HEADER + rf"""
 KERNEL({kname}, 128)(
     float* __restrict__ q_out,
@@ -219,12 +222,13 @@ KERNEL({kname}, 128)(
     const float* __restrict__ alpha_raw,
     const float* __restrict__ beta_raw,
     const float* __restrict__ dt_bias,
-    const float* __restrict__ ssm_a) {{
+    const float* __restrict__ ssm_a{nv_arg}) {{
   __attribute__((shared)) double smem[2][4];
   const u32 idx = wg_id();
   const u32 t0 = (idx / {N_HEADS_TOTAL}u) * 32u;
   const u32 head_idx = idx % {N_HEADS_TOTAL}u;
-  if (t0 >= {T}u) return;
+  {nv_decl}
+  if (t0 >= nv) return;
   const u32 d = tid();
   const u32 wave = d >> 5;
   const u32 lane = d & 31u;
@@ -247,14 +251,14 @@ KERNEL({kname}, 128)(
   const float dt_h = (!is_qk && d == 0u) ? dt_bias[vh] : 0.0f;
   const float a_h  = (!is_qk && d == 0u) ? ssm_a[vh] : 0.0f;
 
-  const u32 n = ({T}u - t0 < 32u) ? ({T}u - t0) : 32u;
+  const u32 n = (nv - t0 < 32u) ? (nv - t0) : 32u;
   for (u32 dt = 0u; dt < n; ++dt) {{
     const u32 t = t0 + dt;
     const float x3 = qkv[(u64)t * {C}ull + c];
     const float conv_val = __builtin_fmaf(x0, w0, __builtin_fmaf(x1, w1, __builtin_fmaf(x2, w2, x3 * w3)));
     x0 = x1; x1 = x2; x2 = x3;
 
-    if (t + 1u == {T}u) {{
+    if (t + 1u == nv) {{
       conv_state_out[cs_base + 0u] = x0;
       conv_state_out[cs_base + 1u] = x1;
       conv_state_out[cs_base + 2u] = x2;
@@ -524,6 +528,7 @@ def gdn_chunk64_wy_prefill_src(
   state_dtype: Literal["fp32", "fp16"] = "fp32",
   use_bf16: bool = False,
   kernel_name: Optional[str] = None,
+  has_n_valid: bool = False,
 ) -> str:
   assert S == 128 and T >= 1 and h_v % h_k == 0 and state_dtype in ("fp32", "fp16")
   nchunks = (T + 63) // 64
@@ -535,7 +540,9 @@ def gdn_chunk64_wy_prefill_src(
   from_w = "bf16_to_f32((u16)" if use_bf16 else "(float)("
   pack_w = "pack_bf16x2" if use_bf16 else "pack_f16x2"
   tag = "bf16" if use_bf16 else "f16"
-  kname = kernel_name or f"gdn_chunk64_wy_prefill_t{T}_hk{h_k}_hv{h_v}_{state_dtype}_{tag}"
+  kname = kernel_name or (f"gdn_chunk64_wy_prefill_t{T}_hk{h_k}_hv{h_v}_{state_dtype}_{tag}" + ("_nv" if has_n_valid else ""))
+  nv_arg = ",\n    const i32* __restrict__ n_valid_dev" if has_n_valid else ""
+  nv_decl = "const u32 nv = (u32)n_valid_dev[0]; const u32 eff_nchunks = (nv + 63u) >> 6;" if has_n_valid else f"const u32 nv = {T}u; const u32 eff_nchunks = {nchunks}u;" 
 
   ld_st = lambda expr: f"({expr})" if state_dtype == "fp32" else f"gdn_ld_f16(&({expr}))"
   st_st = lambda lhs, rhs: f"{lhs} = ({rhs});" if state_dtype == "fp32" else f"{lhs} = f32_to_f16_clamped({rhs});"
@@ -595,7 +602,7 @@ KERNEL_WPE({kname}, 128, 12, 16)(
     const float* __restrict__ k,
     const float* __restrict__ v,
     const float* __restrict__ gate,
-    const float* __restrict__ beta) {{
+    const float* __restrict__ beta{nv_arg}) {{
   // <= 30,208 B LDS (<= 32 KB -> 2 WGs/WGP, all 96 WGs resident simultaneously across 48 WGPs)
   __attribute__((shared, aligned(16))) union {{
     struct {{
@@ -644,10 +651,11 @@ KERNEL_WPE({kname}, 128, 12, 16)(
     BAR();
   }}
 
+  {nv_decl}
   #pragma nounroll
-  for (u32 ch = 0u; ch < {nchunks}u; ++ch) {{
+  for (u32 ch = 0u; ch < eff_nchunks; ++ch) {{
     const u32 t0 = ch * 64u;
-    const u32 n  = ({T}u - t0) < 64u ? ({T}u - t0) : 64u;
+    const u32 n  = (nv - t0) < 64u ? (nv - t0) : 64u;
     u32 tidx = tid();
     u32 lane = tidx & 31u;
     u32 wave = __builtin_amdgcn_readfirstlane(tidx >> 5);
@@ -657,7 +665,7 @@ KERNEL_WPE({kname}, 128, 12, 16)(
 
     // Wave32 warp prefix sum for gcum + vectorized f32x4 Q load + W16 stage
     if (tidx < 64u) {{
-      const u32 gt = (t0 + tidx < {T}u) ? (t0 + tidx) : ({T - 1}u);
+      const u32 gt = (t0 + tidx < nv) ? (t0 + tidx) : (nv - 1u);
       float g = (tidx < n) ? gate[(u64)gt * {h_v}ull + hh] : 0.0f;
       sm.run.beta_s[tidx] = (tidx < n) ? beta[(u64)gt * {h_v}ull + hh] : 0.0f;
       #pragma unroll
@@ -670,7 +678,7 @@ KERNEL_WPE({kname}, 128, 12, 16)(
     #pragma unroll 4
     for (u32 e4 = tidx; e4 < 64u * 32u; e4 += 128u) {{
       const u32 tr = e4 >> 5;
-      const u32 gt = (t0 + tr < {T}u) ? (t0 + tr) : ({T - 1}u);
+      const u32 gt = (t0 + tr < nv) ? (t0 + tr) : (nv - 1u);
       const f32x4 qv = (tr < n) ? ld_f32x4(q + (u64)gt * {h_k * S}ull + (u64)qh * 128u + (e4 & 31u) * 4u) : (f32x4){{0, 0, 0, 0}};
       ((u32*)sm.run.u.s1.Ks)[e4 * 2u + 0u] = {pack_w}(qv[0], qv[1]);
       ((u32*)sm.run.u.s1.Ks)[e4 * 2u + 1u] = {pack_w}(qv[2], qv[3]);
@@ -718,7 +726,7 @@ KERNEL_WPE({kname}, 128, 12, 16)(
     #pragma unroll 4
     for (u32 e4 = tidx; e4 < 64u * 32u; e4 += 128u) {{
       const u32 tr = e4 >> 5;
-      const u32 gt = (t0 + tr < {T}u) ? (t0 + tr) : ({T - 1}u);
+      const u32 gt = (t0 + tr < nv) ? (t0 + tr) : (nv - 1u);
       const f32x4 kv = (tr < n) ? ld_f32x4(k + (u64)gt * {h_k * S}ull + (u64)qh * 128u + (e4 & 31u) * 4u) : (f32x4){{0, 0, 0, 0}};
       ((u32*)sm.run.u.s1.Ks)[e4 * 2u + 0u] = {pack_w}(kv[0], kv[1]);
       ((u32*)sm.run.u.s1.Ks)[e4 * 2u + 1u] = {pack_w}(kv[2], kv[3]);
@@ -740,7 +748,7 @@ KERNEL_WPE({kname}, 128, 12, 16)(
       #pragma unroll
       for (u32 i = 0u; i < 8u; ++i) {{
         const u32 tr = wave * 16u + 2u * i + half;
-        const u32 gt = (t0 + tr < {T}u) ? (t0 + tr) : ({T - 1}u);
+        const u32 gt = (t0 + tr < nv) ? (t0 + tr) : (nv - 1u);
         const float ect = (tr < n) ? gdn_expf(sm.run.gcum[tr]) : 0.0f;
         const float bt  = (tr < n) ? sm.run.beta_s[tr] : 0.0f;
         const u64 vo = (u64)gt * {h_v * S}ull + (u64)hh * 128u + j0 + l16;
@@ -810,7 +818,7 @@ KERNEL_WPE({kname}, 128, 12, 16)(
     {{
       f32x8 o0 = {{0,0,0,0,0,0,0,0}}, o1 = {{0,0,0,0,0,0,0,0}};
       const u32 tr_q = wave * 16u + l16;
-      const u32 gt_q = (t0 + tr_q < {T}u) ? (t0 + tr_q) : ({T - 1}u);
+      const u32 gt_q = (t0 + tr_q < nv) ? (t0 + tr_q) : (nv - 1u);
       const float* q_row = (tr_q < n) ? (q + (u64)gt_q * {h_k * S}ull + (u64)qh * 128u) : (const float*)0;
 
       #pragma nounroll
@@ -1064,6 +1072,7 @@ def gdn_pre_prefill(
   h_k: int = 8,
   h_v: int = 24,
   eps: float = 1e-6,
+  n_valid_dev: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
   """Parallel chunked prefill GDN pre-step.
 
@@ -1073,8 +1082,9 @@ def gdn_pre_prefill(
   C = (2 * h_k + h_v) * S
   T = int(qkv.shape[0])
   dev, arch = qkv.device, get_device_arch(qkv.device)
-  kname = f"gdn_pre_prefill_t{T}_hk{h_k}_hv{h_v}"
-  src = gdn_pre_prefill_src(T, h_k=h_k, h_v=h_v, S=S, eps=eps, kernel_name=kname)
+  has_nv = n_valid_dev is not None
+  kname = f"gdn_pre_prefill_t{T}_hk{h_k}_hv{h_v}" + ("_nv" if has_nv else "")
+  src = gdn_pre_prefill_src(T, h_k=h_k, h_v=h_v, S=S, eps=eps, kernel_name=kname, has_n_valid=has_nv)
 
   q_out = Tensor.empty(T * h_k * S, dtype=dtypes.float32, device=dev)
   k_out = Tensor.empty(T * h_k * S, dtype=dtypes.float32, device=dev)
@@ -1085,10 +1095,12 @@ def gdn_pre_prefill(
   est = Estimates(ops=T * C * 14, mem=T * C * 20)
   prog = make_program_fxn(kname, src, ((T + 31) // 32) * (2 * h_k + h_v), 128, est, arch=arch)
 
+  extra = (n_valid_dev.reshape(-1),) if has_nv else ()
   outs = q_out.custom_kernel(
     k_out, v_out, gate_out, beta_out, conv_state_out,
     conv_state_in.reshape(-1), qkv.reshape(-1), conv_w.reshape(-1),
     alpha_raw.reshape(-1), beta_raw.reshape(-1), dt_bias.reshape(-1), ssm_a.reshape(-1),
+    *extra,
     fxn=prog,
   )
   return (
@@ -1218,6 +1230,7 @@ def gdn_chunk64_wy_prefill(
   eps: float = 1e-6,
   state_dtype: Literal["fp32", "fp16"] = "fp32",
   use_bf16: bool = False,
+  n_valid_dev: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor]:
   """Register-resident Chunk-64 WY prefill (WMMA f16/bf16) + fused out-norm * sigmoid(z).
 
@@ -1227,14 +1240,17 @@ def gdn_chunk64_wy_prefill(
   T = int(v.shape[0])
   dev, arch = state.device, get_device_arch(state.device)
   tag = "bf16" if use_bf16 else "f16"
-  kname_wy = f"gdn_chunk64_wy_prefill_t{T}_hk{h_k}_hv{h_v}_{state_dtype}_{tag}"
-  src_wy = gdn_chunk64_wy_prefill_src(T, h_k=h_k, h_v=h_v, S=S, state_dtype=state_dtype, use_bf16=use_bf16, kernel_name=kname_wy)
+  has_nv = n_valid_dev is not None
+  kname_wy = f"gdn_chunk64_wy_prefill_t{T}_hk{h_k}_hv{h_v}_{state_dtype}_{tag}" + ("_nv" if has_nv else "")
+  src_wy = gdn_chunk64_wy_prefill_src(T, h_k=h_k, h_v=h_v, S=S, state_dtype=state_dtype, use_bf16=use_bf16, kernel_name=kname_wy, has_n_valid=has_nv)
 
   oc_out = Tensor.empty(T * h_v * S, dtype=dtypes.float32, device=dev)
   eb = 4 if state_dtype == "fp32" else 2
   est_wy = Estimates(ops=T * h_v * S * (6 * S + 128), mem=2 * h_v * S * S * eb + T * (2 * h_k + 2 * h_v) * S * 4)
+  extra = (n_valid_dev.reshape(-1),) if has_nv else ()
   outs_wy = oc_out.custom_kernel(
     state.reshape(-1), q.reshape(-1), k.reshape(-1), v.reshape(-1), gate.reshape(-1), beta.reshape(-1),
+    *extra,
     fxn=make_program_fxn(kname_wy, src_wy, 4 * h_v, 128, est_wy, arch=arch),
   )
   oc_buf = outs_wy[0]

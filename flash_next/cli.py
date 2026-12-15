@@ -462,6 +462,11 @@ def warmup_serve_engine(engine: FlashNextEngine, serving: ServingEngine) -> List
     serving.scheduler.run_until_idle()
     if hasattr(serving.scheduler.radix_cache, "clear"):
         serving.scheduler.radix_cache.clear()
+    # Warm per-slot GPU reset @TinyJit (cnt==2) on all warmed slots so every cold request hits 0.1ms reset!
+    for _sl in list(getattr(engine, "_free_slots", [])):
+        if getattr(_sl, "mode", None) == "gfx1100":
+            for _ in range(2):
+                _sl.reset_for_seq(_sl.seq_id)
     return warmup_plan
 
 
@@ -527,6 +532,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         return 0
 
     engine = _make_engine(args)
+    if engine.mode == "gfx1100" and getattr(engine.cfg.kv, "min_checkpoint_tokens", 0) == 0:
+        engine.cfg.kv.min_checkpoint_tokens = int(os.environ.get("FLASH_NEXT_MIN_CHECKPOINT_TOKENS", "512"))
     serving = engine.create_serving_engine(model_id=args.model_id)
     if engine.mode == "gfx1100" and engine.use_jit and not getattr(args, "no_warmup", False):
         t_w0 = time.perf_counter()

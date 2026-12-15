@@ -114,6 +114,144 @@ class _LayerWeightPack:
     shapes_per_rank: Tuple[Tuple[Tuple[int, ...], ...], ...]
 
 
+# Empirically measured gfx1100 dual-7900XTX prefill bucket latencies (ms) for DP planner.
+_BUCKET_COST_MS: Dict[int, float] = {
+    1: 9.6,
+    8: 20.8,
+    32: 50.0,
+    64: 66.0,
+    128: 88.0,
+    256: 126.0,
+    512: 220.0,
+    1024: 340.0,
+    2048: 615.0,
+}
+
+
+def plan_prefill_buckets(
+    total_tokens: int,
+    canonical_buckets: Sequence[int],
+    *,
+    allow_decode_t8: bool = True,
+    allow_padded_canonical: bool = True,
+    can_pad8_tail: bool = False,
+) -> List[Tuple[int, int]]:
+    """Return optimal [(valid_len, exec_bucket), ...] schedule minimizing total GPU prefill latency."""
+    T = int(total_tokens)
+    if T <= 0:
+        return []
+    cb = tuple(sorted(set(int(b) for b in canonical_buckets), reverse=True))
+    max_b = cb[0] if cb else 2048
+    prefix: List[Tuple[int, int]] = []
+    rem = T
+    while rem > max_b * 2:
+        prefix.append((max_b, max_b))
+        rem -= max_b
+
+    INF = 1e18
+    dp_cost = [INF] * (rem + 1)
+    dp_prev: List[Optional[Tuple[int, int, int]]] = [None] * (rem + 1)
+    dp_cost[0] = 0.0
+
+    exact_actions: List[Tuple[int, int, float]] = [(1, 1, _BUCKET_COST_MS[1])]
+    if allow_decode_t8:
+        exact_actions.append((8, 8, _BUCKET_COST_MS[8]))
+    for b in cb:
+        exact_actions.append((b, b, _BUCKET_COST_MS.get(b, float(b) * 0.35)))
+
+    for n in range(1, rem + 1):
+        best_c = INF
+        best_step: Optional[Tuple[int, int, int]] = None
+        for v, b, c in exact_actions:
+            if v <= n:
+                cand = dp_cost[n - v] + c
+                if cand < best_c:
+                    best_c = cand
+                    best_step = (n - v, v, b)
+        if allow_decode_t8 and can_pad8_tail and n == rem:
+            for v in range(3, min(8, n + 1)):
+                cand = dp_cost[n - v] + _BUCKET_COST_MS[8] + 0.5
+                if cand < best_c:
+                    best_c = cand
+                    best_step = (n - v, v, 8)
+        if allow_padded_canonical:
+            for b in cb:
+                if b < 17:
+                    continue
+                b_cost = _BUCKET_COST_MS.get(b, float(b) * 0.35)
+                if 17 <= n < b:
+                    if b_cost < best_c:
+                        best_c = b_cost
+                        best_step = (0, n, b)
+                elif n >= b and n == rem:
+                    lo_prev = max(0, n - (b - 1))
+                    hi_prev = n - 17
+                    for prev in range(lo_prev, hi_prev + 1):
+                        cand = dp_cost[prev] + b_cost
+                        if cand < best_c:
+                            best_c = cand
+                            best_step = (prev, n - prev, b)
+        dp_cost[n] = best_c
+        dp_prev[n] = best_step
+
+    tail_plan: List[Tuple[int, int]] = []
+    cur = rem
+    while cur > 0:
+        step = dp_prev[cur]
+        assert step is not None
+        prev, v, b = step
+        tail_plan.append((v, b))
+        cur = prev
+    tail_plan.sort(key=lambda x: (0 if x[0] == x[1] else 1, -x[0]))
+    return prefix + tail_plan
+
+
+def _gather_hc_row(r_work: Tensor, n_valid_dev: Tensor, T: int, hc: int, n_embd: int, r_bf16: bool) -> Tensor:
+    """Extract single row `r_work[n_valid - 1]` as contiguous (1, hc, n_embd) on GPU (0 host sync)."""
+    row_elems = hc * n_embd
+    dev = r_work.device
+    arch = get_device_arch(dev)
+    if r_bf16:
+        assert row_elems % 2 == 0
+        n_u32 = row_elems // 2
+        kname = f"gather_hc_row_bf16_t{T}_e{row_elems}"
+        out = Tensor.empty(row_elems, dtype=dtypes.uint16, device=dev)
+        ksrc = f"""typedef unsigned int u32;
+typedef int i32;
+typedef unsigned long long u64;
+extern "C" __attribute__((global)) __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void {kname}(u32* __restrict__ dst, const u32* __restrict__ src, const i32* __restrict__ n_valid_dev) {{
+  const u32 i = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
+  if (i >= {n_u32}u) return;
+  i32 nv = n_valid_dev[0];
+  if (nv < 1) nv = 1;
+  if (nv > {T}) nv = {T};
+  dst[i] = src[(u64)(nv - 1) * {n_u32}ull + (u64)i];
+}}
+"""
+        prog = make_program_fxn(kname, ksrc, (n_u32 + 255) // 256, 256, Estimates(ops=n_u32, mem=row_elems * 4), arch=arch)
+        return out.custom_kernel(r_work.reshape(-1), n_valid_dev.reshape(-1), fxn=prog)[0].reshape(1, hc, n_embd)
+    else:
+        n_u32 = row_elems
+        kname = f"gather_hc_row_f32_t{T}_e{row_elems}"
+        out = Tensor.empty(row_elems, dtype=dtypes.float32, device=dev)
+        ksrc = f"""typedef unsigned int u32;
+typedef int i32;
+typedef unsigned long long u64;
+extern "C" __attribute__((global)) __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void {kname}(u32* __restrict__ dst, const u32* __restrict__ src, const i32* __restrict__ n_valid_dev) {{
+  const u32 i = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
+  if (i >= {n_u32}u) return;
+  i32 nv = n_valid_dev[0];
+  if (nv < 1) nv = 1;
+  if (nv > {T}) nv = {T};
+  dst[i] = src[(u64)(nv - 1) * {n_u32}ull + (u64)i];
+}}
+"""
+        prog = make_program_fxn(kname, ksrc, (n_u32 + 255) // 256, 256, Estimates(ops=n_u32, mem=row_elems * 8), arch=arch)
+        return out.custom_kernel(r_work.reshape(-1), n_valid_dev.reshape(-1), fxn=prog)[0].reshape(1, hc, n_embd)
+
+
 class _PinOrDeviceBuffer:
     """Host-pinned buffer on AMD (zero-copy CPU<->GPU), plain device Tensor fallback on CPU."""
 
@@ -346,6 +484,7 @@ class PrefillJitExecutor:
                 s.write(np.zeros((T,), dtype=np.int32))
             ple = [_PinOrDeviceBuffer(devs[r], (T, c.ple_n_heads, c.ple_row_bytes_iq4nl), dtypes.uint8, np.uint8, pin) for r in range(tp)]
             total_blks = [_PinOrDeviceBuffer(devs[r], (1,), dtypes.int32, np.int32, pin) for r in range(tp)]
+            n_valid_b = [_PinOrDeviceBuffer(devs[r], (1,), dtypes.int32, np.int32, pin) for r in range(tp)]
             lm_v = [_PinOrDeviceBuffer(devs[r], (1 if T > 1 else T, k_lm), dtypes.float32, np.float32, pin) for r in range(tp)]
             lm_i = [_PinOrDeviceBuffer(devs[r], (1 if T > 1 else T, k_lm), dtypes.int32, np.int32, pin) for r in range(tp)]
             lh = _PinOrDeviceBuffer(devs[0], (lh_rows, c.n_embd), dtypes.float32, np.float32, pin)
@@ -353,7 +492,7 @@ class PrefillJitExecutor:
             r_tg_dt = dtypes.uint16 if r_bf16 else dtypes.float32
             rfin = _PinOrDeviceBuffer(devs[0], (T, c.hc, c.n_embd), r_tg_dt, r_np_dt, pin) if cap_r_fin else None
             self._io_cache[key] = {
-                "toks": toks, "pos": pos, "seq": seq, "ple": ple, "total_blks": total_blks,
+                "toks": toks, "pos": pos, "seq": seq, "ple": ple, "total_blks": total_blks, "n_valid": n_valid_b,
                 "lm_v": lm_v, "lm_i": lm_i, "lh": lh, "rfin": rfin,
             }
         return self._io_cache[key]
@@ -460,11 +599,11 @@ class PrefillJitExecutor:
         s_nc = self._ple_weights[0]["ple_norm_conv"][1]
 
         def _body(*args: Tensor) -> None:
-            # args: per rank (r_work, ple_raw, ple_hist, w_pk, w_pv, w_nk, w_nq, w_nc)
+            # args: per rank (r_work, ple_raw, ple_hist, n_valid_d, w_pk, w_pv, w_nk, w_nq, w_nc)
             outs: List[Tensor] = []
             for r in range(tp):
-                off = r * 8
-                r_work, ple_raw, ple_hist, w_pk, w_pv, w_nk, w_nq, w_nc = args[off : off + 8]
+                off = r * 9
+                r_work, ple_raw, ple_hist, n_valid_d, w_pk, w_pv, w_nk, w_nq, w_nc = args[off : off + 9]
                 r_mat = r_work.reshape(T, c.hc, c.n_embd)
                 r_f32 = r_mat.bitcast(dtypes.bfloat16).cast(dtypes.float32).contiguous() if r_bf16 else r_mat
                 ple_emb_f32 = ple_iq4nl_dequant(ple_raw.reshape(T, c.ple_n_heads, c.ple_row_bytes_iq4nl))
@@ -484,6 +623,7 @@ class PrefillJitExecutor:
                     eps=c.rms_eps,
                     is_prefill=True,
                     emit_snap=False,
+                    n_valid_dev=n_valid_d,
                 )
                 hist_upd = ple_hist.assign(hist_new.reshape(-1))
                 r_src = (
@@ -619,8 +759,8 @@ class PrefillJitExecutor:
         shapes_r = sample_pack.shapes_per_rank
 
         def _body(*args: Tensor) -> None:
-            # Per rank: 6 (if tp==2) or 4 (if tp==1) dynamic (r_in, r_out, ...) + 23 weights
-            dyn_n = 6 if use_ar else 4
+            # Per rank: 7 (if tp==2) or 5 (if tp==1) dynamic (r_in, r_out, ..., n_valid_d) + 23 weights
+            dyn_n = 7 if use_ar else 5
             stride = dyn_n + 23
             per_rank_outs: List[List[Tensor]] = []
             for r in range(tp):
@@ -632,10 +772,10 @@ class PrefillJitExecutor:
 
                 off = r * stride
                 if use_ar:
-                    r_in, r_out, mbox_pf, tag_b, gdn_st, gdn_cv = args[off : off + 6]
+                    r_in, r_out, mbox_pf, tag_b, gdn_st, gdn_cv, n_valid_d = args[off : off + 7]
                     tb = _bump_tag_inplace(tag_b)
                 else:
-                    r_in, r_out, gdn_st, gdn_cv = args[off : off + 4]
+                    r_in, r_out, gdn_st, gdn_cv, n_valid_d = args[off : off + 5]
                     mbox_pf, tb = None, None
                 ws = args[off + dyn_n : off + stride]
                 sh = shapes_r[r]
@@ -653,7 +793,7 @@ class PrefillJitExecutor:
                 q_g, k_g, v_g, gate_g, beta_g, conv_tmp = gdn_pre_prefill(
                     qkv, gdn_cv.reshape(c_local, c.ssm_d_conv - 1), ws[8].reshape(sh[8]),
                     alpha_raw, beta_raw, ws[9].reshape(sh[9]), ws[10].reshape(sh[10]),
-                    h_k=h_k_l, h_v=h_v_l, eps=c.rms_eps,
+                    h_k=h_k_l, h_v=h_v_l, eps=c.rms_eps, n_valid_dev=n_valid_d,
                 )
                 y_gdn, st_new = gdn_chunk64_wy_prefill(
                     gdn_st.reshape(h_v_l, c.ssm_state_size, c.ssm_state_size),
@@ -661,6 +801,7 @@ class PrefillJitExecutor:
                     z_raw.reshape(T, h_v_l, c.ssm_state_size),
                     ws[11].reshape(sh[11]),
                     h_k=h_k_l, h_v=h_v_l, eps=c.rms_eps, state_dtype=eng.cfg.kv.gdn_state_dtype,
+                    n_valid_dev=n_valid_d,
                 )
                 conv_upd = gdn_cv.assign(conv_tmp.reshape(-1))
                 y_q8 = quantize_f32_to_q8_1(y_gdn.reshape(T, v_local_dim), T, v_local_dim)
@@ -737,8 +878,8 @@ class PrefillJitExecutor:
         shapes_r = sample_pack.shapes_per_rank
 
         def _body(*args: Tensor) -> None:
-            # Per rank: 12 (if tp==2) or 10 (if tp==1) dynamic (r_in, r_out, ...) + 24 weights
-            dyn_n = 12 if use_ar else 10
+            # Per rank: 13 (if tp==2) or 11 (if tp==1) dynamic (r_in, r_out, ..., n_valid_d) + 24 weights
+            dyn_n = 13 if use_ar else 11
             stride = dyn_n + 24
             per_rank_outs: List[List[Tensor]] = []
             for r in range(tp):
@@ -750,14 +891,14 @@ class PrefillJitExecutor:
                 if use_ar:
                     (
                         r_in, r_out, mbox_pf, tag_b, pos_d, seq_d, tb_d, pt_d,
-                        kv_l, idx_p, idx_t, idx_d,
-                    ) = args[off : off + 12]
+                        kv_l, idx_p, idx_t, idx_d, n_valid_d,
+                    ) = args[off : off + 13]
                     tb = _bump_tag_inplace(tag_b)
                 else:
                     (
                         r_in, r_out, pos_d, seq_d, tb_d, pt_d,
-                        kv_l, idx_p, idx_t, idx_d,
-                    ) = args[off : off + 10]
+                        kv_l, idx_p, idx_t, idx_d, n_valid_d,
+                    ) = args[off : off + 11]
                     mbox_pf, tb = None, None
                 ws = args[off + dyn_n : off + stride]
                 sh = shapes_r[r]
@@ -800,7 +941,7 @@ class PrefillJitExecutor:
                     idx_raw,
                     ws[12].reshape(sh[12]),
                     eng._cos_tab_dev[r], eng._sin_tab_dev[r], pos_d,
-                    eps=c.rms_eps, emit_snap=False,
+                    eps=c.rms_eps, emit_snap=False, n_valid_dev=n_valid_d,
                 )
                 q_idx_bf16 = qsa_indexer_q_prep_bf16(
                     q_idx_in, ws[13].reshape(sh[13]),
@@ -887,14 +1028,14 @@ class PrefillJitExecutor:
         T_lm = 1 if T > 1 else T
 
         def _body(*args: Tensor) -> None:
-            # args: per rank (r_work[, mbox_lm, tag_b], hc_norm, hc_down, hc_up, out_w, lm_v_out, lm_i_out)
+            # args: per rank (r_work, n_valid_d[, mbox_lm, tag_b], hc_norm, hc_down, hc_up, out_w, lm_v_out, lm_i_out)
             # plus lh_out (and rfin_out if cap_r_fin) at tail
-            stride = 9 if use_ar else 7
+            stride = 10 if use_ar else 8
             outs: List[Tensor] = []
             for r in range(tp):
                 off = r * stride
-                r_work = args[off]
-                idx = off + 1
+                r_work, n_valid_d = args[off], args[off + 1]
+                idx = off + 2
                 if use_ar:
                     mbox_lm, tag_b = args[idx], args[idx + 1]
                     tb = _bump_tag_inplace(tag_b)
@@ -907,7 +1048,7 @@ class PrefillJitExecutor:
                 v0 = eng.specs[r].vocab_lo
 
                 if use_1tok:
-                    r_last = r_work.reshape(T, c.hc, c.n_embd)[T - 1 : T].contiguous()
+                    r_last = _gather_hc_row(r_work, n_valid_d, T, c.hc, c.n_embd, r_bf16)
                     r_fin, final_mixed, lm_q8 = output_hc_collapse(
                         r_last,
                         w_hn.reshape(sh_hn), w_hd, w_hu, 1,
@@ -972,11 +1113,12 @@ class PrefillJitExecutor:
         want_taps: bool = True,
         want_logits: bool = True,
         last_hidden_only: bool = False,
+        _exec_bucket_t: Optional[int] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
         """Execute full 48-layer prefill chunk using cached layer-reusable @TinyJit graphs."""
         eng = self.engine
         c = eng.model_cfg
-        T = len(tokens)
+        n_valid = len(tokens)
         if not self._gfx1100_ready:
             return eng._run_gfx1100_forward(
                 slot, list(tokens), start_pos, is_prefill=True, emit_snap=False,
@@ -988,43 +1130,46 @@ class PrefillJitExecutor:
             if self.max_chunk_t <= 1024
             else (2048, 256, 128, 64, 32)
         )
+        T = int(_exec_bucket_t) if _exec_bucket_t is not None else n_valid
         if T not in canonical_prefill_buckets:
-            # For multimodal tails <32, fall back directly to eager is_prefill=True.
-            if T < canonical_prefill_buckets[-1] and multimodal_embeds is not None:
+            if n_valid < canonical_prefill_buckets[-1] and multimodal_embeds is not None:
                 return eng._run_gfx1100_forward(
                     slot, list(tokens), start_pos, is_prefill=True, emit_snap=False,
                     greedy_lm=greedy_lm, microbatch_idx=microbatch_idx, multimodal_embeds=multimodal_embeds,
                 )
 
-            # Decompose any arbitrary length into canonical prefill JIT buckets (2048..32)
-            # plus cached decode @TinyJit T=8 (with instant GPU rollback for 3..7 tails!) and T=1 (1..2).
-            all_buckets = (canonical_prefill_buckets + (8,)) if multimodal_embeds is None else canonical_prefill_buckets
-            sub_sizes: List[int] = []
-            rem = T
-            for b in all_buckets:
-                while rem >= b:
-                    sub_sizes.append(b)
-                    rem -= b
-            if rem > 0:
-                if multimodal_embeds is None and 3 <= rem <= 7:
-                    # Only pad to T=8 if the padded slot (pos + 7) already has a valid KV page in page_table
-                    tail_pos = start_pos + (T - rem)
-                    pt_np = getattr(slot, "_last_pt_np", None)
-                    pg_toks = eng.cfg.kv.page_tokens
-                    pad_pg = (tail_pos + 7) // pg_toks
-                    can_pad8 = (
-                        pt_np is not None
-                        and pad_pg < len(pt_np)
-                        and int(pt_np[pad_pg]) >= 0
-                    )
-                    if can_pad8:
-                        sub_sizes.append(rem)
-                    else:
-                        sub_sizes.extend([1] * rem)
-                elif multimodal_embeds is None and rem <= 2:
-                    sub_sizes.extend([1] * rem)
-                else:
-                    sub_sizes.append(rem)
+            cap_r_fin_now = bool(getattr(eng, "_capture_R_final", False))
+            pt_np = getattr(slot, "_last_pt_np", None)
+            pg_toks = eng.cfg.kv.page_tokens
+            end_pg = (start_pos + n_valid + 6) // pg_toks
+            can_pad8 = (
+                multimodal_embeds is None
+                and pt_np is not None
+                and end_pg < len(pt_np)
+                and int(pt_np[end_pg]) >= 0
+            )
+            allow_pad_canon = (
+                multimodal_embeds is None
+                and not cap_r_fin_now
+                and last_hidden_only
+            )
+            if multimodal_embeds is not None:
+                plan: List[Tuple[int, int]] = []
+                rem = n_valid
+                for b in canonical_prefill_buckets:
+                    while rem >= b:
+                        plan.append((b, b))
+                        rem -= b
+                if rem > 0:
+                    plan.append((rem, rem))
+            else:
+                plan = plan_prefill_buckets(
+                    n_valid,
+                    canonical_prefill_buckets,
+                    allow_decode_t8=True,
+                    allow_padded_canonical=allow_pad_canon,
+                    can_pad8_tail=can_pad8,
+                )
 
             use_spec_snap = bool(
                 eng.drafter is not None and getattr(eng.drafter, "name", "") not in ("none", "suffix")
@@ -1036,14 +1181,13 @@ class PrefillJitExecutor:
             rfin_parts: List[np.ndarray] = []
             last_v: Optional[np.ndarray] = None
             last_i: Optional[np.ndarray] = None
-            n_subs = len(sub_sizes)
-            for mb_idx, sub_t in enumerate(sub_sizes):
+            n_subs = len(plan)
+            for mb_idx, (sub_t, exec_b) in enumerate(plan):
                 is_last_sub = (mb_idx == n_subs - 1)
                 sub_toks = tokens[off : off + sub_t]
                 sub_mm = multimodal_embeds[off : off + sub_t] if multimodal_embeds is not None else None
-                # DFlash2 ring buffer holds only the last 512 tokens; skip tap D2H copies on earlier sub-chunks!
-                sub_want_taps = bool(want_taps) and ((T - off) <= 1024 or is_last_sub)
-                if sub_t in canonical_prefill_buckets:
+                sub_want_taps = bool(want_taps) and ((n_valid - off) <= 1024 or is_last_sub)
+                if exec_b in canonical_prefill_buckets:
                     sv, si, slh, staps = self.run_prefill_forward(
                         slot,
                         sub_toks,
@@ -1054,6 +1198,7 @@ class PrefillJitExecutor:
                         want_taps=sub_want_taps,
                         want_logits=(bool(want_logits) and is_last_sub),
                         last_hidden_only=last_hidden_only,
+                        _exec_bucket_t=exec_b,
                     )
                 elif sub_t in (8, 1) and sub_mm is None:
                     # Reuse the exact cached T=8 / T=1 decode @TinyJit graphs (~20.8ms / ~9.6ms)!
@@ -1105,7 +1250,7 @@ class PrefillJitExecutor:
 
             lh_cat = np.concatenate(lh_parts, axis=0) if lh_parts else np.zeros((0, c.n_embd), dtype=np.float32)
             taps_cat = np.concatenate(tap_parts, axis=0)[-512:] if tap_parts else None
-            if len(rfin_parts) == len(sub_sizes):
+            if len(rfin_parts) == len(plan):
                 eng._last_R_final_bf16 = np.concatenate(rfin_parts, axis=0)
             elif rfin_parts:
                 eng._last_R_final_bf16 = rfin_parts[-1]
@@ -1120,17 +1265,30 @@ class PrefillJitExecutor:
         ple_prev_before = list(slot.ple_prev_tokens)
         n_prev = c.ple_ngram_size - 1
 
-        toks_np = np.asarray(tokens, dtype=np.int32)
-        pos_np = np.arange(start_pos, start_pos + T, dtype=np.int32)
-        cur_blocks = (start_pos + T + IDX_BLOCK - 1) // IDX_BLOCK
+        if n_valid < T:
+            pad_tok = int(tokens[-1]) if n_valid > 0 else 0
+            toks_np = np.full((T,), pad_tok, dtype=np.int32)
+            toks_np[:n_valid] = np.asarray(tokens, dtype=np.int32)
+            pos_np = np.full((T,), -1, dtype=np.int32)
+            pos_np[:n_valid] = np.arange(start_pos, start_pos + n_valid, dtype=np.int32)
+        else:
+            toks_np = np.asarray(tokens, dtype=np.int32)
+            pos_np = np.arange(start_pos, start_pos + T, dtype=np.int32)
+        cur_blocks = (start_pos + n_valid + IDX_BLOCK - 1) // IDX_BLOCK
         eff_max_blocks = slot.max_idx_blocks
         total_blks_np = np.asarray([cur_blocks], dtype=np.int32)
+        n_valid_np = np.asarray([n_valid], dtype=np.int32)
 
         if eng.ple_prefetcher is not None:
             ple_fut = eng.ple_prefetcher.submit_tokens(
                 list(tokens), prev_tokens=ple_prev_before, dequant=False, prefetch_madv=True,
             )
-            ple_raw_np = np.asarray(ple_fut.result(), dtype=np.uint8)
+            ple_valid_np = np.asarray(ple_fut.result(), dtype=np.uint8)
+            if n_valid < T:
+                ple_raw_np = np.zeros((T, c.ple_n_heads, c.ple_row_bytes_iq4nl), dtype=np.uint8)
+                ple_raw_np[:n_valid] = ple_valid_np
+            else:
+                ple_raw_np = ple_valid_np
         else:
             ple_raw_np = np.zeros((T, c.ple_n_heads, c.ple_row_bytes_iq4nl), dtype=np.uint8)
 
@@ -1149,6 +1307,7 @@ class PrefillJitExecutor:
             io["pos"][r].write(pos_np)
             io["ple"][r].write(ple_raw_np)
             io["total_blks"][r].write(total_blks_np)
+            io["n_valid"][r].write(n_valid_np)
 
         mm_flats: Optional[List[Tensor]] = None
         if multimodal_embeds is not None:
@@ -1203,7 +1362,7 @@ class PrefillJitExecutor:
                     for r in range(tp):
                         pw = self._ple_weights[r]
                         ple_args.extend([
-                            r_in[r], io["ple"][r].flat, _as_flat_realized(slot.ple_hist[r])[0],
+                            r_in[r], io["ple"][r].flat, _as_flat_realized(slot.ple_hist[r])[0], io["n_valid"][r].flat,
                             pw["ple_key"][0], pw["ple_value"][0],
                             pw["ple_norm_key"][0], pw["ple_norm_query"][0], pw["ple_norm_conv"][0],
                         ])
@@ -1241,6 +1400,7 @@ class PrefillJitExecutor:
                             _as_flat_realized(slot.idx_pooled_bf16[r][qo])[0],
                             _as_flat_realized(slot.idx_tail[r][qo])[0],
                             _as_flat_realized(slot.idx_dead[r][qo])[0],
+                            io["n_valid"][r].flat,
                         ])
                         q_args.extend(pack.flat_weights_per_rank[r])
                     qsa_jit(*q_args)
@@ -1256,7 +1416,7 @@ class PrefillJitExecutor:
                         g_args.extend([r_in[r], r_out[r]])
                         if use_ar:
                             g_args.extend([mbox_pfs[r], tag_bs[r]])
-                        g_args.extend([gdn_st_flat, gdn_cv_flat])
+                        g_args.extend([gdn_st_flat, gdn_cv_flat, io["n_valid"][r].flat])
                         g_args.extend(pack.flat_weights_per_rank[r])
                     gdn_jit(*g_args)
 
@@ -1280,7 +1440,7 @@ class PrefillJitExecutor:
                 epi_args: List[Tensor] = []
                 for r in range(tp):
                     ow = self._out_weights[r]
-                    epi_args.append(r_final[r])
+                    epi_args.extend([r_final[r], io["n_valid"][r].flat])
                     if use_ar:
                         epi_args.extend([mbox_lms[r], tag_bs[r]])
                     epi_args.extend([
@@ -1340,7 +1500,18 @@ class PrefillJitExecutor:
             last_hidden = np.empty((0, c.n_embd), dtype=np.float32)
         taps: Optional[np.ndarray] = None
         if need_taps and taps_captured_slots:
-            t_list = [taps_captured_slots[i].numpy().reshape(T, c.n_embd) for i in range(len(eng._effective_tap_layers)) if i in taps_captured_slots]
+            from flash_next.engine import _tg_buf_copyout
+            tap_win = int(getattr(getattr(eng.drafter, "df_cfg", None), "window", 512) or 512)
+            tap_off = max(0, n_valid - tap_win) if n_valid > tap_win else 0
+            tap_rows = n_valid - tap_off
+            t_list = [
+                (
+                    _tg_buf_copyout(taps_captured_slots[i], (tap_rows, c.n_embd), offset_elems=tap_off * c.n_embd)
+                    if taps_captured_slots[i].uop.buffer.is_allocated()
+                    else taps_captured_slots[i].numpy().reshape(T, c.n_embd)[tap_off : n_valid]
+                )
+                for i in range(len(eng._effective_tap_layers)) if i in taps_captured_slots
+            ]
             if t_list:
                 taps = np.stack(t_list, axis=1)
 
@@ -1438,8 +1609,13 @@ class PrefillJitExecutor:
         }
 
     def close(self) -> None:
+        for d in self.engine.devices:
+            try:
+                Device[d].synchronize()
+            except Exception:
+                pass
         for io in self._io_cache.values():
-            for key in ("toks", "pos", "seq", "ple", "total_blks", "lm_v", "lm_i"):
+            for key in ("toks", "pos", "seq", "ple", "total_blks", "n_valid", "lm_v", "lm_i"):
                 for item in io[key]:
                     item.deallocate()
             io["lh"].deallocate()

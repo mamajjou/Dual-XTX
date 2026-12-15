@@ -660,9 +660,6 @@ class ContinuousBatchScheduler:
         if res.selected_cells is not None and len(res.selected_cells) > 0:
             self.kv_pool.promote_sparse_cells(state.seq_id, res.selected_cells, pin=False)
 
-        if self.drafter is not None:
-            tap_start = (end_pos - len(res.tap_hiddens)) if (res.tap_hiddens is not None and len(res.tap_hiddens) > 0) else start_pos
-            self.drafter.on_prefill_taps(state.seq_id, token_chunk, res.tap_hiddens, tap_start)
         if res.last_hidden is not None:
             state.last_hidden = res.last_hidden
         if res.tap_hiddens is not None and len(res.tap_hiddens) > 0:
@@ -673,7 +670,7 @@ class ContinuousBatchScheduler:
         report.prefill_tokens = chunk_len
         report.prefill_bucket = bucket_tokens
 
-        # On final chunk, emit first_token BEFORE taking the checkpoint snapshot so TTFT is not delayed!
+        # On final chunk, emit first_token BEFORE drafter tap ingestion & checkpoint snapshot so TTFT is minimal!
         first_tok_done = False
         if is_final:
             state.prefill_done_at = time.perf_counter()
@@ -683,6 +680,10 @@ class ContinuousBatchScheduler:
                 report.decode_tokens_emitted += 1
                 if not first_tok_done:
                     state.pending_anchor_token = res.first_token
+
+        if self.drafter is not None and not first_tok_done:
+            tap_start = (end_pos - len(res.tap_hiddens)) if (res.tap_hiddens is not None and len(res.tap_hiddens) > 0) else start_pos
+            self.drafter.on_prefill_taps(state.seq_id, token_chunk, res.tap_hiddens, tap_start)
 
         # Snapshot GDN+PLE recurrent checkpoint at periodic strides OR end of prompt (turn boundary)
         boundary = self.radix_cache.should_checkpoint(
@@ -909,7 +910,8 @@ class ContinuousBatchScheduler:
 
         # Save final turn-boundary GDN+PLE checkpoint into RadixPrefixCache for multi-turn reuse
         full_tokens = state.context_tokens
-        if len(full_tokens) > state.last_checkpoint_pos:
+        min_ckpt = int(getattr(self.cfg.kv, "min_checkpoint_tokens", 0) or 0)
+        if len(full_tokens) > state.last_checkpoint_pos and (min_ckpt <= 0 or len(full_tokens) >= min_ckpt):
             seq_pages = self.kv_pool.ensure_capacity_for_tokens(state.seq_id, len(full_tokens))
             ckpt = self.runner.snapshot_recurrent(state.seq_id, len(full_tokens), "turn")
             self.radix_cache.insert_prefix(full_tokens, seq_pages, checkpoint=ckpt)

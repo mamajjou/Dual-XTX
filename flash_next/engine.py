@@ -1134,6 +1134,11 @@ class AMDTwoTierKVBacking(TierBacking):
         self.ram_to_ram_copies += 1
 
     def copy_idx_vram_to_ram(self, vram_slot: int, ram_slot: int) -> None:
+        if self.is_amd and not self._vram_idx_bufs:
+            # gfx1100 stores per-sequence BF16 pooled indexer keys in SequenceSlotState.idx_pooled_bf16;
+            # never trigger an unbudgeted 768 MiB/card dead _vram_idx_bufs allocation on CoW/demotion!
+            self.idx_vram_to_ram_copies += 1
+            return
         cid, loc = self._ram_loc(ram_slot)
         chunk = self._ensure_ram_idx_chunk(cid)
         for r in range(self.tp_size):
@@ -1141,6 +1146,9 @@ class AMDTwoTierKVBacking(TierBacking):
         self.idx_vram_to_ram_copies += 1
 
     def copy_idx_ram_to_vram(self, ram_slot: int, vram_slot: int) -> None:
+        if self.is_amd and not self._vram_idx_bufs:
+            self.idx_ram_to_vram_copies += 1
+            return
         cid, loc = self._ram_loc(ram_slot)
         chunk = self._ensure_ram_idx_chunk(cid)
         for r in range(self.tp_size):
@@ -1148,6 +1156,9 @@ class AMDTwoTierKVBacking(TierBacking):
         self.idx_ram_to_vram_copies += 1
 
     def copy_idx_vram_to_vram(self, src_slot: int, dst_slot: int) -> None:
+        if self.is_amd and not self._vram_idx_bufs:
+            self.idx_cow_copies += 1
+            return
         for r in range(self.tp_size):
             if not self.is_amd:
                 self._vram_idx_bufs[r][:, dst_slot, :] = self._vram_idx_bufs[r][:, src_slot, :]
@@ -1429,6 +1440,58 @@ def _tg_buf_copyout(tensor: Any, shape: Tuple[int, ...], *, offset_elems: int = 
     return v.numpy().reshape(shape).copy()
 
 
+_KFD_ACQUIRE_VM_GUARD_INSTALLED = False
+
+
+def install_amd_kfd_acquire_vm_guard(delay_s: float = 0.15) -> None:
+    """Guard against upstream Linux amdgpu_vm_make_compute() race on KFD init.
+
+    Opening /dev/dri/renderD* queues an async SDMA root page-directory clear; calling
+    AMDKFD_IOC_ACQUIRE_VM immediately can race so the SDMA clear wipes the KFD CWSR trap
+    handler PTE at AMDGPU_VA_RESERVED_TRAP_START (0x0000ffffffbf0000), later causing
+    SQC (inst) 0x008012B1 page faults and MODE1 GPU resets on first wave preemption.
+    """
+    global _KFD_ACQUIRE_VM_GUARD_INSTALLED
+    if _KFD_ACQUIRE_VM_GUARD_INSTALLED:
+        return
+    try:
+        from tinygrad.runtime import ops_amd as _ops_amd
+        _kfd_mod = getattr(_ops_amd, "kfd", None)
+        if _kfd_mod is not None and not getattr(_kfd_mod, "_fn_acquire_vm_guarded", False):
+            _orig_acq = _kfd_mod.AMDKFD_IOC_ACQUIRE_VM
+            def _guarded_acquire_vm(*a, **kw):
+                time.sleep(delay_s)
+                return _orig_acq(*a, **kw)
+            _kfd_mod.AMDKFD_IOC_ACQUIRE_VM = _guarded_acquire_vm
+            _kfd_mod._fn_acquire_vm_guarded = True
+    except Exception:
+        pass
+    _KFD_ACQUIRE_VM_GUARD_INSTALLED = True
+
+
+def _gfx_fill_u32_inplace(tensor: Any, val_u32: int = 0) -> Any:
+    """Fill a realized TinyGrad Tensor buffer in-place on GPU at HBM bandwidth (0 PCIe DMA)."""
+    from flash_next.kernels.compiler import get_device_arch, make_program_fxn
+    from tinygrad.renderer import Estimates
+    flat = tensor.reshape(-1)
+    nbytes = int(flat.numel()) * int(flat.dtype.itemsize)
+    assert nbytes % 4 == 0, f"buffer nbytes {nbytes} not 4-byte aligned"
+    n_u32 = nbytes // 4
+    dev = flat.device
+    arch = get_device_arch(dev)
+    kname = f"gfx_fill_u32_n{n_u32}_v{val_u32 & 0xffffffff:x}"
+    ksrc = f"""typedef unsigned int u32;
+extern "C" __attribute__((global)) __attribute__((amdgpu_flat_work_group_size(256, 256)))
+void {kname}(u32* __restrict__ dst) {{
+  const u32 i = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
+  if (i < {n_u32}u) dst[i] = {val_u32 & 0xffffffff}u;
+}}
+"""
+    n_wg = (n_u32 + 255) // 256
+    prog = make_program_fxn(kname, ksrc, n_wg, 256, Estimates(ops=n_u32, mem=nbytes), arch=arch)
+    return flat.custom_kernel(fxn=prog)[0]
+
+
 class SequenceSlotState:
     """All per-sequence recurrent, paged-attention, and speculative-snapshot buffers.
 
@@ -1684,29 +1747,31 @@ class SequenceSlotState:
         self._snap_gfx_ple_prev = []
         self._last_snap_jit_key = None
         if self.mode == "gfx1100":
-            np_s_dt = np.float32 if self.gdn_dtype == "fp32" else np.float16
-            z_gdn = np.zeros((self.h_v_local, self.S, self.S), dtype=np_s_dt)
-            z_conv = np.zeros((self.c_local, self.cfg.ssm_d_conv - 1), dtype=np.float32)
-            z_ple = np.zeros((self.cfg.hc_dim, self.cfg.ple_hist_rows), dtype=np.float32)
-            z_tail = np.zeros((3, self.cfg.idx_key_dim), dtype=np.float32)
-            z_dead = np.zeros((self.cfg.idx_key_dim,), dtype=np.float32)
-            m1_pt = np.full((self.max_pages,), -1, dtype=np.int32)
-            for r, dev in enumerate(self.devices):
+            for r in range(len(self.devices)):
                 for g in range(self.n_gdn):
-                    _tg_buf_copyin(self.gdn_states[r][g], z_gdn)
-                    _tg_buf_copyin(self.gdn_conv_states[r][g], z_conv)
                     self.gdn_snap_states[r][g] = None
                     self.gdn_snap_convs[r][g] = None
-                _tg_buf_copyin(self.ple_hist[r], z_ple)
                 self.ple_snap_hist[r] = None
                 for q in range(self.n_qsa):
-                    _tg_buf_copyin(self.idx_tail[r][q], z_tail)
-                    _tg_buf_copyin(self.idx_dead[r][q], z_dead)
                     self.idx_snap_tail[r][q] = None
                     self.idx_snap_dead[r][q] = None
-                _tg_buf_copyin(self.page_table_dev[r], m1_pt)
-            for dev in self.devices:
-                Device[dev].synchronize()
+            rj = getattr(self, "_reset_jit", None)
+            if rj is None:
+                def _gpu_reset_body() -> None:
+                    ops: List[Tensor] = []
+                    for r in range(len(self.devices)):
+                        for g in range(self.n_gdn):
+                            ops.append(_gfx_fill_u32_inplace(self.gdn_states[r][g], 0))
+                            ops.append(_gfx_fill_u32_inplace(self.gdn_conv_states[r][g], 0))
+                        ops.append(_gfx_fill_u32_inplace(self.ple_hist[r], 0))
+                        for q in range(self.n_qsa):
+                            ops.append(_gfx_fill_u32_inplace(self.idx_tail[r][q], 0))
+                            ops.append(_gfx_fill_u32_inplace(self.idx_dead[r][q], 0))
+                        ops.append(_gfx_fill_u32_inplace(self.page_table_dev[r], 0xFFFFFFFF))
+                    Tensor.realize(*ops)
+                rj = TinyJit(_gpu_reset_body)
+                self._reset_jit = rj
+            rj()
         else:
             for r in range(self.tp_size):
                 for g in range(self.n_gdn):
@@ -1732,8 +1797,8 @@ class SequenceSlotState:
             vh_idx = np.asarray(spec.gdn_v_heads, dtype=np.intp)
             kh_idx = np.asarray(spec.gdn_k_heads, dtype=np.intp)
             for g in range(self.n_gdn):
-                sr = self.gdn_states[r][g].numpy() if self.mode == "gfx1100" else self.gdn_states[r][g]
-                cr = self.gdn_conv_states[r][g].numpy() if self.mode == "gfx1100" else self.gdn_conv_states[r][g]
+                sr = _tg_buf_copyout(self.gdn_states[r][g], (hv_l, self.S, self.S)) if self.mode == "gfx1100" else self.gdn_states[r][g]
+                cr = _tg_buf_copyout(self.gdn_conv_states[r][g], (self.c_local, d_conv_m1)) if self.mode == "gfx1100" else self.gdn_conv_states[r][g]
                 full_s[g, vh_idx] = sr
                 cr_h = cr.reshape(2 * hk_l + hv_l, self.S, d_conv_m1)
                 full_c_heads[g, kh_idx] = cr_h[:hk_l]
@@ -1792,12 +1857,15 @@ class SequenceSlotState:
         boundary_kind: BoundaryKind,
     ) -> RecurrentCheckpoint:
         """Copy all recurrent state (GDN, conv1d, PLE history, indexer tail/dead) to host."""
+        if self.mode == "gfx1100":
+            for dev in self.devices:
+                Device[dev].synchronize()
         full_s, full_c = self._assemble_full_gdn_state()
-        ple_h = self.ple_hist[0].numpy().copy() if self.mode == "gfx1100" else self.ple_hist[0].copy()
+        ple_h = _tg_buf_copyout(self.ple_hist[0], (self.cfg.hc_dim, self.cfg.ple_hist_rows)) if self.mode == "gfx1100" else self.ple_hist[0].copy()
 
         if self.mode == "gfx1100":
-            tails = np.stack([self.idx_tail[0][q].numpy() for q in range(self.n_qsa)], axis=0)
-            deads = np.stack([self.idx_dead[0][q].numpy() for q in range(self.n_qsa)], axis=0)
+            tails = np.stack([_tg_buf_copyout(self.idx_tail[0][q], (3, self.cfg.idx_key_dim)) for q in range(self.n_qsa)], axis=0)
+            deads = np.stack([_tg_buf_copyout(self.idx_dead[0][q], (self.cfg.idx_key_dim,)) for q in range(self.n_qsa)], axis=0)
             n_blk = min(self.max_idx_blocks, (pos // self.cfg.idx_block) + 2)
             p_full = np.stack([_tg_buf_copyout(self.idx_pooled_bf16[0][q], (n_blk, self.cfg.idx_key_dim)) for q in range(self.n_qsa)], axis=0)
             empty_kv = np.empty((0,), dtype=np.float32)
@@ -2428,6 +2496,8 @@ class FlashNextEngine(BackendRunner):
             self._tap_slots_by_layer.setdefault(eff_l, []).append(slot_i)
 
         # Core subsystems
+        if self.mode == "gfx1100":
+            install_amd_kfd_acquire_vm_guard()
         self.gtt_cluster: GTTMailboxCluster = gtt_cluster or GTTMailboxCluster(
             self.devices,
             n_embd=self.model_cfg.n_embd,
@@ -2600,6 +2670,7 @@ class FlashNextEngine(BackendRunner):
         tp_size = len(devices)
         # Pre-initialize all GPU devices before allocating/mapping host-pinned DMA staging buffers
         # so KFD registers every gpu_id before AMD:0 allocates and frees host-pinned arenas.
+        install_amd_kfd_acquire_vm_guard()
         for dev in devices:
             _ = Device[dev]
 
@@ -3035,8 +3106,11 @@ class FlashNextEngine(BackendRunner):
                         self._free_slots.append(slot)
                         raise
                 else:
-                    s_idx = self._next_slot_idx
-                    self._next_slot_idx += 1
+                    used_idxs = {sl.slot_idx for sl in self._seq_slots.values()} | {sl.slot_idx for sl in self._free_slots}
+                    s_idx = 0
+                    while s_idx in used_idxs:
+                        s_idx += 1
+                    self._next_slot_idx = max(self._next_slot_idx, s_idx + 1)
                     slot = SequenceSlotState(
                         seq_id=seq_id,
                         slot_idx=s_idx,
@@ -3045,7 +3119,7 @@ class FlashNextEngine(BackendRunner):
                         devices=self.devices,
                         mode="gfx1100" if self.mode == "gfx1100" else "generic",
                         max_spec_k=max(16, self.cfg.drafter.max_draft_tokens + 1),
-                        init_idx_cap=self._highwater_idx_blocks,
+                        init_idx_cap=self._highwater_idx_blocks if s_idx == 0 else min(self._highwater_idx_blocks, 32770),
                     )
                 self._seq_slots[seq_id] = slot
             return slot
@@ -3099,7 +3173,7 @@ class FlashNextEngine(BackendRunner):
         with self._lock:
             slot = self._seq_slots.pop(seq_id, None)
             if slot is not None and self.mode == "gfx1100":
-                if len(self._free_slots) < 2:
+                if len(self._free_slots) < max(4, int(self.cfg.kv.max_active_seqs)):
                     self._free_slots.append(slot)
                     # Keep lowest slot_idx at top of stack so solo requests always reuse slot 0's cached decode JITs
                     self._free_slots.sort(key=lambda s: s.slot_idx, reverse=True)
@@ -3130,7 +3204,9 @@ class FlashNextEngine(BackendRunner):
     def _ensure_slot_idx_capacity(self, slot: SequenceSlotState, target_pos: int) -> bool:
         """Grow slot idx_pooled_bf16 if needed, pre-evicting stale decode/QSA JITs & idle slots BEFORE allocating."""
         if self.mode == "gfx1100" and slot.needed_idx_bucket(target_pos) > slot.max_idx_blocks:
-            # Pre-evict stale decode JITs, stale QSA prefill JITs, and idle free slots BEFORE allocating larger idx buffers!
+            # Synchronize BOTH GPUs BEFORE clearing any JIT caches or slots so no in-flight kernels lose buffers!
+            for dev in self.devices:
+                Device[dev].synchronize()
             self._clear_decode_jit_caches()
             if self._prefill_jit is not None and hasattr(self._prefill_jit, "_qsa_jits"):
                 self._prefill_jit._qsa_jits.clear()
