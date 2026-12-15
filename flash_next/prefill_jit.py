@@ -89,6 +89,16 @@ def _as_flat_realized(t: Tensor) -> Tuple[Tensor, Tuple[int, ...]]:
     return flat, shape
 
 
+def _index_prefix(t: Tensor, blocks: int) -> Tensor:
+    """Expose the same realized prefix shape for short prompts on different slots."""
+    flat, shape = _as_flat_realized(t)
+    if blocks == shape[0]:
+        return flat
+    assert 0 < blocks < shape[0] and len(shape) == 2
+    buf = flat.uop.buffer
+    return Tensor(UOp.from_buffer(buf.view(blocks * shape[1], buf.dtype, 0).allocate()))
+
+
 def _bump_tag_inplace(tb_flat: Tensor) -> Tensor:
     """JIT-safe monotonic increment of per-rank uint32[1] GTT tag counter."""
     dev = tb_flat.device
@@ -1295,7 +1305,13 @@ class PrefillJitExecutor:
             toks_np = np.asarray(tokens, dtype=np.int32)
             pos_np = np.arange(start_pos, start_pos + T, dtype=np.int32)
         cur_blocks = (start_pos + n_valid + IDX_BLOCK - 1) // IDX_BLOCK
+        # Small buckets alternate between the primary 256K slot and 128K
+        # batch slots. A common prefix view avoids evicting and recapturing
+        # all twelve QSA calls at every transition. Leave room for the append
+        # kernel to write its next-block sentinel.
         eff_max_blocks = slot.max_idx_blocks
+        if T <= 128 and cur_blocks + 2 <= 32770:
+            eff_max_blocks = min(eff_max_blocks, 32770)
         total_blks_np = np.asarray([cur_blocks], dtype=np.int32)
         n_valid_np = np.asarray([n_valid], dtype=np.int32)
 
@@ -1403,7 +1419,7 @@ class PrefillJitExecutor:
                     # so they share the same r_in/r_out parity and never overlap on the GPU queue; single parity=0
                     # saves ~360 MiB/card VRAM at T=2048 (~180 MiB/card at T=1024) with zero serialization cost.
                     qsa_jit = self._get_qsa_jit(
-                        T, eff_max_blocks, slot.max_pages, slot.max_idx_blocks,
+                        T, eff_max_blocks, slot.max_pages, eff_max_blocks,
                         pack.use_gu_had, pack.use_d_had, pack, parity=0,
                     )
                     if qsa_jit.cnt < 2:
@@ -1417,7 +1433,7 @@ class PrefillJitExecutor:
                             io["pos"][r].flat, io["seq"][r].flat, io["total_blks"][r].flat,
                             _as_flat_realized(slot.page_table_dev[r])[0],
                             self._kv_layers[r][qo],
-                            _as_flat_realized(slot.idx_pooled_bf16[r][qo])[0],
+                            _index_prefix(slot.idx_pooled_bf16[r][qo], eff_max_blocks),
                             _as_flat_realized(slot.idx_tail[r][qo])[0],
                             _as_flat_realized(slot.idx_dead[r][qo])[0],
                             io["n_valid"][r].flat,

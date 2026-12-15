@@ -68,8 +68,8 @@ STRATA_P5_BASELINES: Dict[str, Dict[str, Any]] = {
     "solo_short": {"tok_s": 144.4, "prompt_tok_s": 334.2, "draft_acc": 66 / 76, "note": "Strata P5 golden (short)"},
     "solo_avg": {"tok_s": 119.7, "prompt_tok_s": 271.3, "draft_acc": 0.68, "note": "Strata P5 golden mean"},
     "batch4": {"tok_s": 210.0, "note": "Strata P5 batch=4 target"},
-    "prefill_6k": {"prompt_tok_s": 2400.0, "note": "Strata P5 6K prefill reference"},
-    "prefill_157k": {"prompt_tok_s": 1650.0, "note": "Strata P5 157K prefill reference"},
+    "prefill_6k": {"prompt_tok_s": 2610.8, "note": "Strata P5 5959-token prefill reference"},
+    "prefill_157k": {"prompt_tok_s": 5508.3, "note": "Strata P5 156919-token prefill reference"},
 }
 
 STANDARD_AB_PROMPTS: List[Dict[str, str]] = [
@@ -472,7 +472,7 @@ def warmup_serve_engine(engine: FlashNextEngine, serving: ServingEngine) -> List
 
 
 def start_background_idle_warmup(engine: FlashNextEngine, serving: ServingEngine, stop_requested: threading.Event) -> None:
-    """Warm B=2,4 batched decode JIT graphs asynchronously when the scheduler is idle after ready:."""
+    """Warm batched decode graphs while the server is idle."""
     supports_batched = getattr(engine, "supports_batched_decode_for", None)
     if not (callable(supports_batched) and getattr(engine, "mode", None) == "gfx1100" and getattr(engine, "use_jit", False)):
         return
@@ -486,10 +486,12 @@ def start_background_idle_warmup(engine: FlashNextEngine, serving: ServingEngine
         # Wait 10s of post-ready idle before warming B=2/4 so the first user request is never blocked!
         if stop_requested.wait(10.0):
             return
-        for b_warm in warm_batches:
+        # The LM head specializes on greedy vs sampled decoding. Warm both
+        # variants after readiness, checking for new work between captures.
+        for b_warm, temperature in [(b, temp) for temp in (0.6, 0.0) for b in warm_batches]:
             while not stop_requested.is_set():
                 st = serving.scheduler.stats()
-                if st.get("active_prefill", 0) == 0 and st.get("active_decode", 0) == 0 and st.get("waiting_requests", 0) == 0:
+                if not any(st[key] for key in ("active_prefill_seqs", "active_decode_seqs", "queued_seqs")):
                     break
                 time.sleep(2.0)
             if stop_requested.is_set():
@@ -502,18 +504,20 @@ def start_background_idle_warmup(engine: FlashNextEngine, serving: ServingEngine
                     handles.append(
                         serving.scheduler.submit(
                             [151644, 872, 198, base_tok, 198, 151645, 198, 151644, 77091],
-                            _WarmSP(temperature=0.6, top_p=0.95, top_k=20, max_tokens=b_warm + 4),
+                            _WarmSP(temperature=temperature, top_p=0.95, top_k=20, max_tokens=b_warm + 4),
                             eos_token_ids=(),
                         )
                     )
                 for h in handles:
                     while h.state.status not in ("done", "cancelled", "error") and not stop_requested.is_set():
                         time.sleep(0.05)
-                if hasattr(serving.scheduler.radix_cache, "clear"):
-                    st2 = serving.scheduler.stats()
-                    if st2.get("active_prefill", 0) == 0 and st2.get("active_decode", 0) == 0:
-                        serving.scheduler.radix_cache.clear()
-                print(f"[flash-next] background idle warmup complete for B={b_warm}", flush=True)
+                if stop_requested.is_set():
+                    return
+                if any(h.state.status != "done" for h in handles):
+                    raise RuntimeError("batch did not complete")
+                # These tiny prompts are below the checkpoint threshold.
+                # Clearing the cache here would also discard real user prefixes.
+                print(f"[flash-next] background idle warmup complete for B={b_warm} temperature={temperature}", flush=True)
             except Exception as exc:
                 print(f"[flash-next] background warmup B={b_warm} skipped: {exc}", flush=True)
             finally:
@@ -803,7 +807,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                     ref_key = "prefill_6k" if m == "prefill6k" else "prefill_157k"
                     print(
                         f"[{m}] len={target_len} prompt={r['prompt_tok_s']:.1f} tok/s "
-                        f"({r['prompt_ms']:.1f} ms; Strata P5 ref={STRATA_P5_BASELINES[ref_key]['prompt_tok_s']:.1f})"
+                        f"({r['prompt_ms']:.1f} ms; synthetic IDs, Strata P5 code prompt ref={STRATA_P5_BASELINES[ref_key]['prompt_tok_s']:.1f})"
                     )
 
         if args.json_out:

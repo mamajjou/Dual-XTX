@@ -1872,6 +1872,10 @@ class BatchedDecodeExecutor:
         return b
     return self.batch_buckets[-1]
 
+  def fits_positions(self, positions: Sequence[int]) -> bool:
+    limit = min(49152, self.max_idx_blocks_cap if self.max_idx_blocks_cap is not None else 49152)
+    return all(0 <= int(pos) < limit * IDX_BLOCK for pos in positions)
+
   def _ensure_arena(self) -> None:
     if self._arena_ready or self.engine.mode != "gfx1100":
       return
@@ -1945,71 +1949,63 @@ class BatchedDecodeExecutor:
     self._slot_map[sid] = a_idx
     return a_idx
 
+  def _transfer_slot(self, slot: Any, a_idx: int, *, to_arena: bool) -> None:
+    """Issue a single tinygrad transfer list for both ranks, including pooled keys.
+
+    Views share their existing allocation. Only the live key prefix moves, and
+    neither direction stages it through host RAM or builds elementwise graphs.
+    """
+    from tinygrad.engine.realize import run_linear
+    from tinygrad.uop.ops import Ops, UOp
+
+    blocks = min(self._arena_idx_blocks, slot.max_idx_blocks,
+                 max(2, (int(slot.model_pos) + IDX_BLOCK - 1) // IDX_BLOCK + 2))
+    calls = []
+
+    def transfer(single: Tensor, stacked: Tensor, count: Optional[int] = None) -> None:
+      src, dst = single.uop.buffer, stacked.uop.buffer
+      stride = dst.size // self.max_slots
+      size = stride if count is None else count
+      assert src.dtype == dst.dtype and src.device == dst.device
+      assert 0 < size <= min(src.size, stride) and 0 <= a_idx < self.max_slots
+      if size != src.size:
+        src = src.view(size, src.dtype, 0).allocate()
+      dst = dst.view(size, dst.dtype, a_idx * stride * dst.dtype.itemsize).allocate()
+      if not to_arena:
+        src, dst = dst, src
+      calls.append(UOp.from_buffer(dst).store_call(UOp.from_buffer(src)))
+
+    for r in range(self.engine.tp_size):
+      for g in range(slot.n_gdn):
+        transfer(slot.gdn_states[r][g], self._gdn_states_arena[r][g])
+        transfer(slot.gdn_conv_states[r][g], self._gdn_convs_arena[r][g])
+      transfer(slot.ple_hist[r], self._ple_hist_arena[r])
+      for q in range(slot.n_qsa):
+        transfer(slot.idx_tail[r][q], self._idx_tails_arena[r][q])
+        transfer(slot.idx_dead[r][q], self._idx_deads_arena[r][q])
+        transfer(slot.idx_pooled_bf16[r][q], self._idx_pooled_arena[r][q], blocks * self.engine.model_cfg.idx_key_dim)
+    run_linear(UOp(Ops.LINEAR, src=tuple(calls)), update_stats=False)
+    for dev in self.engine.devices:
+      Device[dev].synchronize()
+
   def _sync_slot_in_if_needed(self, slot: Any, a_idx: int) -> None:
     epoch = (id(slot), int(slot.model_pos), len(slot.token_history))
     if self._synced_epoch.get(slot.seq_id) == epoch:
       return
-    cur_blocks = min(
-      self._arena_idx_blocks,
-      max(2, (int(slot.model_pos) + IDX_BLOCK - 1) // IDX_BLOCK + 2),
-    )
-    ops: List[Tensor] = []
-    for r in range(self.engine.tp_size):
-      for g in range(slot.n_gdn):
-        ops.append(self._gdn_states_arena[r][g][a_idx].assign(slot.gdn_states[r][g]))
-        ops.append(self._gdn_convs_arena[r][g][a_idx].assign(slot.gdn_conv_states[r][g]))
-      ops.append(self._ple_hist_arena[r][a_idx].assign(slot.ple_hist[r]))
-      for q in range(slot.n_qsa):
-        ops.append(self._idx_tails_arena[r][q][a_idx].assign(slot.idx_tail[r][q]))
-        ops.append(self._idx_deads_arena[r][q][a_idx].assign(slot.idx_dead[r][q]))
-    if ops:
-      Tensor.realize(*ops)
-      for dev in self.engine.devices:
-        Device[dev].synchronize()
-    if cur_blocks > 0:
-      from flash_next.engine import _tg_buf_copyout, _tg_buf_copyin
-      stride_elems = self._arena_idx_blocks * self.engine.model_cfg.idx_key_dim
-      copy_elems = cur_blocks * self.engine.model_cfg.idx_key_dim
-      for r in range(self.engine.tp_size):
-        for q in range(slot.n_qsa):
-          arr = _tg_buf_copyout(slot.idx_pooled_bf16[r][q], (copy_elems,))
-          _tg_buf_copyin(self._idx_pooled_arena[r][q], arr, offset_elems=a_idx * stride_elems)
+    self._transfer_slot(slot, a_idx, to_arena=True)
     self._synced_epoch[slot.seq_id] = epoch
 
   def sync_to_engine_slot(self, seq_id: int) -> None:
-    """Copy updated stacked arena slices back to `engine`'s `SequenceSlotState` (e.g. before fallback/snapshot)."""
-    if self.engine.mode != "gfx1100" or int(seq_id) not in self._slot_map:
+    """Only copy back while the batch owns the state. Solo decode may have advanced it."""
+    sid = int(seq_id)
+    if self.engine.mode != "gfx1100" or sid not in self._synced_epoch:
       return
-    a_idx = self._slot_map[int(seq_id)]
-    slot = self.engine._get_or_create_slot(int(seq_id))
-    cur_blocks = min(
-      self._arena_idx_blocks,
-      max(2, (int(slot.model_pos) + IDX_BLOCK - 1) // IDX_BLOCK + 2),
-    )
-    ops: List[Tensor] = []
-    for r in range(self.engine.tp_size):
-      for g in range(slot.n_gdn):
-        ops.append(slot.gdn_states[r][g].assign(self._gdn_states_arena[r][g][a_idx]))
-        ops.append(slot.gdn_conv_states[r][g].assign(self._gdn_convs_arena[r][g][a_idx]))
-      ops.append(slot.ple_hist[r].assign(self._ple_hist_arena[r][a_idx]))
-      for q in range(slot.n_qsa):
-        ops.append(slot.idx_tail[r][q].assign(self._idx_tails_arena[r][q][a_idx]))
-        ops.append(slot.idx_dead[r][q].assign(self._idx_deads_arena[r][q][a_idx]))
-    if ops:
-      Tensor.realize(*ops)
-      for dev in self.engine.devices:
-        Device[dev].synchronize()
-    if cur_blocks > 0:
-      from flash_next.engine import _tg_buf_copyout, _tg_buf_copyin
-      stride_elems = self._arena_idx_blocks * self.engine.model_cfg.idx_key_dim
-      copy_elems = cur_blocks * self.engine.model_cfg.idx_key_dim
-      for r in range(self.engine.tp_size):
-        for q in range(slot.n_qsa):
-          arr = _tg_buf_copyout(self._idx_pooled_arena[r][q], (copy_elems,), offset_elems=a_idx * stride_elems)
-          _tg_buf_copyin(slot.idx_pooled_bf16[r][q], arr)
+    slot = self.engine._get_or_create_slot(sid)
+    self._transfer_slot(slot, self._slot_map[sid], to_arena=False)
     if slot._last_pt_np is not None:
-      slot.sync_page_table(slot._last_pt_np)
-    self._synced_epoch.pop(int(seq_id), None)
+      pt, slot._last_pt_np = slot._last_pt_np, None
+      slot.sync_page_table(pt)
+    self._synced_epoch.pop(sid, None)
 
   def sync_all_to_engine(self) -> None:
     for sid in list(self._slot_map.keys()):

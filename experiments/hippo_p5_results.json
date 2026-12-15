@@ -1,0 +1,206 @@
+{
+  "machine": "hippo",
+  "base_commit": "02b1611",
+  "moe_top_k": 14,
+  "kv_codec": "k8v4",
+  "gdn": "fp16",
+  "prefill_chunk": 2048,
+  "p5": {
+    "drafter": "hybrid_dflash2",
+    "before": {
+      "wall_s": 93.699,
+      "cache_n": 0,
+      "prompt_n": 156919,
+      "prompt_ms": 74051.31,
+      "prompt_per_token_ms": 0.472,
+      "prompt_per_second": 2119.1,
+      "predicted_n": 32,
+      "predicted_ms": 358.0,
+      "predicted_per_token_ms": 11.188,
+      "predicted_per_second": 89.4,
+      "draft_n": 40,
+      "draft_n_accepted": 15
+    },
+    "after": {
+      "wall_s": 67.866,
+      "cache_n": 0,
+      "prompt_n": 156919,
+      "prompt_ms": 55666.26,
+      "prompt_per_token_ms": 0.355,
+      "prompt_per_second": 2818.9,
+      "predicted_n": 32,
+      "predicted_ms": 497.8,
+      "predicted_per_token_ms": 15.556,
+      "predicted_per_second": 64.3,
+      "draft_n": 72,
+      "draft_n_accepted": 14
+    },
+    "output_text_match": true,
+    "strata": {
+      "prompt_n": 156919,
+      "prompt_ms": 28487.8,
+      "prompt_per_second": 5508.3
+    },
+    "restored": {
+      "wall_s": 67.53,
+      "cache_n": 0,
+      "prompt_n": 156919,
+      "prompt_ms": 55918.16,
+      "prompt_per_token_ms": 0.356,
+      "prompt_per_second": 2806.2,
+      "predicted_n": 32,
+      "predicted_ms": 363.46,
+      "predicted_per_token_ms": 11.358,
+      "predicted_per_second": 88.0,
+      "draft_n": 72,
+      "draft_n_accepted": 14,
+      "output_text_match": true
+    }
+  },
+  "decode": {
+    "drafter": "none",
+    "before": [
+      {
+        "batch": 1,
+        "steps": 86,
+        "median_ms": 11.430700891651213,
+        "tokens_per_second": 89.55011407897886,
+        "hashes": [
+          "e99f6433fa073611ad7dc054e55f0dd9b0db18632f2d1387a31155aa1476ecac"
+        ]
+      },
+      {
+        "batch": 4,
+        "steps": 68,
+        "median_ms": 15.21699852310121,
+        "tokens_per_second": 254.85978974385011,
+        "hashes": [
+          "32a19d10e5c2e3c132824fe8f4f979b06c027f125ad77ceaa140e22d54cdbe5a",
+          "f17222912918225aab1a2ebeabf7ee7ddd749f550cfa8b6b3545a08ef1dae2c1",
+          "2de2f10a875828c2038a440e5a7fd4000297d4e90a9408ebb26bf42a0649d991",
+          "70ca7834dd3a540ea5360c13d27a196d250b37fcf2663e632f3db1ca5507442f"
+        ]
+      }
+    ],
+    "after": [
+      {
+        "batch": 1,
+        "steps": 86,
+        "median_ms": 9.785104426555336,
+        "tokens_per_second": 101.98130928754284,
+        "hashes": [
+          "e99f6433fa073611ad7dc054e55f0dd9b0db18632f2d1387a31155aa1476ecac"
+        ]
+      },
+      {
+        "batch": 4,
+        "steps": 68,
+        "median_ms": 14.911606907844543,
+        "tokens_per_second": 268.55985851734835,
+        "hashes": [
+          "18d76c05da4d66e09800f60465f0cf061e397170be2e0b3019ef0c976a4ec52f",
+          "f17222912918225aab1a2ebeabf7ee7ddd749f550cfa8b6b3545a08ef1dae2c1",
+          "2de2f10a875828c2038a440e5a7fd4000297d4e90a9408ebb26bf42a0649d991",
+          "70ca7834dd3a540ea5360c13d27a196d250b37fcf2663e632f3db1ca5507442f"
+        ]
+      }
+    ],
+    "before_with_sync_guard": [
+      {
+        "batch": 1,
+        "steps": 86,
+        "median_ms": 9.790129028260708,
+        "tokens_per_second": 101.8774623132278,
+        "hashes": [
+          "e99f6433fa073611ad7dc054e55f0dd9b0db18632f2d1387a31155aa1476ecac"
+        ]
+      },
+      {
+        "batch": 4,
+        "steps": 68,
+        "median_ms": 14.905211515724659,
+        "tokens_per_second": 268.73522273097785,
+        "hashes": [
+          "18d76c05da4d66e09800f60465f0cf061e397170be2e0b3019ef0c976a4ec52f",
+          "f17222912918225aab1a2ebeabf7ee7ddd749f550cfa8b6b3545a08ef1dae2c1",
+          "2de2f10a875828c2038a440e5a7fd4000297d4e90a9408ebb26bf42a0649d991",
+          "70ca7834dd3a540ea5360c13d27a196d250b37fcf2663e632f3db1ca5507442f"
+        ]
+      }
+    ]
+  },
+  "http_completion_tokens_per_wall_second": {
+    "before": [
+      [
+        1,
+        95.15
+      ],
+      [
+        4,
+        59.76
+      ],
+      [
+        1,
+        87.54
+      ],
+      [
+        4,
+        61.11
+      ]
+    ],
+    "after": [
+      [
+        1,
+        77.05
+      ],
+      [
+        4,
+        25.02
+      ],
+      [
+        1,
+        51.4
+      ],
+      [
+        4,
+        128.73
+      ]
+    ],
+    "restored": [
+      [
+        1,
+        86.45
+      ],
+      [
+        4,
+        26.83
+      ],
+      [
+        1,
+        109.25
+      ],
+      [
+        4,
+        183.08
+      ]
+    ],
+    "after_greedy_warmup": [
+      [
+        1,
+        118.46
+      ],
+      [
+        4,
+        186.28
+      ],
+      [
+        1,
+        92.83
+      ],
+      [
+        4,
+        194.87
+      ]
+    ]
+  }
+}

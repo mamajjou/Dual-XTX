@@ -36,8 +36,8 @@ def _hook_track(ctx, call, st, ets):
         import re
         nm = re.sub(r"\x1b\[[0-9;]*m", "", str(nm)).strip()
         # Normalize layer/bucket suffixes lightly so we see exact kernel families
-        _stats_by_dev[device][nm][0] += 1
-        _stats_by_dev[device][nm][1] += float(et)
+        _stats_by_dev["AMD:0" if device == "AMD" else device][nm][0] += 1
+        _stats_by_dev["AMD:0" if device == "AMD" else device][nm][1] += float(et)
 
 tg_realize.track_stats = _hook_track
 
@@ -73,37 +73,40 @@ def main() -> None:
     sid = 1
     slot = eng._get_or_create_slot(sid)
     eng.kv_pool.create_sequence(sid, n_tokens=0)
-    eng.kv_pool.ensure_capacity_for_tokens(sid, 4 * T_chunk + 64)
+    # Use diverse code tokens and build real causal state up to each sample.
+    positions = [int(x) for x in os.getenv("PROFILE_CHUNKS", "2,16,62,75").split(",")]
+    assert positions == sorted(set(positions)) and positions[0] >= 2
+    length = (positions[-1] + 1) * T_chunk
+    eng.kv_pool.ensure_capacity_for_tokens(sid, length + 64)
     tables, _ = eng.kv_pool.get_batch_page_tables([sid])
     slot.sync_page_table(tables[0])
-    toks = [151644, 872, 198] + [14999] * (T_chunk - 3)
-
-    # Warmup 2 passes (capture JITs)
-    for mb in range(2):
-        pf.run_prefill_forward(slot, toks, mb * T_chunk, greedy_lm=False, microbatch_idx=mb, want_taps=False, want_logits=False)
-    for d in eng.devices:
-        Device[d].synchronize()
-
-    # Profile T=2048 prefill (no epilogue)
-    _stats_by_dev.clear()
-    _recording = True
-    t0 = time.perf_counter()
-    pf.run_prefill_forward(slot, toks, 2 * T_chunk, greedy_lm=False, microbatch_idx=0, want_taps=False, want_logits=False)
-    for d in eng.devices:
-        Device[d].synchronize()
-    wall_pf = (time.perf_counter() - t0) * 1000.0
-    _recording = False
-    dump_profile(f"PREFILL T={T_chunk} (no_epi, k=14, fp16)", wall_pf)
+    from bench_p5 import make_prompt
+    toks = eng.tokenizer.encode(make_prompt(length // 80 + 10, 2))
+    assert len(toks) >= length
+    for mb in range(positions[-1] + 1):
+        pos = mb * T_chunk
+        eng._ensure_slot_idx_capacity(slot, pos + T_chunk + 16)
+        _stats_by_dev.clear()
+        _recording = mb in positions
+        t0 = time.perf_counter()
+        pf.run_prefill_forward(slot, toks[pos:pos+T_chunk], pos, greedy_lm=False, microbatch_idx=mb % 2,
+                               want_taps=False, want_logits=False)
+        wall_pf = (time.perf_counter() - t0) * 1000.0
+        slot.model_pos = pos + T_chunk
+        slot.token_history.extend(toks[pos:pos+T_chunk])
+        if _recording:
+            dump_profile(f"PREFILL T={T_chunk} pos={pos} (no_epi, k=14, fp16)", wall_pf)
+        _recording = False
 
     # Warm & profile T=1 decode
     for i in range(3):
-        eng._run_gfx1100_forward(slot, [14999], 3 * T_chunk + i, is_prefill=False, emit_snap=False, greedy_lm=False)
+        eng._run_gfx1100_forward(slot, [14999], length + i, is_prefill=False, emit_snap=False, greedy_lm=False)
     for d in eng.devices:
         Device[d].synchronize()
     _stats_by_dev.clear()
     _recording = True
     t0 = time.perf_counter()
-    eng._run_gfx1100_forward(slot, [14999], 3 * T_chunk + 3, is_prefill=False, emit_snap=False, greedy_lm=False)
+    eng._run_gfx1100_forward(slot, [14999], length + 3, is_prefill=False, emit_snap=False, greedy_lm=False)
     for d in eng.devices:
         Device[d].synchronize()
     wall_d1 = (time.perf_counter() - t0) * 1000.0
@@ -112,13 +115,13 @@ def main() -> None:
 
     # Warm & profile T=8 spec verify
     for i in range(3):
-        eng._run_gfx1100_forward(slot, [14999]*8, 3 * T_chunk + 4 + i*8, is_prefill=False, emit_snap=True, greedy_lm=False)
+        eng._run_gfx1100_forward(slot, [14999]*8, length + 4 + i*8, is_prefill=False, emit_snap=True, greedy_lm=False)
     for d in eng.devices:
         Device[d].synchronize()
     _stats_by_dev.clear()
     _recording = True
     t0 = time.perf_counter()
-    eng._run_gfx1100_forward(slot, [14999]*8, 3 * T_chunk + 28, is_prefill=False, emit_snap=True, greedy_lm=False)
+    eng._run_gfx1100_forward(slot, [14999]*8, length + 28, is_prefill=False, emit_snap=True, greedy_lm=False)
     for d in eng.devices:
         Device[d].synchronize()
     wall_d8 = (time.perf_counter() - t0) * 1000.0

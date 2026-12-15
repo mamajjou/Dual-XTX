@@ -21,6 +21,7 @@ Kernels:
 """
 from __future__ import annotations
 
+import os
 import math
 from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
@@ -372,6 +373,11 @@ DEV float fwht256_wg256_1bar(float x, float* s_buf, u32 d) {
 _QSA_HEADER = RDNA3_PRELUDE + QSA_EXTRA_DEV
 
 _QSA_IDX_HIST_DEV = r"""
+// A monotone partition only. No score is rounded for final selection.
+DEV u32 idx_coarse_bin(u32 k) {
+  return k < 0xb8000000u ? 0u : (k >= 0xc8000000u ? 1023u : ((k - 0xb8000000u) >> 18));
+}
+
 // Wave32 ballot-coalesced LDS histogram increment (1 atomic per uniform wave, 0 partial-EXEC divergence)
 DEV void idx_hist_add_w32(u32* s_hist, bool pred, u32 bin, u32 lane) {
   const u32 active_m = __builtin_amdgcn_ballot_w32(pred);
@@ -1253,10 +1259,14 @@ def qsa_indexer_bf16_wmma_dense_pass1_src(
   n_stripes: int,
   stripe_blocks: int,
   kernel_name: Optional[str] = None,
+  *, tiled: bool = False,
 ) -> str:
   assert nq >= 1 and n_stripes >= 1 and stripe_blocks >= 16 and stripe_blocks % 16 == 0
   q_tiles = (nq + 15) // 16
   kname = kernel_name or f"qsa_indexer_bf16_wmma_dense_pass1_nq{nq}_mb{max_blocks}_s{n_stripes}_sb{stripe_blocks}"
+  offset_arg = ", const i32* __restrict__ row_offset" if tiled else ""
+  offset_setup = "q_idx_bf16 += row_offset[0] * 512; query_positions += row_offset[0];" if tiled else ""
+  assert not tiled or nq >= 16
   if nq <= 8:
     # Multi-query T=2..8 (and nq=1) fast path:
     # - 2-head-packed 16x16 WMMA (rows 0..7 = head 2h, rows 8..15 = head 2h+1 -> 0 wasted rows)
@@ -1418,7 +1428,8 @@ KERNEL({kname}, 128)(
     const u16* __restrict__ q_idx_bf16,
     const float* __restrict__ idx_dead,
     const i32* __restrict__ query_positions,
-    const i32* __restrict__ total_blocks_dev) {{
+    const i32* __restrict__ total_blocks_dev{offset_arg}) {{
+  {offset_setup}
   __attribute__((shared)) i16   Ks[16 * 136];       // 4352 B (+8 pad -> 2-way bank conflicts)
   __attribute__((shared)) float w_part[4 * 256];    // 4096 B
   __attribute__((shared)) i32   q_pos[16];          //   64 B
@@ -1573,7 +1584,7 @@ def _indexer_pass2_body_c(
     const bool in_r = (i < {n_total_expr});
     const i32 blk = in_r ? cand_blocks[in_base + i] : -1;
     const bool p = (blk >= 0);
-    const u32 bin = p ? (order_key_f32(cand_scores[in_base + i]) >> 22) : 0u;
+    const u32 bin = p ? (idx_coarse_bin(order_key_f32(cand_scores[in_base + i]))) : 0u;
     idx_hist_add_w32(s_hist, p, bin, lane);
   }}"""
     elem_decl = r"const i32 blk = in_r ? cand_blocks[in_base + i] : -1; const bool v_ok = (blk >= 0); const float sc_v = v_ok ? cand_scores[in_base + i] : -1e30f; const u32 k = v_ok ? order_key_f32(sc_v) : 0u; const u32 bid = v_ok ? (u32)blk : 0u;"
@@ -1587,8 +1598,8 @@ def _indexer_pass2_body_c(
     u32 b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
     if (in4) {{
       const f32x4 sv = ld_f32x4(sc_row + i4 * 4u);
-      b0 = order_key_f32(sv.x) >> 22; b1 = order_key_f32(sv.y) >> 22;
-      b2 = order_key_f32(sv.z) >> 22; b3 = order_key_f32(sv.w) >> 22;
+      b0 = idx_coarse_bin(order_key_f32(sv.x)); b1 = idx_coarse_bin(order_key_f32(sv.y));
+      b2 = idx_coarse_bin(order_key_f32(sv.z)); b3 = idx_coarse_bin(order_key_f32(sv.w));
     }}
     const u32 act = __builtin_amdgcn_ballot_w32(in4);
     if (act != 0u) {{
@@ -1612,7 +1623,7 @@ def _indexer_pass2_body_c(
   {{
     const u32 rem_i = (n4 << 2) + t;
     const bool has_rem = rem_i < ({n_total_expr});
-    const u32 bin = has_rem ? (order_key_f32(sc_row[rem_i]) >> 22) : 0u;
+    const u32 bin = has_rem ? (idx_coarse_bin(order_key_f32(sc_row[rem_i]))) : 0u;
     idx_hist_add_w32(s_hist, has_rem, bin, lane);
   }}"""
     else:
@@ -1620,7 +1631,7 @@ def _indexer_pass2_body_c(
   for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
     const u32 i = base + t;
     const bool in_r = (i < {n_total_expr});
-    const u32 bin = in_r ? (order_key_f32(sc_row[i]) >> 22) : 0u;
+    const u32 bin = in_r ? (idx_coarse_bin(order_key_f32(sc_row[i]))) : 0u;
     idx_hist_add_w32(s_hist, in_r, bin, lane);
   }}"""
     elem_decl = r"const bool v_ok = in_r; const float sc_v = v_ok ? sc_row[i] : -1e30f; const u32 k = v_ok ? order_key_f32(sc_v) : 0u; const u32 bid = i;"
@@ -1642,17 +1653,21 @@ def _indexer_pass2_body_c(
   }}
   BAR();
 
-  const u32 thr_hi = s_found_bin << 22;
-  const u32 cgt_hi = s_found_exc;
+  // Use five mantissa bits for the common range. Edge bins can span
+  // several exponents, so refine them against the entire 32-bit key.
+  const bool edge_bin = s_found_bin == 0u || s_found_bin == 1023u;
+  const u32 thr_hi = edge_bin ? 0u : (0xb8000000u + (s_found_bin << 18));
+  const u32 coarse_mask = edge_bin ? 0u : 0xfffc0000u;
+  const u32 cgt_hi = edge_bin ? 0u : s_found_exc;
   const u32 ceq_hi = s_found_cnt;
 
-  if (cgt_hi + ceq_hi == (u32)width) {{
+  if (!edge_bin && cgt_hi + ceq_hi == (u32)width) {{
     u32 cnt = 0u;
     for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
       const u32 i = base + t;
       const bool in_r = (i < {n_total_expr});
       {elem_decl}
-      if (v_ok && ((k & 0xffc00000u) >= thr_hi)) ++cnt;
+      if (v_ok && ((k & coarse_mask) >= thr_hi)) ++cnt;
     }}
     const u32 wc = wave_inc_scan_u32(cnt, lane);
     if (lane == 31u) s_wsum[wave] = wc;
@@ -1665,16 +1680,16 @@ def _indexer_pass2_body_c(
       const u32 i = base + t;
       const bool in_r = (i < {n_total_expr});
       {elem_decl}
-      if (v_ok && ((k & 0xffc00000u) >= thr_hi)) win_blk[pos++] = (i32)bid;
+      if (v_ok && ((k & coarse_mask) >= thr_hi)) win_blk[pos++] = (i32)bid;
     }}
-  }} else if (ceq_hi <= 1024u) {{
+  }} else if (!edge_bin && ceq_hi <= 1024u) {{
     u32 gt = 0u, eq = 0u;
     for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
       const u32 i = base + t;
       const bool in_r = (i < {n_total_expr});
       {elem_decl}
       if (v_ok) {{
-        const u32 top = k & 0xffc00000u;
+        const u32 top = k & coarse_mask;
         if (top > thr_hi) ++gt;
         else if (top == thr_hi) ++eq;
       }}
@@ -1691,18 +1706,18 @@ def _indexer_pass2_body_c(
       const bool in_r = (i < {n_total_expr});
       {elem_decl}
       if (v_ok) {{
-        const u32 top = k & 0xffc00000u;
+        const u32 top = k & coarse_mask;
         if (top > thr_hi) win_blk[p_gt++] = (i32)bid;
         else if (top == thr_hi) {{ bnd_key[p_eq] = k; bnd_id[p_eq] = (i32)bid; ++p_eq; }}
       }}
     }}
     BAR();
 
-    u32 thr = thr_hi, mask = 0xffc00000u, need = (u32)width - cgt_hi;
+    u32 thr = thr_hi, mask = coarse_mask, need = (u32)width - cgt_hi;
     #pragma nounroll
-    for (u32 pass = 0u; pass < 3u; ++pass) {{
-      const u32 sh = (pass == 0u) ? 12u : ((pass == 1u) ? 2u : 0u);
-      const u32 m  = (pass < 2u) ? 0x3ffu : 0x3u;
+    for (u32 pass = edge_bin ? 0u : 2u; pass < 4u; ++pass) {{
+      const u32 sh = edge_bin ? (3u - pass) * 8u : (3u - pass) * 9u;
+      const u32 m = edge_bin ? 0xffu : 0x1ffu;
       for (u32 j_base = 0u; j_base < ceq_hi; j_base += 256u) {{
         const u32 j = j_base + t;
         const bool in_j = (j < ceq_hi);
@@ -1796,11 +1811,11 @@ def _indexer_pass2_body_c(
       }}
     }}
   }} else {{
-    u32 thr = thr_hi, mask = 0xffc00000u, need = (u32)width - cgt_hi;
+    u32 thr = thr_hi, mask = coarse_mask, need = (u32)width - cgt_hi;
     #pragma nounroll
-    for (u32 pass = 0u; pass < 3u; ++pass) {{
-      const u32 sh = (pass == 0u) ? 12u : ((pass == 1u) ? 2u : 0u);
-      const u32 m  = (pass < 2u) ? 0x3ffu : 0x3u;
+    for (u32 pass = edge_bin ? 0u : 2u; pass < 4u; ++pass) {{
+      const u32 sh = edge_bin ? (3u - pass) * 8u : (3u - pass) * 9u;
+      const u32 m = edge_bin ? 0xffu : 0x1ffu;
       for (u32 base = 0u; base < {n_total_expr}; base += 256u) {{
         const u32 i = base + t;
         const bool in_r = (i < {n_total_expr});
@@ -1903,9 +1918,16 @@ def qsa_indexer_bf16_dense_topk_pass2_src(
   nq: int,
   max_blocks: int,
   kernel_name: Optional[str] = None,
+  *, tiled: bool = False,
 ) -> str:
   assert nq >= 1 and max_blocks >= 1
   kname = kernel_name or f"qsa_indexer_bf16_dense_topk_pass2_nq{nq}_mb{max_blocks}"
+  offset_arg = ", const i32* __restrict__ row_offset" if tiled else ""
+  offset_setup = """const u32 start = row_offset[0];
+  selected_ids += start * 2048u;
+  selected_blocks += start * 512u;
+  selected_counts += start;
+  query_positions += start;""" if tiled else ""
   body = _indexer_pass2_body_c(
     is_cand=False,
     n_total_expr="(u32)n_valid",
@@ -1919,7 +1941,8 @@ KERNEL({kname}, 256)(
     i32* __restrict__ selected_counts,
     const float* __restrict__ scores_in,
     const i32* __restrict__ query_positions,
-    const i32* __restrict__ total_blocks_dev) {{
+    const i32* __restrict__ total_blocks_dev{offset_arg}) {{
+  {offset_setup}
   __attribute__((shared)) u32 s_hist[1024];
   __attribute__((shared)) u32 bnd_key[1024];
   __attribute__((shared)) i32 bnd_id[1024];
@@ -2694,27 +2717,14 @@ KERNEL({kname}, 128)(
           const u32 sl = (u32)(cell & 63);
           const u64 pg_base = ((u64)pg * {n_head_kv}ull + (u64)kvh) * {K8V4_PAGE_BYTES}ull;
           const u32* vq_p = (const u32*)(kv_pool + pg_base + {K8V4_OFF_VQ4}u + (u64)sl * 144ull);
-          const u32 v_w0 = vq_p[lane];
-          const u32 v_w1 = (lane < 4u) ? vq_p[32u + lane] : 0u;
-          const u32 vb0_i = lane >> 3, vb1_i = 4u + (lane >> 3);
+          // Two 18-byte Q4 records per lane group, separated by 128 channels.
+          // Payloads have only 2-byte alignment. memcpy avoids unaligned u32 aliasing.
+          const u16* row = (const u16*)vq_p + (lane >> 3) * 9u;
+          const float vsc0 = f16_to_f32(row[0]), vsc1 = f16_to_f32(row[36]);
           const u32 sh0 = ((lane >> 2) & 1u) * 4u;
-          const u32 vs_w0 = (vb0_i * 18u) >> 2, vs_s0 = ((vb0_i * 18u) & 3u) * 8u;
-          const u32 vs_w1 = (vb1_i * 18u) >> 2, vs_s1 = ((vb1_i * 18u) & 3u) * 8u;
-          const u32 vd_off0 = vb0_i * 18u + 2u + ((lane & 3u) * 4u);
-          const u32 vd_off1 = vb1_i * 18u + 2u + ((lane & 3u) * 4u);
-          const u32 vw0 = vd_off0 >> 2, vs0_b = (vd_off0 & 3u) * 8u;
-          const u32 vw1 = vd_off1 >> 2, vs1_b = (vd_off1 & 3u) * 8u;
-          const float vsc0 = f16_to_f32(shfl_idx_u32(v_w0, vs_w0) >> vs_s0);
-          const float vsc1 = f16_to_f32(shfl_idx_u32(v_w0, vs_w1) >> vs_s1);
-          const u32 dw0a = shfl_idx_u32(v_w0, vw0), dw0b = shfl_idx_u32(v_w0, vw0 + 1u);
-          const u32 vb_0 = (vs0_b == 0u) ? dw0a : ((dw0a >> vs0_b) | (dw0b << (32u - vs0_b)));
-          const u32 a1 = shfl_idx_u32(v_w0, vw1 & 31u);
-          const u32 b1 = shfl_idx_u32(v_w1, vw1 & 31u);
-          const u32 c1 = shfl_idx_u32(v_w0, (vw1 + 1u) & 31u);
-          const u32 d1 = shfl_idx_u32(v_w1, (vw1 + 1u) & 31u);
-          const u32 dw1a = (vw1 < 32u) ? a1 : b1;
-          const u32 dw1b = ((vw1 + 1u) < 32u) ? c1 : d1;
-          const u32 vb_1 = (vs1_b == 0u) ? dw1a : ((dw1a >> vs1_b) | (dw1b << (32u - vs1_b)));
+          u32 vb_0, vb_1;
+          __builtin_memcpy(&vb_0, row + 1u + 2u * (lane & 3u), 4);
+          __builtin_memcpy(&vb_1, row + 37u + 2u * (lane & 3u), 4);
           w0 = f32_to_f16_clamped((float)((i32)((vb_0 >> sh0) & 0xfu) - 8) * vsc0);
           w1 = f32_to_f16_clamped((float)((i32)((vb_0 >> (8u + sh0)) & 0xfu) - 8) * vsc0);
           w2 = f32_to_f16_clamped((float)((i32)((vb_0 >> (16u + sh0)) & 0xfu) - 8) * vsc0);
@@ -3966,6 +3976,34 @@ def qsa_indexer_bf16_wmma_topk(
       fxn=make_program_fxn(kname2, src2, nq, 256, est2, arch=arch),
     )
     return outs2[0].reshape(nq, IDX_TOP_K_CELLS), outs2[1].reshape(nq, IDX_TOP_K_BLOCKS), outs2[2].reshape(nq)
+
+  # Tile the query axis, keeping the full causal score row until exact radix
+  # selection. Avoid repeatedly merging each 32-key tile into 512 candidates.
+  # Each pass returns AFTER nodes for all buffers. Thread the scratch buffer
+  # through both calls so TinyJit cannot overlap a read with the next overwrite.
+  if nq >= 16 and nq % 16 == 0 and stripe_blocks == 4096 and os.getenv("FLASH_NEXT_TILED_QSA", "1") == "1":
+    pitch = (max_blocks + 3) & ~3
+    rows = nq
+    while rows * pitch > 16 * 1024**2 and rows % 32 == 0:
+      rows //= 2
+    if rows * pitch <= 16 * 1024**2:
+      stripes = max(1, (512 + rows // 16 - 1) // (rows // 16))
+      name = f"qsa_tile_score_q{rows}_mb{pitch}_s{stripes}"
+      src = qsa_indexer_bf16_wmma_dense_pass1_src(rows, pitch, stripes, 16, name, tiled=True)
+      score = make_program_fxn(name, src, (rows // 16) * stripes, 128,
+                               Estimates(ops=rows*pitch*1024, mem=pitch*256 + rows*pitch*4), arch=arch)
+      name = f"qsa_tile_select_q{rows}_mb{pitch}"
+      src = qsa_indexer_bf16_dense_topk_pass2_src(rows, pitch, name, tiled=True)
+      select = make_program_fxn(name, src, rows, 256, Estimates(ops=rows*pitch*8, mem=rows*(pitch+2560)*4), arch=arch)
+      scratch = Tensor.empty(rows * pitch, dtype=dtypes.float32, device=dev)
+      pos, total = query_positions.reshape(-1), total_blocks_dev.reshape(-1)
+      for start in range(0, nq, rows):
+        offset = Tensor.full((1,), start, dtype=dtypes.int32, device=dev).contiguous()
+        scratch = scratch.custom_kernel(idx_pooled_bf16.reshape(-1), q_idx_bf16.reshape(-1), idx_dead.reshape(-1),
+                                        pos, total, offset, fxn=score)[0]
+        sel_ids, sel_blks, sel_cnt, scratch = sel_ids.custom_kernel(
+          sel_blks, sel_cnt, scratch, pos, total, offset, fxn=select)[:4]
+      return sel_ids.reshape(nq, IDX_TOP_K_CELLS), sel_blks.reshape(nq, IDX_TOP_K_BLOCKS), sel_cnt.reshape(nq)
 
   q_tiles = (nq + 15) // 16
   if stripe_blocks == 4096:

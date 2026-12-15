@@ -180,6 +180,16 @@ def _build_dummy_gfx1100_shard(mcfg: ModelConfig, rank: int, tp_size: int) -> De
 
 
 class TestPrefillJitExecutorCPU(unittest.TestCase):
+    def test_index_prefix_aliases_only_live_rows(self):
+        from flash_next.prefill_jit import _index_prefix
+        full = Tensor.zeros(64, 128, device="CPU", dtype=dtypes.uint16).realize()
+        prefix = _index_prefix(full, 32)
+        self.assertIs(prefix.uop.buffer.base, full.uop.base.buffer.base)
+        self.assertEqual(prefix.shape, (32 * 128,))
+        prefix.assign(Tensor.full(prefix.shape, 7, device="CPU", dtype=dtypes.uint16)).realize()
+        np.testing.assert_array_equal(full.numpy()[:32], 7)
+        np.testing.assert_array_equal(full.numpy()[32:], 0)
+
     def test_as_flat_realized_binds_unallocated_subbuffers_zero_alloc(self) -> None:
         raw_np = np.arange(128, dtype=np.float32)
         arena = Tensor(raw_np, dtype=dtypes.float32, device="CPU").realize()

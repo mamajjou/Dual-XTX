@@ -805,8 +805,12 @@ class TestQSAOptWave32Parity(unittest.TestCase):
     scores[1, pos_idx] = 2.5
     # q=2: negative scores + ties at exact bitwise identical floats across boundary
     scores[2, :total_blocks] = np.where((np.arange(total_blocks) % 3) == 0, 3.0, -0.5).astype(np.float32)
-    # q=3..7: random continuous + 70% zeros
-    for q in range(3, nq):
+    # Thresholds in each saturated bin must still compare the entire key.
+    scores[3, :total_blocks] = rng.uniform(1e-12, 1e-10, size=total_blocks)
+    scores[4, :total_blocks] = rng.uniform(1e7, 1e9, size=total_blocks)
+    # Adjacent floats in the same bin exercise both 9-bit refinement passes.
+    scores[5, :total_blocks] = 1.0 + rng.permutation(total_blocks) * 2.0**-23
+    for q in range(6, nq):
       mask = rng.random(total_blocks) < 0.3
       scores[q, :total_blocks] = np.where(mask, rng.uniform(0.01, 2.0, size=total_blocks), 0.0).astype(np.float32)
 

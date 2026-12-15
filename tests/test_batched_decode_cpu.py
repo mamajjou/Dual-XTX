@@ -569,6 +569,13 @@ class TestBatchedDecodeGfx1100UOpGraphsCPU(unittest.TestCase):
       ex.sync_to_engine_slot(1)
       self.assertAlmostEqual(float(s1.ple_hist[0].numpy()[0, 0]), 2.5, places=5)
 
+      # Once solo decode takes ownership, a second sync must not revert it.
+      s1.ple_hist[0].assign(Tensor.full((HC_DIM, PLE_HIST_ROWS), 3.5, dtype=dtypes.float32, device="CPU")).realize()
+      ex.sync_to_engine_slot(1)
+      self.assertEqual(float(s1.ple_hist[0].numpy()[0, 0]), 3.5)
+      self.assertTrue(ex.fits_positions([0, 2047]))
+      self.assertFalse(ex.fits_positions([2048, 0]))
+
       # Verify _build_rank_graph builds full 4-layer Ops.PROGRAM graph cleanly for B=4 (rank 0 and 1)
       B = 4
       toks_d = Tensor.empty(B, dtype=dtypes.int32, device="CPU")

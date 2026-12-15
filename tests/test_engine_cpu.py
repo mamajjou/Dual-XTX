@@ -626,5 +626,22 @@ class TestGfx1100UOpGraphsCPU(unittest.TestCase):
                 self.assertTrue(info.tinygrad_llvm_ok)
 
 
+class TestCompactIndexerCheckpoint(unittest.TestCase):
+    def test_pooled_keys_preserve_bits_and_original_float_format(self):
+        from flash_next.engine import _decode_ckpt_meta, _encode_ckpt_meta
+        empty = np.empty(0, dtype=np.float32)
+        bits = np.arange(65536, dtype=np.uint16).reshape(2, 256, 128)
+        sizes = []
+        for pooled in (bits, bits.astype(np.float32)):
+            buf = _encode_ckpt_meta([7, 9], None, None, (empty, empty, pooled))
+            restored = _decode_ckpt_meta(buf)
+            self.assertEqual(restored["ple_prev_tokens"], [7, 9])
+            actual = restored["qsa_kv_pack"][2]
+            self.assertEqual(actual.dtype, pooled.dtype)
+            np.testing.assert_array_equal(actual, pooled)
+            sizes.append(buf.nbytes)
+        self.assertEqual(sizes[1] - sizes[0], bits.nbytes)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

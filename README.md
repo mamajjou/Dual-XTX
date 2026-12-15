@@ -55,6 +55,46 @@ All numbers below were measured live on **real 48-layer Qwen3.8-Flash-Next Gyro-
 
 ---
 
+## Long-context tuning on hippo
+
+The P5 comparison uses the original deterministic code prompt, served through the chat API with 32 greedy output tokens. Use a fresh cache, wait for the background B=4 temperature=0.0 warmup to finish, and check that the server reports 156,919 prompt tokens and zero reuse. The synthetic token IDs in `cli bench --mode prefill157k` exercise a different workload.
+
+```bash
+python3 experiments/bench_p5.py --port 7101
+```
+
+With the server unloaded, run these from the repository root on hippo. The first test compares the striped and tiled indexers, including the sorted block IDs, expanded cell IDs and counts. The second reports steady decode steps after eight untimed steps and writes the generated token IDs. The last collects hardware timestamps at four positions in a real causal sequence. Profiling adds synchronization overhead.
+
+```bash
+export PYTHONPATH="$PWD:$HOME/turboqwen/tinygrad"
+export DEV=KFD+AMD:LLVM HCQ2=1 AMD_AQL=1 FLASH_NEXT_PREFILL_MAX_CHUNK_T=2048
+py="$HOME/turboqwen/tinygrad/.venv/bin/python"
+~/with_gpu_lock.sh "$py" experiments/bench_qsa_tiles.py
+~/with_gpu_lock.sh "$py" experiments/bench_decode_replay.py
+~/with_gpu_lock.sh "$py" experiments/profile_kernels.py
+```
+
+Long prefill reuses a bounded score buffer across query tiles. Each query keeps its full causal key range. A coarse histogram narrows selection before exact refinement and ascending block-ID tie breaking. Set `FLASH_NEXT_TILED_QSA=0` before launch to revert to striped selection for comparison. Both paths use the same refined radix selector. The GDN state precision, expert count and KV format are independent of this switch.
+
+### 2026-12-15 measurements
+
+The running server at `02b1611` and an isolated restart of the optimized engine used the same checkpoint, 14 routed experts with token-alpha calibration, FP16 GDN, k8v4, hybrid DFlash2, 1.25 GiB of VRAM KV per card and 2,048-token execution chunks. Both read 156,919 uncached tokens. The P5 reference comes from `~/Strata-data/bench-p5/a2_p5_decode_switches.strata.log`. See [timings and token hashes](experiments/hippo_p5_results.json).
+
+| Measurement | Original | Optimized | Strata P5 |
+|---|---:|---:|---:|
+| Server-reported prompt throughput (tok/s) | 2,119.1 | 2,818.9 | 5,508.3 |
+| Server-reported prompt time (s) | 74.05 | 55.67 | 28.49 |
+| HTTP wall time including 32 output tokens (s) | 93.70 | 67.87 | — |
+| Speculative generation on this prompt (tok/s) | 89.4 | 64.3 | 106.1 |
+
+The short generated text matched. The speculative run accepted 14 of 72 proposals versus 15 of 40 previously. The original process had a different warmup and request history, so a single 32-token sample cannot isolate a change in draft performance. The scheduler's prompt timer excludes recurrent checkpoint processing between chunks. HTTP wall time includes this work.
+
+In separate steady-step tests with the drafter off, the original measured 89.6 tok/s solo and 254.9 tok/s aggregate at B=4. The optimized engine measured 102.0 and 268.6. A control using the original code with only the stale arena copy-back guard measured 101.9 and 268.7. Treat steady decode as comparable. In the transition test, the original code changed the last 11 tokens of the surviving stream by restoring old state repeatedly. With the guard, every output ID matched the optimized engine across the 96-token solo run and the 336-token mixed run.
+
+A repeat on the restored service measured 2,806.2 prompt tok/s (55.92 s), 67.53 s HTTP wall time and 88.0 speculative tok/s. All three tinygrad runs produced the same 32-token opening. This checks only the beginning of the response.
+
+Run `python3 experiments/bench_p5.py --decode` to alternate one and four concurrent greedy requests twice, with 128 output tokens per request. Before adding greedy idle warmup, the first four-request batch after a reload measured 26.8 aggregate completion tok/s including compilation and the next measured 183.1. With greedy warmup they measured 186.3 and 194.9. This shifts compilation to idle time after readiness. Requests arriving before warmup completes may still encounter compilation.
+
 ## Quick Start
 
 > **CRITICAL GPU Environment Flags (`gfx1100`):** Always launch live GPU runs with `DEV=KFD+AMD:LLVM HCQ2=1 AMD_AQL=1`. On dual RX 7900 XTX (`gfx1100`), `AMD_AQL=1` is mandatory to eliminate PM4 WMMA ring hangs.

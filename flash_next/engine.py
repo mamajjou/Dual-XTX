@@ -1385,7 +1385,9 @@ def _encode_ckpt_meta(
     prev_arr = np.asarray([int(t) for t in ple_prev_tokens], dtype=np.int32)
     t_arr = np.zeros((0,), dtype=np.float32) if idx_tails is None else np.ascontiguousarray(idx_tails, dtype=np.float32)
     d_arr = np.zeros((0,), dtype=np.float32) if idx_deads is None else np.ascontiguousarray(idx_deads, dtype=np.float32)
-    has_qsa = 1 if qsa_kv_pack is not None else 0
+    # Tag 1 is the original float32 reference format. Keep device BF16
+    # bit patterns as uint16 (tag 2), avoiding a full prefix expansion.
+    has_qsa = 0 if qsa_kv_pack is None else (2 if qsa_kv_pack[2].dtype == np.uint16 else 1)
     chunks: List[bytes] = [
         _CKPT_META_MAGIC,
         struct.pack(
@@ -1407,7 +1409,7 @@ def _encode_ckpt_meta(
         k_arr, v_arr, p_arr = (
             np.ascontiguousarray(qsa_kv_pack[0], dtype=np.float32),
             np.ascontiguousarray(qsa_kv_pack[1], dtype=np.float32),
-            np.ascontiguousarray(qsa_kv_pack[2], dtype=np.float32),
+            np.ascontiguousarray(qsa_kv_pack[2], dtype=np.uint16 if has_qsa == 2 else np.float32),
         )
         chunks.append(struct.pack("<iii", k_arr.ndim, v_arr.ndim, p_arr.ndim))
         chunks.append(struct.pack(f"<{k_arr.ndim}i", *k_arr.shape))
@@ -1416,15 +1418,18 @@ def _encode_ckpt_meta(
         chunks.append(struct.pack("<QQQ", k_arr.nbytes, v_arr.nbytes, p_arr.nbytes))
         chunks.append(k_arr.tobytes())
         chunks.append(v_arr.tobytes())
-        chunks.append(p_arr.tobytes())
-    raw = b"".join(chunks)
-    return np.frombuffer(raw, dtype=np.uint8).copy()
+        header = b"".join(chunks)
+        packed = np.empty(len(header) + p_arr.nbytes, dtype=np.uint8)
+        packed[:len(header)] = np.frombuffer(header, dtype=np.uint8)
+        packed[len(header):] = p_arr.view(np.uint8).reshape(-1)
+        return packed
+    return np.frombuffer(b"".join(chunks), dtype=np.uint8).copy()
 
 
 def _decode_ckpt_meta(arr: Optional[np.ndarray]) -> Optional[Dict[str, Any]]:
     if arr is None:
         return None
-    raw = np.ascontiguousarray(arr, dtype=np.uint8).tobytes()
+    raw = memoryview(np.ascontiguousarray(arr, dtype=np.uint8).reshape(-1))
     if len(raw) < len(_CKPT_META_MAGIC) + 24 or raw[: len(_CKPT_META_MAGIC)] != _CKPT_META_MAGIC:
         return None
     off = len(_CKPT_META_MAGIC)
@@ -1469,7 +1474,8 @@ def _decode_ckpt_meta(arr: Optional[np.ndarray]) -> Optional[Dict[str, Any]]:
         off += k_nb
         v_arr = np.frombuffer(raw, dtype=np.float32, count=v_nb // 4, offset=off).reshape(v_sh).copy()
         off += v_nb
-        p_arr = np.frombuffer(raw, dtype=np.float32, count=p_nb // 4, offset=off).reshape(p_sh).copy()
+        p_dtype = np.dtype(np.uint16 if has_qsa == 2 else np.float32)
+        p_arr = np.frombuffer(raw, dtype=p_dtype, count=p_nb // p_dtype.itemsize, offset=off).reshape(p_sh).copy()
         out["qsa_kv_pack"] = (k_arr, v_arr, p_arr)
     return out
 
@@ -1534,6 +1540,10 @@ def _gfx_fill_u32_inplace(tensor: Any, val_u32: int = 0) -> Any:
     assert nbytes % 4 == 0, f"buffer nbytes {nbytes} not 4-byte aligned"
     n_u32 = nbytes // 4
     dev = flat.device
+    if dev == "CPU":
+        # CPU fixtures build the same slab views without an AMD compiler.
+        np.frombuffer(flat.uop.buffer.as_memoryview(allow_zero_copy=True), dtype=np.uint32).fill(val_u32)
+        return tensor
     arch = get_device_arch(dev)
     kname = f"gfx_fill_u32_n{n_u32}_v{val_u32 & 0xffffffff:x}"
     ksrc = f"""typedef unsigned int u32;
@@ -2005,6 +2015,8 @@ class SequenceSlotState:
             empty_kv = np.empty((0,), dtype=np.float32)
             qsa_pack = (empty_kv, empty_kv, p_full)
         else:
+            full_s, full_c = self._assemble_full_gdn_state()
+            ple_h = self.ple_hist[0].copy()
             tails = np.stack([self.qsa_indexer[0][q].tail.copy() for q in range(self.n_qsa)], axis=0)
             deads = np.stack([self.qsa_indexer[0][q].dead.copy() for q in range(self.n_qsa)], axis=0)
             # In generic/reference mode, also save QSA K/V/pooled prefix so Radix restore is 100% bit-exact
@@ -2769,7 +2781,9 @@ class FlashNextEngine(BackendRunner):
         self._seq_slots: Dict[int, SequenceSlotState] = {}
         self._free_slots: List[SequenceSlotState] = []
         self._next_slot_idx: int = 0
-        self._highwater_idx_blocks: int = 32770
+        # Hippo's serving configuration has room to warm slot 0 for 256K.
+        # Avoid invalidating all decode and QSA captures during the 157K prompt.
+        self._highwater_idx_blocks: int = 65538 if self.cfg.kv.vram_kv_gib_per_card <= 1.25 else 32770
         self._jit_decode_runners: Dict[Any, Any] = {}
         self._jit_prefill_runners: Dict[Any, Any] = {}
         self._jit_rollback_runners: Dict[Any, Any] = {}
@@ -5209,7 +5223,9 @@ class FlashNextEngine(BackendRunner):
             and all(len(ts) == 1 for ts in input_tokens)
         ):
             bd = self._get_or_create_batched_decode()
-            if bd is not None and len(seq_ids) <= bd.max_slots:
+            # The batch arena only holds a bounded prefix. Never truncate a
+            # longer sequence's index or write beyond its per-slot allocation.
+            if bd is not None and len(seq_ids) <= bd.max_slots and bd.fits_positions(positions):
                 for sid in seq_ids:
                     self._last_R_final_bf16_by_seq.pop(int(sid), None)
                 self._last_R_final_bf16 = None
