@@ -327,10 +327,13 @@ class PrefillJitExecutor:
             self._r_work[key] = (buf0, buf1)
         return self._r_work[key]
 
-    def _get_io_buffers(self, T: int, greedy_lm: bool, need_taps: bool, cap_r_fin: bool) -> Dict[str, Any]:
+    def _get_io_buffers(
+        self, T: int, greedy_lm: bool, need_taps: bool, cap_r_fin: bool, *, last_hidden_only: bool = False
+    ) -> Dict[str, Any]:
         c = self.engine.model_cfg
         r_bf16 = self.engine.cfg.hw.use_bf16_residual
-        key = (T, int(greedy_lm), int(need_taps), int(cap_r_fin))
+        lh_rows = 1 if (last_hidden_only and not cap_r_fin) else T
+        key = (T, int(greedy_lm), int(need_taps), int(cap_r_fin), lh_rows)
         if key not in self._io_cache:
             k_lm = 1 if greedy_lm else 64
             tp = self.engine.tp_size
@@ -345,7 +348,7 @@ class PrefillJitExecutor:
             total_blks = [_PinOrDeviceBuffer(devs[r], (1,), dtypes.int32, np.int32, pin) for r in range(tp)]
             lm_v = [_PinOrDeviceBuffer(devs[r], (1 if T > 1 else T, k_lm), dtypes.float32, np.float32, pin) for r in range(tp)]
             lm_i = [_PinOrDeviceBuffer(devs[r], (1 if T > 1 else T, k_lm), dtypes.int32, np.int32, pin) for r in range(tp)]
-            lh = _PinOrDeviceBuffer(devs[0], (T, c.n_embd), dtypes.float32, np.float32, pin)
+            lh = _PinOrDeviceBuffer(devs[0], (lh_rows, c.n_embd), dtypes.float32, np.float32, pin)
             r_np_dt = np.uint16 if r_bf16 else np.float32
             r_tg_dt = dtypes.uint16 if r_bf16 else dtypes.float32
             rfin = _PinOrDeviceBuffer(devs[0], (T, c.hc, c.n_embd), r_tg_dt, r_np_dt, pin) if cap_r_fin else None
@@ -411,7 +414,7 @@ class PrefillJitExecutor:
                 )[0].reshape(T, c.n_embd)
                 if use_ar and mbox_pf is not None and tb is not None:
                     # Use call_id=1 -> set=0 so Layer 0's AR#1 (call_id=0 -> set=1) strictly alternates!
-                    if T >= 128:
+                    if T >= 32:
                         emb = gtt_allreduce_q8_fd(emb_local, mbox_pf, tb, T, c.n_embd, call_id=1)
                     else:
                         pk = gtt_allreduce_q8_pack(emb_local, mbox_pf, tb, T, c.n_embd, call_id=1)
@@ -580,7 +583,7 @@ class PrefillJitExecutor:
             shexp_out=shexp_local, sh_logit=route["sh_logit"],
         )
         if use_ar and mbox_pf is not None and tb is not None:
-            if T >= 128:
+            if T >= 32:
                 return gtt_allreduce_q8_hc_write_fd(
                     r_mid, moe_local, inj_ffn, mbox_pf, tb, T, call_id=1, r_bf16=r_bf16,
                 )
@@ -664,7 +667,7 @@ class PrefillJitExecutor:
                 mixer_local = q8_wmma_prefill(ws[12], y_q8, c.n_embd, v_local_dim, T)
 
                 if use_ar and mbox_pf is not None and tb is not None:
-                    if T >= 128:
+                    if T >= 32:
                         r_mid = gtt_allreduce_q8_hc_write_fd(
                             r_in.reshape(T, c.hc, c.n_embd), mixer_local, inj_attn, mbox_pf, tb, T,
                             call_id=0, r_bf16=r_bf16, r_out=r_out,
@@ -723,12 +726,7 @@ class PrefillJitExecutor:
                 self._qsa_jits.pop(sk, None)
         # If capturing a large T>=1024 QSA JIT and smaller cold buckets (e.g. T=64) accumulated,
         # evict T=64 JITs proactively so VRAM stays safely below the 24 GiB cap.
-        if T >= 1024:
-            for d_map in (self._prologue_jits, self._ple_jits, self._gdn_jits, self._qsa_jits, self._tap_jits, self._epilogue_jits):
-                for k in list(d_map.keys()):
-                    kt = k[0] if isinstance(k, tuple) else k
-                    if kt == 64:
-                        d_map.pop(k, None)
+
         self._sync_and_free_cache()
 
         eng = self.engine
@@ -822,7 +820,7 @@ class PrefillJitExecutor:
                 mixer_local = q8_wmma_prefill(ws[7], ctx_q8, c.n_embd, q_heads_l * c.head_dim, T)
 
                 if use_ar and mbox_pf is not None and tb is not None:
-                    if T >= 128:
+                    if T >= 32:
                         r_mid = gtt_allreduce_q8_hc_write_fd(
                             r_in.reshape(T, c.hc, c.n_embd), mixer_local, inj_attn, mbox_pf, tb, T,
                             call_id=0, r_bf16=r_bf16, r_out=r_out,
@@ -875,8 +873,9 @@ class PrefillJitExecutor:
         self._tap_jits[T] = TinyJit(_body)
         return self._tap_jits[T]
 
-    def _get_epilogue_jit(self, T: int, greedy_lm: bool, cap_r_fin: bool) -> Any:
-        key = (T, int(greedy_lm), int(cap_r_fin))
+    def _get_epilogue_jit(self, T: int, greedy_lm: bool, cap_r_fin: bool, *, last_hidden_only: bool = False) -> Any:
+        use_1tok = bool(last_hidden_only and not cap_r_fin and T > 1)
+        key = (T, int(greedy_lm), int(cap_r_fin), int(use_1tok))
         if key in self._epilogue_jits:
             return self._epilogue_jits[key]
 
@@ -907,14 +906,25 @@ class PrefillJitExecutor:
                 v_local = eng.specs[r].vocab_hi - eng.specs[r].vocab_lo
                 v0 = eng.specs[r].vocab_lo
 
-                r_fin, final_mixed, final_q8 = output_hc_collapse(
-                    r_work.reshape(T, c.hc, c.n_embd),
-                    w_hn.reshape(sh_hn), w_hd, w_hu, T,
-                    scratch=None, err_dev=eng.gtt_cluster.err_dev(r),
-                    bo_in=None, inj_prev=None, mbox_vas=None, tag_buf=None,
-                    r_bf16=r_bf16, emit_q8=True, eps=c.rms_eps, return_r=True,
-                )
-                lm_q8 = final_q8[T - 1 : T].contiguous() if T > 1 else final_q8
+                if use_1tok:
+                    r_last = r_work.reshape(T, c.hc, c.n_embd)[T - 1 : T].contiguous()
+                    r_fin, final_mixed, lm_q8 = output_hc_collapse(
+                        r_last,
+                        w_hn.reshape(sh_hn), w_hd, w_hu, 1,
+                        scratch=eng._get_hc_scratch(r, 1, do_ar=False),
+                        err_dev=eng.gtt_cluster.err_dev(r),
+                        bo_in=None, inj_prev=None, mbox_vas=None, tag_buf=None,
+                        r_bf16=r_bf16, emit_q8=True, eps=c.rms_eps, return_r=True,
+                    )
+                else:
+                    r_fin, final_mixed, final_q8 = output_hc_collapse(
+                        r_work.reshape(T, c.hc, c.n_embd),
+                        w_hn.reshape(sh_hn), w_hd, w_hu, T,
+                        scratch=None, err_dev=eng.gtt_cluster.err_dev(r),
+                        bo_in=None, inj_prev=None, mbox_vas=None, tag_buf=None,
+                        r_bf16=r_bf16, emit_q8=True, eps=c.rms_eps, return_r=True,
+                    )
+                    lm_q8 = final_q8[T - 1 : T].contiguous() if T > 1 else final_q8
                 if greedy_lm:
                     lm_v, lm_i = lm_head_q8_argmax(
                         w_out, lm_q8, v_local, c.n_embd, T_lm,
@@ -961,6 +971,7 @@ class PrefillJitExecutor:
         multimodal_embeds: Optional[np.ndarray] = None,
         want_taps: bool = True,
         want_logits: bool = True,
+        last_hidden_only: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
         """Execute full 48-layer prefill chunk using cached layer-reusable @TinyJit graphs."""
         eng = self.engine
@@ -972,19 +983,22 @@ class PrefillJitExecutor:
                 greedy_lm=greedy_lm, microbatch_idx=microbatch_idx, multimodal_embeds=multimodal_embeds,
             )
 
-        canonical_prefill_buckets = (1024, 128) if self.max_chunk_t <= 1024 else (2048, 256, 64)
+        canonical_prefill_buckets = (
+            (1024, 512, 256, 128, 64, 32)
+            if self.max_chunk_t <= 1024
+            else (2048, 1024, 512, 256, 128, 64, 32)
+        )
         if T not in canonical_prefill_buckets:
-            # For multimodal tails <64, fall back directly to eager is_prefill=True.
+            # For multimodal tails <32, fall back directly to eager is_prefill=True.
             if T < canonical_prefill_buckets[-1] and multimodal_embeds is not None:
                 return eng._run_gfx1100_forward(
                     slot, list(tokens), start_pos, is_prefill=True, emit_snap=False,
                     greedy_lm=greedy_lm, microbatch_idx=microbatch_idx, multimodal_embeds=multimodal_embeds,
                 )
 
-            # Decompose any arbitrary length into canonical prefill JIT buckets (2048/256/64)
-            # plus cached decode @TinyJit buckets (8/1) for the <64 tail so EVERY prompt length
-            # runs 100% JITted (sub-100ms short-prompt TTFT, 0 per-length recompilations!).
-            all_buckets = (canonical_prefill_buckets + (8, 1)) if multimodal_embeds is None else canonical_prefill_buckets
+            # Decompose any arbitrary length into canonical prefill JIT buckets (2048..32)
+            # plus cached decode @TinyJit T=8 (with instant GPU rollback for 3..7 tails!) and T=1 (1..2).
+            all_buckets = (canonical_prefill_buckets + (8,)) if multimodal_embeds is None else canonical_prefill_buckets
             sub_sizes: List[int] = []
             rem = T
             for b in all_buckets:
@@ -992,11 +1006,30 @@ class PrefillJitExecutor:
                     sub_sizes.append(b)
                     rem -= b
             if rem > 0:
-                sub_sizes.append(rem)
+                if multimodal_embeds is None and 3 <= rem <= 7:
+                    # Only pad to T=8 if the padded slot (pos + 7) already has a valid KV page in page_table
+                    tail_pos = start_pos + (T - rem)
+                    pt_np = getattr(slot, "_last_pt_np", None)
+                    pg_toks = eng.cfg.kv.page_tokens
+                    pad_pg = (tail_pos + 7) // pg_toks
+                    can_pad8 = (
+                        pt_np is not None
+                        and pad_pg < len(pt_np)
+                        and int(pt_np[pad_pg]) >= 0
+                    )
+                    if can_pad8:
+                        sub_sizes.append(rem)
+                    else:
+                        sub_sizes.extend([1] * rem)
+                elif multimodal_embeds is None and rem <= 2:
+                    sub_sizes.extend([1] * rem)
+                else:
+                    sub_sizes.append(rem)
 
             use_spec_snap = bool(
                 eng.drafter is not None and getattr(eng.drafter, "name", "") not in ("none", "suffix")
             )
+            n_prev = c.ple_ngram_size - 1
             off = 0
             lh_parts: List[np.ndarray] = []
             tap_parts: List[np.ndarray] = []
@@ -1015,14 +1048,15 @@ class PrefillJitExecutor:
                         slot,
                         sub_toks,
                         start_pos + off,
-                        greedy_lm=(False if self.max_chunk_t <= 1024 else (greedy_lm if is_last_sub else True)),
+                        greedy_lm=greedy_lm,
                         microbatch_idx=(microbatch_idx + mb_idx) & 1,
                         multimodal_embeds=sub_mm,
                         want_taps=sub_want_taps,
                         want_logits=(bool(want_logits) and is_last_sub),
+                        last_hidden_only=last_hidden_only,
                     )
                 elif sub_t in (8, 1) and sub_mm is None:
-                    # Reuse the exact cached T=8 / T=1 decode @TinyJit graphs (~19.5ms / ~9.6ms)!
+                    # Reuse the exact cached T=8 / T=1 decode @TinyJit graphs (~20.8ms / ~9.6ms)!
                     sv, si, slh, staps = eng._run_gfx1100_forward(
                         slot,
                         list(sub_toks),
@@ -1031,6 +1065,24 @@ class PrefillJitExecutor:
                         emit_snap=(use_spec_snap if sub_t == 8 else False),
                         greedy_lm=greedy_lm,
                     )
+                elif 3 <= sub_t <= 7 and sub_mm is None:
+                    # Padded T=8 decode JIT + instant GPU-side rollback to accept_idx = sub_t - 1!
+                    ple_before = list(slot.ple_prev_tokens)
+                    pad_toks = [int(t) for t in sub_toks] + [int(sub_toks[-1])] * (8 - sub_t)
+                    sv_p, si_p, slh_p, staps_p = eng._run_gfx1100_forward(
+                        slot,
+                        pad_toks,
+                        start_pos + off,
+                        is_prefill=False,
+                        emit_snap=True,
+                        greedy_lm=greedy_lm,
+                    )
+                    eng._rollback_gfx1100_slot(slot, accept_idx=sub_t - 1, fwd_pos=start_pos + off)
+                    slot.ple_prev_tokens = (ple_before + [int(t) for t in sub_toks])[-n_prev:]
+                    sv = sv_p[sub_t - 1 : sub_t]
+                    si = si_p[sub_t - 1 : sub_t]
+                    slh = slh_p[:sub_t] if slh_p is not None else slh_p
+                    staps = staps_p[:sub_t] if staps_p is not None else None
                 else:
                     sv, si, slh, staps = eng._run_gfx1100_forward(
                         slot,
@@ -1091,7 +1143,7 @@ class PrefillJitExecutor:
             and (not cap_r_fin)
         )
 
-        io = self._get_io_buffers(T, greedy_lm, need_taps, cap_r_fin)
+        io = self._get_io_buffers(T, greedy_lm, need_taps, cap_r_fin, last_hidden_only=last_hidden_only)
         for r in range(tp):
             io["toks"][r].write(toks_np)
             io["pos"][r].write(pos_np)
@@ -1222,7 +1274,7 @@ class PrefillJitExecutor:
             # 3. Epilogue (skip completely on non-final prefill chunks when logits/r_fin are unused -> saves 338MB/card LM head!)
             run_epi = bool(want_logits) or bool(cap_r_fin)
             if run_epi:
-                epi_jit = self._get_epilogue_jit(T, greedy_lm, cap_r_fin)
+                epi_jit = self._get_epilogue_jit(T, greedy_lm, cap_r_fin, last_hidden_only=last_hidden_only)
                 if epi_jit.cnt < 2:
                     ran_capture_or_eager = True
                 epi_args: List[Tensor] = []

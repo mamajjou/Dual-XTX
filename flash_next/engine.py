@@ -4881,7 +4881,9 @@ class FlashNextEngine(BackendRunner):
                 pf_exec = self._get_or_create_prefill_jit() if (self.use_jit and len(chunk) >= 1) else None
                 if pf_exec is not None and pf_exec._gfx1100_ready:
                     top_v, top_i, last_h_seq, taps = pf_exec.run_prefill_forward(
-                        slot, chunk, pos, greedy_lm=False, multimodal_embeds=mm_arr, want_taps=is_final, want_logits=is_final,
+                        slot, chunk, pos, greedy_lm=False, multimodal_embeds=mm_arr,
+                        want_taps=is_final, want_logits=is_final,
+                        last_hidden_only=(not bool(getattr(self, "_capture_R_final", False))),
                     )
                 else:
                     top_v, top_i, last_h_seq, taps = self._run_gfx1100_forward(

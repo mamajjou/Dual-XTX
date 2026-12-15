@@ -648,7 +648,7 @@ def _q8_fd_blocks_stages(T: int, N: int = N_EMBD) -> Tuple[int, int]:
     ns = 8
   elif T >= 256 and total_quads >= nb * 4:
     ns = 4
-  elif T >= 128 and total_quads >= nb * 2:
+  elif T >= 32 and total_quads >= nb * 2:
     ns = 2
   else:
     ns = 1

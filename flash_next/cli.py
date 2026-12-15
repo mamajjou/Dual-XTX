@@ -408,11 +408,12 @@ def warmup_serve_engine(engine: FlashNextEngine, serving: ServingEngine) -> List
     # and want_taps=True (chunk 1) paths are warmed for active prefill buckets.
     # Fast critical-path warmup before ready: (T=1, 8 + active_chunk_t only);
     # B=2, 4 batched decode warm asynchronously in background while idle!
-    warmup_plan: List[Tuple[int, int]] = [
-        (9, 6),
-        (2 * small_chunk_t, 2),
-        (2 * active_chunk_t, 2),
-    ]
+    # Warm T=1/8 decode (+ padded T=8 rollback via len=13 -> 8 + 5pad!), plus all canonical
+    # short & long prefill buckets (32, 64, 128, 256, 512, 1024, 2048) so ZERO requests suffer
+    # cold JIT captures at runtime.
+    warm_prefill_ts = [32, 64, 128, 256, 512, 1024] + ([2048] if active_chunk_t >= 2048 else [])
+    # Run each exact power-of-2 bucket twice (distinct tokens) so TinyJit captures (cnt==2) every bucket!
+    warmup_plan: List[Tuple[int, int]] = [(13, 6)] + [(wt, 1) for wt in warm_prefill_ts for _ in range(2)]
     print(
         f"[flash-next] warming gfx1100 JIT graphs (T=1,8,{small_chunk_t},{active_chunk_t} want_taps=False/True + drafter)...",
         flush=True,
@@ -443,7 +444,7 @@ def warmup_serve_engine(engine: FlashNextEngine, serving: ServingEngine) -> List
                 tables, _ = serving.scheduler.kv_pool.get_batch_page_tables([warm_sid])
                 slot.sync_page_table(tables[0])
                 warm_toks = [151644, 872, 198] + [14999] * max(1, active_chunk_t - 3)
-                pf_exec.run_prefill_forward(slot, warm_toks, 0, greedy_lm=False, want_taps=False)
+                pf_exec.run_prefill_forward(slot, warm_toks, 0, greedy_lm=False, want_taps=False, last_hidden_only=True)
         finally:
             serving.scheduler.kv_pool.free_sequence(warm_sid)
             engine.release_sequence(warm_sid)
