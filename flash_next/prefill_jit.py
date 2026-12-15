@@ -984,9 +984,9 @@ class PrefillJitExecutor:
             )
 
         canonical_prefill_buckets = (
-            (1024, 512, 256, 128, 64, 32)
+            (1024, 256, 128, 64, 32)
             if self.max_chunk_t <= 1024
-            else (2048, 1024, 512, 256, 128, 64, 32)
+            else (2048, 256, 128, 64, 32)
         )
         if T not in canonical_prefill_buckets:
             # For multimodal tails <32, fall back directly to eager is_prefill=True.

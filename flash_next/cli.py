@@ -411,7 +411,7 @@ def warmup_serve_engine(engine: FlashNextEngine, serving: ServingEngine) -> List
     # Warm T=1/8 decode (+ padded T=8 rollback via len=13 -> 8 + 5pad!), plus all canonical
     # short & long prefill buckets (32, 64, 128, 256, 512, 1024, 2048) so ZERO requests suffer
     # cold JIT captures at runtime.
-    warm_prefill_ts = [32, 64, 128, 256, 512, 1024] + ([2048] if active_chunk_t >= 2048 else [])
+    warm_prefill_ts = [32, 64, 128, 256, active_chunk_t]
     # Run each exact power-of-2 bucket twice (distinct tokens) so TinyJit captures (cnt==2) every bucket!
     warmup_plan: List[Tuple[int, int]] = [(13, 6)] + [(wt, 1) for wt in warm_prefill_ts for _ in range(2)]
     print(
